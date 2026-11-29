@@ -44,7 +44,18 @@ def run(prpll, args, env=None, **kw):
 def plan(prpll, env):
     """[(mode, spec, INPLACE, TAIL_KERNELS, exponent)]: the LL and verify runs, and a greedy cover of the PRP features"""
     out, _ = run(prpll, ["-h"], env)
-    specs = sorted({s for line in out.splitlines() if re.match(r"^\s*[\d.]+[MK]?\s+[\d.]+M\s+[\d.]+\s", line) for s in line.split()[3].split(",")})
+    specs = set()
+    in_row = False
+    for line in out.splitlines():
+        if re.match(r"^\s*[\d.]+[MK]?\s+[\d.]+M\s+[\d.]+\s", line):
+            specs.update(s for s in line.split()[3].split(",") if s)
+            in_row = line.rstrip().endswith(",")
+        elif in_row and line.startswith(" "):
+            specs.update(s for s in line.strip().split(",") if s)
+            in_row = line.rstrip().endswith(",")
+        else:
+            in_row = False
+    specs = sorted(specs)
     specs += [f"{t}:{shape}" for t in EXTRA_TYPES for shape in EXTRA_SHAPES]
     # -info gives each spec's variants and the exponent each takes (in M, one decimal)
     info, _ = run(prpll, ["-info", ",".join(specs)], env)
