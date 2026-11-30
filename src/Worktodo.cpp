@@ -227,6 +227,7 @@ static std::optional<Task> bestTask(const Args& args, const fs::path& fileName) 
   bool const smallest = args.smallest;
   optional<Task> best;
   File fi = File::openRead(fileName);
+  fi.waitForUnterminatedLastLine();
   // A missing file means no work; any other failure to open it (permissions, I/O error) must not look like an empty
   // queue, which ends the run with exit code 0 as if all the work were done.
   if (!fi && errno != ENOENT) {
@@ -311,7 +312,7 @@ optional<Task> getWork(Args& args, i32 instance) {
     if (!task) { return {}; }
 
     string const workLine = task->line;
-    File::append(localWork, workLine);
+    appendLine(localWork, workLine);
 
     if (deleteLine(worktodo, workLine, initialSize)) {
       return task;

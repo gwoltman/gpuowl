@@ -4040,10 +4040,22 @@ LLResult Gpu::isPrimeLL([[maybe_unused]] const Task& task, Gcd* gcd) {
     log("LL loaded @ %" PRIu64 " : %016" PRIx64 "%s\n", startK, res, verified && startK ? " (Jacobi verified)" : "");
   }
 
+  u64 const kEnd = E - 2;
+
+  // The end of the test saves the final residue (k == kEnd) before the result is written.  A run that stopped after that save but
+  // before its worktodo line was deleted (e.g. a worktodo it could not rewrite) resumes here:  report that residue again instead
+  // of squaring it once more, which would report s(E-1).  (A zero final residue is not saved, so a prime is always recomputed.)
+  if (startK >= kEnd) {
+    if (startK > kEnd) { throw "Invalid savefile (past the end of the LL test)"; }
+    auto const data = readData();
+    u64 const res64 = data.empty() ? 0 : (u64(data[1]) << 32) | data[0];
+    log("LL already complete @ %" PRIu64 " : %016" PRIx64 "\n", startK, res64);
+    return {.isPrime=data.empty(), .res64=res64, .nJacobi=0};
+  }
+
   IterationTimer iterationTimer{startK};
 
   u64 k = startK;
-  u64 const kEnd = E - 2;
   enum LEAD_TYPE leadIn = LEAD_NONE;
 
   while (true) {
