@@ -4,6 +4,8 @@
 
 #ifdef CUDA_BACKEND
 #include "tinycuda.h"
+#elif defined(METAL_BACKEND)
+#include "tinymetal.h"
 #else
 #include "tinycl.h"
 #endif

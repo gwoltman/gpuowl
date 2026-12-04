@@ -1,0 +1,1065 @@
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include "tinymetal.h"
+#include "metal_preprocess.h"
+#include "../log.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <mutex>
+#include <sstream>
+#include <unordered_set>
+#include <vector>
+
+struct _cl_command_queue {
+  cl_context context{};
+  void* mtlQueue{};       // bridged id<MTLCommandQueue>
+  void* activeCmdBuf{};   // bridged id<MTLCommandBuffer>
+  void* activeCompEnc{};  // bridged id<MTLComputeCommandEncoder>
+  dispatch_group_t group{};
+  std::mutex mtx;
+  std::vector<std::function<void()>> pendingCallbacks;
+  std::vector<cl_event> pendingEvents;
+  unsigned pendingDispatches{0};
+  bool profiling{false};
+};
+
+static void retainEvent(cl_event ev) {
+  if (ev) ev->refCount.fetch_add(1, std::memory_order_relaxed);
+}
+
+static void releaseEvent(cl_event ev) {
+  if (ev && ev->refCount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+    @autoreleasepool {
+      if (ev->mtlEvent) {
+        id<MTLEvent> me = (__bridge_transfer id<MTLEvent>)ev->mtlEvent;
+        (void)me;
+      }
+      delete ev;
+    }
+  }
+}
+
+static void enqueuePendingEvent(_cl_command_queue* q, cl_event ev) {
+  retainEvent(ev); // queue completion handler holds 1 ref
+  q->pendingEvents.push_back(ev);
+}
+
+static std::vector<_cl_device_id> g_devices;
+static std::once_flag g_devOnce;
+
+static std::unordered_set<cl_mem> g_allocatedBuffers;
+static std::mutex g_bufMutex;
+
+// Built-in GPU fill pipeline for stream-ordered clEnqueueFillBuffer
+static std::mutex g_fillMtx;
+static id<MTLComputePipelineState> g_fillPso1 = nil;
+static id<MTLComputePipelineState> g_fillPso4 = nil;
+static id<MTLComputePipelineState> g_fillPso8 = nil;
+
+static void ensureFillPipelines(id<MTLDevice> dev) {
+  std::lock_guard<std::mutex> lk(g_fillMtx);
+  if (g_fillPso4) return;
+  NSString* src =
+    @"#include <metal_stdlib>\n"
+     "using namespace metal;\n"
+     "kernel void fill1(device uchar* dst [[buffer(0)]], constant uchar& pat [[buffer(1)]], constant uint& n [[buffer(2)]], uint i [[thread_position_in_grid]]) { if (i < n) dst[i] = pat; }\n"
+     "kernel void fill4(device uint*  dst [[buffer(0)]], constant uint&  pat [[buffer(1)]], constant uint& n [[buffer(2)]], uint i [[thread_position_in_grid]]) { if (i < n) dst[i] = pat; }\n"
+     "kernel void fill8(device ulong* dst [[buffer(0)]], constant ulong& pat [[buffer(1)]], constant uint& n [[buffer(2)]], uint i [[thread_position_in_grid]]) { if (i < n) dst[i] = pat; }\n";
+  NSError* err = nil;
+  id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
+  g_fillPso1 = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"fill1"] error:&err];
+  g_fillPso4 = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"fill4"] error:&err];
+  g_fillPso8 = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"fill8"] error:&err];
+}
+
+static void enumerateDevices() {
+  std::call_once(g_devOnce, [] {
+    @autoreleasepool {
+      NSArray<id<MTLDevice>>* devs = MTLCopyAllDevices();
+      if (!devs || [devs count] == 0) {
+        id<MTLDevice> def = MTLCreateSystemDefaultDevice();
+        if (def) {
+          _cl_device_id d;
+          d.mtlDevice = (__bridge_retained void*)def;
+          g_devices.push_back(d);
+        }
+      } else {
+        for (id<MTLDevice> dev in devs) {
+          _cl_device_id d;
+          d.mtlDevice = (__bridge_retained void*)dev;
+          g_devices.push_back(d);
+        }
+      }
+    }
+  });
+}
+
+static id<MTLCommandBuffer> ensureCmdBuf(_cl_command_queue* q) {
+  if (!q->activeCmdBuf) {
+    id<MTLCommandQueue> mq = (__bridge id<MTLCommandQueue>)q->mtlQueue;
+    id<MTLCommandBuffer> cb = [mq commandBuffer];
+    q->activeCmdBuf = (__bridge_retained void*)cb;
+  }
+  return (__bridge id<MTLCommandBuffer>)q->activeCmdBuf;
+}
+
+static void endComputeEnc(_cl_command_queue* q) {
+  if (q->activeCompEnc) {
+    id<MTLComputeCommandEncoder> enc = (__bridge_transfer id<MTLComputeCommandEncoder>)q->activeCompEnc;
+    q->activeCompEnc = nullptr;
+    [enc endEncoding];
+  }
+}
+
+static id<MTLComputeCommandEncoder> ensureComputeEnc(_cl_command_queue* q) {
+  if (!q->activeCompEnc) {
+    id<MTLCommandBuffer> cb = ensureCmdBuf(q);
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    q->activeCompEnc = (__bridge_retained void*)enc;
+  }
+  return (__bridge id<MTLComputeCommandEncoder>)q->activeCompEnc;
+}
+
+static void commitQueueUnlocked(_cl_command_queue* q) {
+  endComputeEnc(q);
+  if (!q->activeCmdBuf) return;
+
+  id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>)q->activeCmdBuf;
+  q->activeCmdBuf = nullptr;
+  q->pendingDispatches = 0;
+
+  auto cbs = std::move(q->pendingCallbacks);
+  auto evs = std::move(q->pendingEvents);
+  dispatch_group_t grp = q->group;
+  dispatch_group_enter(grp);
+
+  [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+    int st = ([completed status] == MTLCommandBufferStatusError) ? CL_OUT_OF_RESOURCES : CL_COMPLETE;
+    if (st != CL_COMPLETE && [completed error]) {
+      fprintf(stderr, "Metal CommandBuffer Error: %s\n", [[[completed error] localizedDescription] UTF8String]);
+    }
+    for (auto& fn : cbs) fn();
+    for (cl_event ev : evs) {
+      if (ev) {
+        ev->status.store(st, std::memory_order_release);
+        releaseEvent(ev);
+      }
+    }
+    dispatch_group_leave(grp);
+  }];
+
+  [cb commit];
+}
+
+static const char CACHE_MAGIC[] = "PRPLL-METAL-V1\n";
+
+static std::string serializeProgram(const _cl_program* p) {
+  std::ostringstream oss;
+  oss << CACHE_MAGIC;
+  oss << p->kernelWgSizes.size() << "\n";
+  for (const auto& [kname, wg] : p->kernelWgSizes) {
+    uint64_t mask = 0;
+    if (auto it = p->kernelBufMasks.find(kname); it != p->kernelBufMasks.end()) mask = it->second;
+    oss << kname << " " << wg << " " << mask << "\n";
+  }
+  oss << p->mslSource;
+  return oss.str();
+}
+
+static bool deserializeProgram(_cl_program* p, const std::string& blob) {
+  if (!blob.starts_with(CACHE_MAGIC)) return false;
+  std::istringstream iss(blob.substr(sizeof(CACHE_MAGIC) - 1));
+  size_t count = 0;
+  if (!(iss >> count)) return false;
+  for (size_t i = 0; i < count; ++i) {
+    std::string kname;
+    int wg = 256;
+    uint64_t mask = 0;
+    if (!(iss >> kname >> wg >> mask)) return false;
+    p->kernelWgSizes[kname] = wg;
+    p->kernelBufMasks[kname] = mask;
+  }
+  if (iss.peek() == '\n') iss.get();
+  std::ostringstream rest;
+  rest << iss.rdbuf();
+  p->mslSource = rest.str();
+  return !p->mslSource.empty();
+}
+
+static int buildMetalLibrary(_cl_program* prog) {
+  @autoreleasepool {
+    if (prog->mtlLibrary) return CL_SUCCESS;
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)prog->context->dev->mtlDevice;
+    MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+    if (@available(macOS 15.0, *)) {
+      opts.mathMode = MTLMathModeSafe;
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+      opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+    }
+
+    NSError* err = nil;
+    NSString* nsSrc = [[NSString alloc] initWithBytes:prog->mslSource.data()
+                                               length:prog->mslSource.size()
+                                             encoding:NSUTF8StringEncoding];
+    id<MTLLibrary> lib = [dev newLibraryWithSource:nsSrc options:opts error:&err];
+    if (!lib) {
+      prog->buildLog = err ? [[err localizedDescription] UTF8String] : "Unknown Metal compile error";
+      static std::atomic<int> failIdx{0};
+      int idx = failIdx++;
+      if (idx < 10) {
+        std::string dumpName = "prpll_metal_fail_" + std::to_string(idx) + ".metal";
+        std::ofstream df(dumpName);
+        df << "// ERROR: " << prog->buildLog << "\n" << prog->mslSource;
+        fprintf(stderr, "Metal shader compile failed (dumped to %s):\n%s\n",
+                dumpName.c_str(), prog->buildLog.c_str());
+      }
+      return CL_BUILD_PROGRAM_FAILURE;
+    }
+    prog->mtlLibrary = (__bridge_retained void*)lib;
+    prog->compiled = true;
+    return CL_SUCCESS;
+  }
+}
+
+extern "C" {
+
+unsigned clGetPlatformIDs(unsigned num, cl_platform_id* platforms, unsigned* numRet) {
+  static _cl_platform_id s_plat;
+  if (numRet) *numRet = 1;
+  if (platforms && num >= 1) platforms[0] = &s_plat;
+  return CL_SUCCESS;
+}
+
+int clGetDeviceIDs(cl_platform_id, cl_device_type, unsigned num, cl_device_id* devices, unsigned* numRet) {
+  enumerateDevices();
+  unsigned n = unsigned(g_devices.size());
+  if (numRet) *numRet = n;
+  if (devices) {
+    for (unsigned i = 0; i < std::min(num, n); ++i) devices[i] = &g_devices[i];
+  }
+  return n > 0 ? CL_SUCCESS : CL_DEVICE_NOT_FOUND;
+}
+
+cl_context clCreateContext(const intptr_t*, unsigned nDevices, const cl_device_id* devices,
+                           void (*)(const char*, const void*, size_t, void*), void*, int* err) {
+  @autoreleasepool {
+    if (!devices || nDevices == 0) { if (err) *err = CL_INVALID_DEVICE; return nullptr; }
+    auto* ctx = new _cl_context;
+    ctx->dev = devices[0];
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx->dev->mtlDevice;
+    id<MTLBuffer> dummy = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    memset([dummy contents], 0, 64);
+    ctx->dummyBuf = (__bridge_retained void*)dummy;
+    ensureFillPipelines(dev);
+    if (err) *err = CL_SUCCESS;
+    return ctx;
+  }
+}
+
+int clReleaseContext(cl_context ctx) {
+  @autoreleasepool {
+    if (ctx) {
+      if (ctx->dummyBuf) { id<MTLBuffer> b = (__bridge_transfer id<MTLBuffer>)ctx->dummyBuf; (void)b; }
+      delete ctx;
+    }
+    return CL_SUCCESS;
+  }
+}
+
+cl_program clCreateProgramWithSource(cl_context ctx, unsigned count, const char** strings,
+                                     const size_t* lengths, int* err) {
+  auto* p = new _cl_program;
+  p->context = ctx;
+  for (unsigned i = 0; i < count; ++i) {
+    if (lengths && lengths[i]) p->source.append(strings[i], lengths[i]);
+    else p->source.append(strings[i]);
+  }
+  if (err) *err = CL_SUCCESS;
+  return p;
+}
+
+cl_program clCreateProgramWithBinary(cl_context ctx, unsigned, const cl_device_id*, const size_t* lengths,
+                                     const unsigned char** binaries, int* binaryStatus, int* err) {
+  auto* p = new _cl_program;
+  p->context = ctx;
+  if (lengths && binaries && lengths[0] > 0) {
+    std::string blob((const char*)binaries[0], lengths[0]);
+    if (!deserializeProgram(p, blob)) {
+      if (binaryStatus) binaryStatus[0] = CL_INVALID_BINARY;
+      if (err) *err = CL_INVALID_BINARY;
+      return p;
+    }
+    int rc = buildMetalLibrary(p);
+    if (rc != CL_SUCCESS) {
+      if (binaryStatus) binaryStatus[0] = CL_INVALID_BINARY;
+      if (err) *err = CL_INVALID_BINARY;
+      return p;
+    }
+    if (binaryStatus) binaryStatus[0] = CL_SUCCESS;
+  }
+  if (err) *err = CL_SUCCESS;
+  return p;
+}
+
+int clCompileProgram(cl_program prog, unsigned, const cl_device_id*, const char* options,
+                     unsigned numHeaders, const cl_program* headers, const char* const* headerNames,
+                     void (*)(cl_program, void*), void*) {
+  if (!prog) return CL_INVALID_PROGRAM;
+  std::vector<std::pair<std::string, std::string>> hdrs;
+  for (unsigned i = 0; i < numHeaders; ++i) {
+    if (headers[i] && headerNames[i]) {
+      hdrs.emplace_back(headerNames[i], headers[i]->source);
+    }
+  }
+  try {
+    prog->buildOptions = options ? options : "";
+    auto res = compileOpenCLToMSL(prog->source, prog->buildOptions, hdrs);
+    prog->mslSource = std::move(res.mslSource);
+    prog->kernelWgSizes = std::move(res.kernelWgSizes);
+    prog->kernelBufMasks = std::move(res.kernelBufMasks);
+    return buildMetalLibrary(prog);
+  } catch (const std::exception& e) {
+    prog->buildLog = e.what();
+    return CL_COMPILE_PROGRAM_FAILURE;
+  }
+}
+
+cl_program clLinkProgram(cl_context ctx, unsigned, const cl_device_id*, const char*,
+                         unsigned nProgs, const cl_program* progs,
+                         void (*)(cl_program, void*), void*, int* err) {
+  @autoreleasepool {
+    if (!progs || nProgs == 0 || !progs[0] || !progs[0]->mtlLibrary) {
+      if (err) *err = CL_LINK_PROGRAM_FAILURE;
+      return nullptr;
+    }
+    auto* linked = new _cl_program;
+    linked->context = ctx;
+    linked->mslSource = progs[0]->mslSource;
+    linked->buildOptions = progs[0]->buildOptions;
+    linked->kernelWgSizes = progs[0]->kernelWgSizes;
+    linked->kernelBufMasks = progs[0]->kernelBufMasks;
+    id<MTLLibrary> lib = (__bridge id<MTLLibrary>)progs[0]->mtlLibrary;
+    linked->mtlLibrary = (__bridge_retained void*)lib;
+    linked->compiled = true;
+    if (err) *err = CL_SUCCESS;
+    return linked;
+  }
+}
+
+int clBuildProgram(cl_program prog, unsigned nDevices, const cl_device_id* devices,
+                   const char* options, void (*)(cl_program, void*), void*) {
+  if (!prog) return CL_INVALID_PROGRAM;
+  if (prog->mtlLibrary) return CL_SUCCESS;
+  if (!prog->mslSource.empty()) return buildMetalLibrary(prog);
+  return clCompileProgram(prog, nDevices, devices, options, 0, nullptr, nullptr, nullptr, nullptr);
+}
+
+int clReleaseProgram(cl_program p) {
+  @autoreleasepool {
+    if (p) {
+      if (p->mtlLibrary) { id<MTLLibrary> lib = (__bridge_transfer id<MTLLibrary>)p->mtlLibrary; (void)lib; }
+      delete p;
+    }
+    return CL_SUCCESS;
+  }
+}
+
+int clGetProgramBuildInfo(cl_program prog, cl_device_id, cl_program_build_info info,
+                          size_t size, void* value, size_t* sizeRet) {
+  if (!prog) return CL_INVALID_PROGRAM;
+  if (info == CL_PROGRAM_BUILD_LOG) {
+    size_t len = prog->buildLog.size() + 1;
+    if (sizeRet) *sizeRet = len;
+    if (value && size >= len) memcpy(value, prog->buildLog.c_str(), len);
+  }
+  return CL_SUCCESS;
+}
+
+int clGetProgramInfo(cl_program prog, cl_program_info info, size_t size, void* value, size_t* sizeRet) {
+  if (!prog) return CL_INVALID_PROGRAM;
+  std::string blob = serializeProgram(prog);
+  if (info == CL_PROGRAM_BINARY_SIZES) {
+    size_t sz = blob.size();
+    if (sizeRet) *sizeRet = sizeof(size_t);
+    if (value && size >= sizeof(size_t)) memcpy(value, &sz, sizeof(size_t));
+  } else if (info == CL_PROGRAM_BINARIES) {
+    if (sizeRet) *sizeRet = sizeof(unsigned char*);
+    if (value && size >= sizeof(unsigned char*)) {
+      auto* const* ptrs = (unsigned char**)value;
+      if (ptrs[0]) memcpy(ptrs[0], blob.data(), blob.size());
+    }
+  }
+  return CL_SUCCESS;
+}
+
+cl_kernel clCreateKernel(cl_program prog, const char* name, int* err) {
+  @autoreleasepool {
+    if (!prog || !prog->mtlLibrary) { if (err) *err = CL_INVALID_PROGRAM; return nullptr; }
+    id<MTLLibrary> lib = (__bridge id<MTLLibrary>)prog->mtlLibrary;
+    id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
+    if (!fn) {
+      if (err) *err = CL_INVALID_KERNEL_NAME;
+      return nullptr;
+    }
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)prog->context->dev->mtlDevice;
+    NSError* nsErr = nil;
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&nsErr];
+    if (!pso) {
+      fprintf(stderr, "Metal pipeline creation failed for '%s': %s\n",
+              name, nsErr ? [[nsErr localizedDescription] UTF8String] : "?");
+      if (err) *err = CL_INVALID_KERNEL;
+      return nullptr;
+    }
+    auto* k = new _cl_kernel;
+    k->pso = (__bridge_retained void*)pso;
+    k->name = name;
+    if (auto it = prog->kernelWgSizes.find(name); it != prog->kernelWgSizes.end()) {
+      k->reqWorkGroupSize = it->second;
+    }
+    if (auto it = prog->kernelBufMasks.find(name); it != prog->kernelBufMasks.end()) {
+      k->bufferArgMask = it->second;
+    }
+    if (err) *err = CL_SUCCESS;
+    return k;
+  }
+}
+
+int clReleaseKernel(cl_kernel k) {
+  @autoreleasepool {
+    if (k) {
+      if (k->pso) { id<MTLComputePipelineState> p = (__bridge_transfer id<MTLComputePipelineState>)k->pso; (void)p; }
+      delete k;
+    }
+    return CL_SUCCESS;
+  }
+}
+
+int clSetKernelArg(cl_kernel k, unsigned pos, size_t size, const void* value) {
+  if (!k || pos >= _cl_kernel::MAX_ARGS) return CL_INVALID_ARG_INDEX;
+  if (int(pos) >= k->numArgs) k->numArgs = int(pos) + 1;
+
+  auto& slot = k->args[pos];
+  bool isBufParam = ((k->bufferArgMask >> pos) & 1ULL) != 0;
+
+  if (isBufParam) {
+    slot.isBuf = true;
+    slot.buf = (value && size == sizeof(cl_mem)) ? *(const cl_mem*)value : nullptr;
+    slot.size = sizeof(cl_mem);
+    return CL_SUCCESS;
+  }
+
+  if (size == sizeof(cl_mem) && value) {
+    cl_mem cand = *(const cl_mem*)value;
+    if (cand) {
+      std::lock_guard<std::mutex> lk(g_bufMutex);
+      if (g_allocatedBuffers.contains(cand)) {
+        slot.isBuf = true;
+        slot.buf = cand;
+        slot.size = size;
+        return CL_SUCCESS;
+      }
+    }
+  }
+
+  slot.isBuf = false;
+  slot.buf = nullptr;
+  slot.size = std::min(size, sizeof(slot.scalar));
+  if (value && slot.size > 0) memcpy(slot.scalar, value, slot.size);
+  return CL_SUCCESS;
+}
+
+cl_mem clCreateBuffer(cl_context ctx, cl_mem_flags flags, size_t size, void* hostPtr, int* err) {
+  @autoreleasepool {
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx->dev->mtlDevice;
+    size_t allocSz = std::max<size_t>(size, 16);
+    id<MTLBuffer> mb = nil;
+    if ((flags & CL_MEM_COPY_HOST_PTR) && hostPtr) {
+      mb = [dev newBufferWithBytes:hostPtr length:allocSz options:MTLResourceStorageModeShared];
+    } else {
+      mb = [dev newBufferWithLength:allocSz options:MTLResourceStorageModeShared];
+    }
+    if (!mb) {
+      if (err) *err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
+      return nullptr;
+    }
+    auto* b = new _cl_mem;
+    b->mtlBuffer = (__bridge_retained void*)mb;
+    b->size = size;
+    {
+      std::lock_guard<std::mutex> lk(g_bufMutex);
+      g_allocatedBuffers.insert(b);
+    }
+    if (err) *err = CL_SUCCESS;
+    return b;
+  }
+}
+
+int clReleaseMemObject(cl_mem buf) {
+  @autoreleasepool {
+    if (buf) {
+      {
+        std::lock_guard<std::mutex> lk(g_bufMutex);
+        g_allocatedBuffers.erase(buf);
+      }
+      if (buf->mtlBuffer) { id<MTLBuffer> mb = (__bridge_transfer id<MTLBuffer>)buf->mtlBuffer; (void)mb; }
+      delete buf;
+    }
+    return CL_SUCCESS;
+  }
+}
+
+cl_command_queue clCreateCommandQueueWithProperties(cl_context ctx, cl_device_id devId,
+                                                    const cl_queue_properties* props, int* err) {
+  @autoreleasepool {
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)(devId ? devId->mtlDevice : ctx->dev->mtlDevice);
+    id<MTLCommandQueue> mq = [dev newCommandQueueWithMaxCommandBufferCount:256];
+    if (!mq) { if (err) *err = CL_OUT_OF_RESOURCES; return nullptr; }
+
+    auto* q = new _cl_command_queue;
+    q->context = ctx;
+    q->mtlQueue = (__bridge_retained void*)mq;
+    q->group = dispatch_group_create();
+    if (props) {
+      for (int i = 0; props[i]; i += 2) {
+        if (props[i] == CL_QUEUE_PROPERTIES && (props[i + 1] & CL_QUEUE_PROFILING_ENABLE)) {
+          q->profiling = true;
+        }
+      }
+    }
+    if (err) *err = CL_SUCCESS;
+    return q;
+  }
+}
+
+cl_command_queue clCreateCommandQueueWithPropertiesAPPLE(cl_context ctx, cl_device_id devId,
+                                                         const cl_queue_properties* props, int* err) {
+  return clCreateCommandQueueWithProperties(ctx, devId, props, err);
+}
+
+int clReleaseCommandQueue(cl_command_queue q) {
+  @autoreleasepool {
+    if (q) {
+      clFinish(q);
+      if (q->mtlQueue) { id<MTLCommandQueue> mq = (__bridge_transfer id<MTLCommandQueue>)q->mtlQueue; (void)mq; }
+      delete q;
+    }
+    return CL_SUCCESS;
+  }
+}
+
+int clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, unsigned workDim,
+                           const size_t*, const size_t* globalSize, const size_t* localSize,
+                           unsigned, const cl_event*, cl_event* event) {
+  if (!q || !k) return CL_INVALID_VALUE;
+  @autoreleasepool {
+    std::lock_guard<std::mutex> lk(q->mtx);
+
+    size_t gsX = globalSize[0];
+    size_t lsX = localSize ? localSize[0] : size_t(k->reqWorkGroupSize);
+    size_t gsY = (workDim > 1) ? globalSize[1] : 1;
+    size_t lsY = (workDim > 1 && localSize) ? localSize[1] : 1;
+    size_t groupsX = (gsX + lsX - 1) / lsX;
+    size_t groupsY = (gsY + lsY - 1) / lsY;
+
+    id<MTLBuffer> dummy = (__bridge id<MTLBuffer>)q->context->dummyBuf;
+    id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)k->pso;
+
+    if (event && q->profiling) {
+      commitQueueUnlocked(q);
+      id<MTLCommandQueue> mq = (__bridge id<MTLCommandQueue>)q->mtlQueue;
+      id<MTLCommandBuffer> cb = [mq commandBuffer];
+      id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+      [enc setComputePipelineState:pso];
+      for (int i = 0; i < k->numArgs; ++i) {
+        const auto& a = k->args[i];
+        if (a.isBuf) {
+          id<MTLBuffer> mb = (a.buf && a.buf->mtlBuffer) ? (__bridge id<MTLBuffer>)a.buf->mtlBuffer : dummy;
+          [enc setBuffer:mb offset:0 atIndex:i];
+        } else if (a.size > 0) {
+          [enc setBytes:a.scalar length:a.size atIndex:i];
+        }
+      }
+      [enc dispatchThreadgroups:MTLSizeMake(groupsX, groupsY, 1)
+          threadsPerThreadgroup:MTLSizeMake(lsX, lsY, 1)];
+      [enc endEncoding];
+
+      auto* ev = new _cl_event;
+      ev->ownerQueue = q;
+      ev->status.store(CL_RUNNING, std::memory_order_relaxed);
+      ev->hasTimings = true;
+      ev->commandType = CL_COMMAND_NDRANGE_KERNEL;
+      retainEvent(ev); // 1 ref for completion block, 1 ref for caller
+
+      dispatch_group_t grp = q->group;
+      dispatch_group_enter(grp);
+      [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        double t0 = [done GPUStartTime];
+        double t1 = [done GPUEndTime];
+        ev->startNs = 0;
+        ev->endNs   = (t1 > t0) ? u64((t1 - t0) * 1e9) : 0;
+        ev->status.store(([done status] == MTLCommandBufferStatusError) ? CL_OUT_OF_RESOURCES : CL_COMPLETE,
+                         std::memory_order_release);
+        releaseEvent(ev);
+        dispatch_group_leave(grp);
+      }];
+      [cb commit];
+      *event = ev;
+      return CL_SUCCESS;
+    }
+
+    id<MTLComputeCommandEncoder> enc = ensureComputeEnc(q);
+    [enc setComputePipelineState:pso];
+    for (int i = 0; i < k->numArgs; ++i) {
+      const auto& a = k->args[i];
+      if (a.isBuf) {
+        id<MTLBuffer> mb = (a.buf && a.buf->mtlBuffer) ? (__bridge id<MTLBuffer>)a.buf->mtlBuffer : dummy;
+        [enc setBuffer:mb offset:0 atIndex:i];
+      } else if (a.size > 0) {
+        [enc setBytes:a.scalar length:a.size atIndex:i];
+      }
+    }
+    [enc dispatchThreadgroups:MTLSizeMake(groupsX, groupsY, 1)
+        threadsPerThreadgroup:MTLSizeMake(lsX, lsY, 1)];
+
+    if (event) {
+      auto* ev = new _cl_event;
+      ev->ownerQueue = q;
+      ev->status.store(CL_RUNNING, std::memory_order_relaxed);
+      ev->commandType = CL_COMMAND_NDRANGE_KERNEL;
+      enqueuePendingEvent(q, ev);
+      *event = ev;
+    }
+
+    if (++q->pendingDispatches >= 600) {
+      commitQueueUnlocked(q);
+    }
+    return CL_SUCCESS;
+  }
+}
+
+int clEnqueueReadBuffer(cl_command_queue q, cl_mem buf, cl_bool blocking,
+                        size_t offset, size_t size, void* ptr,
+                        unsigned, const cl_event*, cl_event* event) {
+  if (!q || !buf || !ptr) return CL_INVALID_VALUE;
+  @autoreleasepool {
+    if (blocking) {
+      clFinish(q);
+      id<MTLBuffer> mb = (__bridge id<MTLBuffer>)buf->mtlBuffer;
+      memcpy(ptr, static_cast<const char*>([mb contents]) + offset, size);
+      if (event) {
+        auto* ev = new _cl_event;
+        ev->status.store(CL_COMPLETE, std::memory_order_relaxed);
+        ev->commandType = CL_COMMAND_READ_BUFFER;
+        *event = ev;
+      }
+      return CL_SUCCESS;
+    }
+
+    std::lock_guard<std::mutex> lk(q->mtx);
+    ensureCmdBuf(q);
+    id<MTLBuffer> mb = (__bridge id<MTLBuffer>)buf->mtlBuffer;
+    q->pendingCallbacks.emplace_back([mb, offset, size, ptr]() {
+      memcpy(ptr, static_cast<const char*>([mb contents]) + offset, size);
+    });
+    if (event) {
+      auto* ev = new _cl_event;
+      ev->ownerQueue = q;
+      ev->status.store(CL_RUNNING, std::memory_order_relaxed);
+      ev->commandType = CL_COMMAND_READ_BUFFER;
+      enqueuePendingEvent(q, ev);
+      *event = ev;
+    }
+    commitQueueUnlocked(q);
+    return CL_SUCCESS;
+  }
+}
+
+int clEnqueueWriteBuffer(cl_command_queue q, cl_mem buf, cl_bool blocking,
+                         size_t offset, size_t size, const void* ptr,
+                         unsigned, const cl_event*, cl_event* event) {
+  if (!q || !buf || !ptr) return CL_INVALID_VALUE;
+  @autoreleasepool {
+    if (blocking) {
+      clFinish(q);
+      id<MTLBuffer> mb = (__bridge id<MTLBuffer>)buf->mtlBuffer;
+      memcpy(static_cast<char*>([mb contents]) + offset, ptr, size);
+      if (event) {
+        auto* ev = new _cl_event;
+        ev->status.store(CL_COMPLETE, std::memory_order_relaxed);
+        ev->commandType = CL_COMMAND_WRITE_BUFFER;
+        *event = ev;
+      }
+      return CL_SUCCESS;
+    }
+
+    std::lock_guard<std::mutex> lk(q->mtx);
+    endComputeEnc(q);
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)q->context->dev->mtlDevice;
+    id<MTLBuffer> stage = [dev newBufferWithBytes:ptr length:size options:MTLResourceStorageModeShared];
+    id<MTLBuffer> dst   = (__bridge id<MTLBuffer>)buf->mtlBuffer;
+    id<MTLCommandBuffer> cb = ensureCmdBuf(q);
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit copyFromBuffer:stage sourceOffset:0 toBuffer:dst destinationOffset:offset size:size];
+    [blit endEncoding];
+    if (event) {
+      auto* ev = new _cl_event;
+      ev->ownerQueue = q;
+      ev->status.store(CL_RUNNING, std::memory_order_relaxed);
+      ev->commandType = CL_COMMAND_WRITE_BUFFER;
+      enqueuePendingEvent(q, ev);
+      *event = ev;
+    }
+    return CL_SUCCESS;
+  }
+}
+
+int clEnqueueCopyBuffer(cl_command_queue q, cl_mem src, cl_mem dst,
+                        size_t srcOffset, size_t dstOffset, size_t size,
+                        unsigned, const cl_event*, cl_event* event) {
+  if (!q || !src || !dst) return CL_INVALID_VALUE;
+  @autoreleasepool {
+    std::lock_guard<std::mutex> lk(q->mtx);
+    endComputeEnc(q);
+    id<MTLCommandBuffer> cb = ensureCmdBuf(q);
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit copyFromBuffer:(__bridge id<MTLBuffer>)src->mtlBuffer sourceOffset:srcOffset
+                toBuffer:(__bridge id<MTLBuffer>)dst->mtlBuffer destinationOffset:dstOffset
+                    size:size];
+    [blit endEncoding];
+    if (event) {
+      auto* ev = new _cl_event;
+      ev->ownerQueue = q;
+      ev->status.store(CL_RUNNING, std::memory_order_relaxed);
+      ev->commandType = CL_COMMAND_COPY_BUFFER;
+      enqueuePendingEvent(q, ev);
+      *event = ev;
+    }
+    return CL_SUCCESS;
+  }
+}
+
+int clEnqueueFillBuffer(cl_command_queue q, cl_mem buf, const void* pattern,
+                        size_t patternSize, size_t offset, size_t size,
+                        unsigned, const cl_event*, cl_event* event) {
+  if (!q || !buf || !pattern) return CL_INVALID_VALUE;
+  @autoreleasepool {
+    std::lock_guard<std::mutex> lk(q->mtx);
+    id<MTLComputeCommandEncoder> enc = ensureComputeEnc(q);
+    id<MTLBuffer> mb = (__bridge id<MTLBuffer>)buf->mtlBuffer;
+
+    if (patternSize == 8 && size % 8 == 0) {
+      uint32_t n = uint32_t(size / 8);
+      [enc setComputePipelineState:g_fillPso8];
+      [enc setBuffer:mb offset:offset atIndex:0];
+      [enc setBytes:pattern length:8 atIndex:1];
+      [enc setBytes:&n length:4 atIndex:2];
+      [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min(n, 256u), 1, 1)];
+    } else if (patternSize == 4 && size % 4 == 0) {
+      uint32_t n = uint32_t(size / 4);
+      [enc setComputePipelineState:g_fillPso4];
+      [enc setBuffer:mb offset:offset atIndex:0];
+      [enc setBytes:pattern length:4 atIndex:1];
+      [enc setBytes:&n length:4 atIndex:2];
+      [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min(n, 256u), 1, 1)];
+    } else if (patternSize == 1) {
+      uint32_t n = uint32_t(size);
+      [enc setComputePipelineState:g_fillPso1];
+      [enc setBuffer:mb offset:offset atIndex:0];
+      [enc setBytes:pattern length:1 atIndex:1];
+      [enc setBytes:&n length:4 atIndex:2];
+      [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min(n, 256u), 1, 1)];
+    } else {
+      return CL_INVALID_VALUE;
+    }
+
+    if (event) {
+      auto* ev = new _cl_event;
+      ev->ownerQueue = q;
+      ev->status.store(CL_RUNNING, std::memory_order_relaxed);
+      ev->commandType = CL_COMMAND_FILL_BUFFER;
+      enqueuePendingEvent(q, ev);
+      *event = ev;
+    }
+    return CL_SUCCESS;
+  }
+}
+
+void* clEnqueueMapBuffer(cl_command_queue q, cl_mem buf, cl_bool blocking, cl_map_flags,
+                         size_t offset, size_t, unsigned, const cl_event*, cl_event* event, int* err) {
+  if (event) *event = nullptr;
+  if (!buf || !buf->mtlBuffer) { if (err) *err = CL_INVALID_VALUE; return nullptr; }
+  if (blocking && q) clFinish(q);
+  id<MTLBuffer> mb = (__bridge id<MTLBuffer>)buf->mtlBuffer;
+  if (err) *err = CL_SUCCESS;
+  return static_cast<char*>([mb contents]) + offset;
+}
+
+int clEnqueueUnmapMemObject(cl_command_queue, cl_mem, void*, unsigned, const cl_event*, cl_event* event) {
+  if (event) *event = nullptr;
+  return CL_SUCCESS;
+}
+
+int clEnqueueMarkerWithWaitList(cl_command_queue q, unsigned nWaits, const cl_event* waits, cl_event* event) {
+  if (!q) return CL_INVALID_VALUE;
+  // Flush signaling queues outside q->mtx to avoid lock inversion across multi-queues
+  if (nWaits > 0 && waits) {
+    for (unsigned i = 0; i < nWaits; ++i) {
+      if (waits[i] && waits[i]->ownerQueue && waits[i]->ownerQueue != q) {
+        clFlush(waits[i]->ownerQueue);
+      }
+    }
+  }
+  @autoreleasepool {
+    std::lock_guard<std::mutex> lk(q->mtx);
+    if (nWaits > 0 && waits) {
+      endComputeEnc(q);
+      id<MTLCommandBuffer> cb = ensureCmdBuf(q);
+      for (unsigned i = 0; i < nWaits; ++i) {
+        if (waits[i] && waits[i]->mtlEvent) {
+          [cb encodeWaitForEvent:(__bridge id<MTLEvent>)waits[i]->mtlEvent value:waits[i]->signalVal];
+        }
+      }
+    }
+    if (event) {
+      auto* ev = new _cl_event;
+      ev->ownerQueue = q;
+      ev->status.store(CL_RUNNING, std::memory_order_relaxed);
+      ev->commandType = CL_COMMAND_MARKER;
+
+      id<MTLDevice> dev = (__bridge id<MTLDevice>)q->context->dev->mtlDevice;
+      id<MTLEvent> me = [dev newEvent];
+      ev->mtlEvent = (__bridge_retained void*)me;
+      ev->signalVal = 1;
+
+      endComputeEnc(q);
+      id<MTLCommandBuffer> cb = ensureCmdBuf(q);
+      [cb encodeSignalEvent:me value:1];
+      enqueuePendingEvent(q, ev);
+      *event = ev;
+    }
+    return CL_SUCCESS;
+  }
+}
+
+int clFlush(cl_command_queue q) {
+  if (!q) return CL_SUCCESS;
+  @autoreleasepool {
+    std::lock_guard<std::mutex> lk(q->mtx);
+    commitQueueUnlocked(q);
+    return CL_SUCCESS;
+  }
+}
+
+int clFinish(cl_command_queue q) {
+  if (!q) return CL_SUCCESS;
+  clFlush(q);
+  dispatch_group_wait(q->group, DISPATCH_TIME_FOREVER);
+  return CL_SUCCESS;
+}
+
+int clReleaseEvent(cl_event ev) {
+  releaseEvent(ev);
+  return CL_SUCCESS;
+}
+
+int clWaitForEvents(unsigned n, const cl_event* events) {
+  for (unsigned i = 0; i < n; ++i) {
+    cl_event ev = events[i];
+    if (!ev) continue;
+    if (ev->status.load(std::memory_order_acquire) == CL_RUNNING && ev->ownerQueue) {
+      clFlush(ev->ownerQueue);
+    }
+    while (ev->status.load(std::memory_order_acquire) == CL_RUNNING) {
+      usleep(50);
+    }
+  }
+  return CL_SUCCESS;
+}
+
+int clGetEventInfo(cl_event ev, cl_event_info info, size_t size, void* value, size_t* sizeRet) {
+  if (!ev) return CL_INVALID_VALUE;
+  if (info == CL_EVENT_COMMAND_EXECUTION_STATUS) {
+    int st = ev->status.load(std::memory_order_acquire);
+    if (sizeRet) *sizeRet = sizeof(int);
+    if (value && size >= sizeof(int)) memcpy(value, &st, sizeof(int));
+  } else if (info == CL_EVENT_COMMAND_TYPE) {
+    u32 t = ev->commandType;
+    if (sizeRet) *sizeRet = sizeof(u32);
+    if (value && size >= sizeof(u32)) memcpy(value, &t, sizeof(u32));
+  }
+  return CL_SUCCESS;
+}
+
+int clGetEventProfilingInfo(cl_event ev, cl_profiling_info info, size_t size, void* value, size_t* sizeRet) {
+  if (!ev || !ev->hasTimings) return CL_PROFILING_INFO_NOT_AVAILABLE;
+  u64 ts = (info == CL_PROFILING_COMMAND_END || info == CL_PROFILING_COMMAND_COMPLETE) ? ev->endNs : 0;
+  if (sizeRet) *sizeRet = sizeof(u64);
+  if (value && size >= sizeof(u64)) memcpy(value, &ts, sizeof(u64));
+  return CL_SUCCESS;
+}
+
+int clGetDeviceInfo(cl_device_id d, cl_device_info info, size_t size, void* value, size_t* sizeRet) {
+  if (!d || !d->mtlDevice) return CL_INVALID_DEVICE;
+  @autoreleasepool {
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)d->mtlDevice;
+    switch (info) {
+    case CL_DEVICE_NAME: {
+      const char* s = [[dev name] UTF8String];
+      size_t len = strlen(s) + 1;
+      if (sizeRet) *sizeRet = len;
+      if (value && size >= len) memcpy(value, s, len);
+      return CL_SUCCESS;
+    }
+    case CL_DEVICE_VENDOR_ID: {
+      u32 vid = 0x106B; // Apple
+      if (sizeRet) *sizeRet = sizeof(vid);
+      if (value && size >= sizeof(vid)) memcpy(value, &vid, sizeof(vid));
+      return CL_SUCCESS;
+    }
+    case CL_DEVICE_DOUBLE_FP_CONFIG: {
+      u64 cfg = 0; // No native FP64 on Apple Silicon Metal -> activates NO_FP64=1
+      if (sizeRet) *sizeRet = sizeof(cfg);
+      if (value && size >= sizeof(cfg)) memcpy(value, &cfg, sizeof(cfg));
+      return CL_SUCCESS;
+    }
+    case CL_DEVICE_MAX_WORK_GROUP_SIZE: {
+      size_t wg = [dev maxThreadsPerThreadgroup].width;
+      if (sizeRet) *sizeRet = sizeof(wg);
+      if (value && size >= sizeof(wg)) memcpy(value, &wg, sizeof(wg));
+      return CL_SUCCESS;
+    }
+    case CL_DEVICE_LOCAL_MEM_SIZE: {
+      u64 lmem = [dev maxThreadgroupMemoryLength];
+      if (sizeRet) *sizeRet = sizeof(lmem);
+      if (value && size >= sizeof(lmem)) memcpy(value, &lmem, sizeof(lmem));
+      return CL_SUCCESS;
+    }
+    case CL_DEVICE_GLOBAL_MEM_SIZE: {
+      u64 gmem = [dev recommendedMaxWorkingSetSize];
+      if (sizeRet) *sizeRet = sizeof(gmem);
+      if (value && size >= sizeof(gmem)) memcpy(value, &gmem, sizeof(gmem));
+      return CL_SUCCESS;
+    }
+    case CL_DEVICE_GLOBAL_FREE_MEMORY_AMD: {
+      u64 maxMem  = [dev recommendedMaxWorkingSetSize];
+      u64 usedMem = [dev currentAllocatedSize];
+      u64 freeKB  = (maxMem > usedMem ? (maxMem - usedMem) : (maxMem / 2)) / 1024;
+      if (sizeRet) *sizeRet = sizeof(freeKB);
+      if (value && size >= sizeof(freeKB)) memcpy(value, &freeKB, sizeof(freeKB));
+      return CL_SUCCESS;
+    }
+    case CL_DEVICE_GLOBAL_MEM_CACHE_SIZE: {
+      u64 l2 = 16ULL * 1024 * 1024;
+      if (sizeRet) *sizeRet = sizeof(l2);
+      if (value && size >= sizeof(l2)) memcpy(value, &l2, sizeof(l2));
+      return CL_SUCCESS;
+    }
+    case CL_DRIVER_VERSION:
+    case CL_DEVICE_VERSION: {
+      NSString* osVer = [[NSProcessInfo processInfo] operatingSystemVersionString];
+      std::string vs = "Metal (" + std::string([osVer UTF8String]) + ")";
+      size_t len = vs.size() + 1;
+      if (sizeRet) *sizeRet = len;
+      if (value && size >= len) memcpy(value, vs.c_str(), len);
+      return CL_SUCCESS;
+    }
+    case CL_DEVICE_PLATFORM: {
+      cl_platform_id p = nullptr;
+      clGetPlatformIDs(1, &p, nullptr);
+      if (sizeRet) *sizeRet = sizeof(p);
+      if (value && size >= sizeof(p)) memcpy(value, &p, sizeof(p));
+      return CL_SUCCESS;
+    }
+    default:
+      return CL_INVALID_VALUE;
+    }
+  }
+}
+
+int clGetPlatformInfo(cl_platform_id, cl_device_info info, size_t size, void* value, size_t* sizeRet) {
+  const char* s = (info == CL_PLATFORM_NAME) ? "Apple Metal" : "Metal 3 (PRPLL Metal Backend)";
+  size_t len = strlen(s) + 1;
+  if (sizeRet) *sizeRet = len;
+  if (value && size >= len) memcpy(value, s, len);
+  return CL_SUCCESS;
+}
+
+int clGetCommandQueueInfo(cl_command_queue q, cl_command_queue_info info, size_t size, void* value, size_t* sizeRet) {
+  if (!q) return CL_INVALID_VALUE;
+  if (info == CL_QUEUE_CONTEXT) {
+    if (sizeRet) *sizeRet = sizeof(cl_context);
+    if (value && size >= sizeof(cl_context)) memcpy(value, &q->context, sizeof(cl_context));
+    return CL_SUCCESS;
+  } else if (info == CL_QUEUE_DEVICE) {
+    if (sizeRet) *sizeRet = sizeof(cl_device_id);
+    if (value && size >= sizeof(cl_device_id)) memcpy(value, &q->context->dev, sizeof(cl_device_id));
+    return CL_SUCCESS;
+  }
+  return CL_INVALID_VALUE;
+}
+
+int clGetKernelInfo(cl_kernel k, cl_kernel_info info, size_t size, void* value, size_t* sizeRet) {
+  if (!k) return CL_INVALID_KERNEL;
+  if (info == CL_KERNEL_NUM_ARGS) {
+    int n = k->numArgs;
+    if (sizeRet) *sizeRet = sizeof(n);
+    if (value && size >= sizeof(n)) memcpy(value, &n, sizeof(n));
+  } else if (info == CL_KERNEL_ATTRIBUTES) {
+    const char* empty = "";
+    if (sizeRet) *sizeRet = 1;
+    if (value && size >= 1) memcpy(value, empty, 1);
+  }
+  return CL_SUCCESS;
+}
+
+int clGetKernelArgInfo(cl_kernel, unsigned pos, cl_kernel_arg_info info, size_t size, void* value, size_t* sizeRet) {
+  if (info == CL_KERNEL_ARG_NAME) {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "arg%u", pos);
+    size_t len = strlen(buf) + 1;
+    if (sizeRet) *sizeRet = len;
+    if (value && size >= len) memcpy(value, buf, len);
+  }
+  return CL_SUCCESS;
+}
+
+int clGetKernelWorkGroupInfo(cl_kernel k, cl_device_id, cl_kernel_work_group_info info,
+                             size_t size, void* value, size_t* sizeRet) {
+  if (!k || !k->pso) return CL_INVALID_KERNEL;
+  @autoreleasepool {
+    id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)k->pso;
+    if (info == CL_KERNEL_COMPILE_WORK_GROUP_SIZE) {
+      size_t wgs[3] = {size_t(k->reqWorkGroupSize), 1, 1};
+      if (sizeRet) *sizeRet = sizeof(wgs);
+      if (value && size >= sizeof(wgs)) memcpy(value, wgs, sizeof(wgs));
+    } else if (info == CL_KERNEL_WORK_GROUP_SIZE) {
+      size_t maxT = [pso maxTotalThreadsPerThreadgroup];
+      if (sizeRet) *sizeRet = sizeof(maxT);
+      if (value && size >= sizeof(maxT)) memcpy(value, &maxT, sizeof(maxT));
+    } else if (info == CL_KERNEL_PRIVATE_MEM_SIZE) {
+      u64 zero = 0;
+      if (sizeRet) *sizeRet = sizeof(zero);
+      if (value && size >= sizeof(zero)) memcpy(value, &zero, sizeof(zero));
+    }
+    return CL_SUCCESS;
+  }
+}
+
+void* clGetExtensionFunctionAddressForPlatform(cl_platform_id, const char*) {
+  return nullptr;
+}
+
+void* clSVMAlloc(cl_context, cl_svm_mem_flags, size_t, unsigned) { return nullptr; }
+void clSVMFree(cl_context, void*) {}
+int clSetKernelArgSVMPointer(cl_kernel, unsigned, const void*) { return CL_INVALID_OPERATION; }
+
+} // extern "C"
