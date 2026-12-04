@@ -34,6 +34,7 @@ ifeq ($(CUDA), 1)
  CUDAFLAGS = -DCUDA_BACKEND -Isrc/cuda $(CUDA_ROOT_INCS) -I/usr/local/cuda/include
  CUDAOBJS = $(CUDASRCS1:%.cpp=$(BIN)/%.o)
  ifeq ($(STATIC_CUDA), 1)
+  # Only the static build compiles register-limited kernels with the PTX compiler (static NVRTC needs its library anyway)
   CUDAFLAGS += -DNVPTXCOMPILER=1
   OPENCL_LIBS = $(CUDA_ROOT_LIBS) -L/usr/local/cuda/lib64 -Wl,--start-group -lnvrtc_static -lnvrtc-builtins_static -lnvptxcompiler_static -Wl,--end-group -lcuda -lpthread -ldl
  else
