@@ -20,6 +20,7 @@ using cl_device_id = _cl_device_id*;
 struct _cl_context {
   cl_device_id dev{};
   void* dummyBuf{};  // 64-byte shared MTLBuffer bound when a kernel buffer arg is null
+  void* initQueue{}; // bridged id<MTLCommandQueue> for one-time Private buffer uploads
 };
 using cl_context = _cl_context*;
 
@@ -28,10 +29,12 @@ using cl_command_queue = _cl_command_queue*;
 using cl_queue = cl_command_queue;
 
 struct _cl_mem {
-  void*  mtlBuffer{}; // bridged id<MTLBuffer> (MTLResourceStorageModeShared)
+  void*  mtlBuffer{}; // bridged id<MTLBuffer>
   size_t size{};
+  bool   isPrivate{false};
 };
 using cl_mem = _cl_mem*;
+
 
 struct _cl_program {
   cl_context context{};

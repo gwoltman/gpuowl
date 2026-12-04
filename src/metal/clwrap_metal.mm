@@ -18,16 +18,27 @@
 
 struct _cl_command_queue {
   cl_context context{};
-  void* mtlQueue{};       // bridged id<MTLCommandQueue>
-  void* activeCmdBuf{};   // bridged id<MTLCommandBuffer>
-  void* activeCompEnc{};  // bridged id<MTLComputeCommandEncoder>
+  void* mtlQueue{};        // bridged id<MTLCommandQueue>
+  void* activeCmdBuf{};    // bridged id<MTLCommandBuffer>
+  void* activeCompEnc{};   // bridged id<MTLComputeCommandEncoder>
+  void* sharedMtlEvent{};  // persistent id<MTLEvent> for zero-alloc markers
+  u64   nextSignalVal{0};
   dispatch_group_t group{};
   std::mutex mtx;
   std::vector<std::function<void()>> pendingCallbacks;
   std::vector<cl_event> pendingEvents;
   unsigned pendingDispatches{0};
   bool profiling{false};
+
+  // Active compute encoder binding cache
+  void* lastPso{nullptr};
+  void* lastBuf[_cl_kernel::MAX_ARGS]{};
 };
+
+static void resetEncoderCache(_cl_command_queue* q) {
+  q->lastPso = nullptr;
+  memset(q->lastBuf, 0, sizeof(q->lastBuf));
+}
 
 static void retainEvent(cl_event ev) {
   if (ev) ev->refCount.fetch_add(1, std::memory_order_relaxed);
@@ -46,7 +57,7 @@ static void releaseEvent(cl_event ev) {
 }
 
 static void enqueuePendingEvent(_cl_command_queue* q, cl_event ev) {
-  retainEvent(ev); // queue completion handler holds 1 ref
+  retainEvent(ev);
   q->pendingEvents.push_back(ev);
 }
 
@@ -56,7 +67,6 @@ static std::once_flag g_devOnce;
 static std::unordered_set<cl_mem> g_allocatedBuffers;
 static std::mutex g_bufMutex;
 
-// Built-in GPU fill pipeline for stream-ordered clEnqueueFillBuffer
 static std::mutex g_fillMtx;
 static id<MTLComputePipelineState> g_fillPso1 = nil;
 static id<MTLComputePipelineState> g_fillPso4 = nil;
@@ -103,7 +113,8 @@ static void enumerateDevices() {
 static id<MTLCommandBuffer> ensureCmdBuf(_cl_command_queue* q) {
   if (!q->activeCmdBuf) {
     id<MTLCommandQueue> mq = (__bridge id<MTLCommandQueue>)q->mtlQueue;
-    id<MTLCommandBuffer> cb = [mq commandBuffer];
+    id<MTLCommandBuffer> cb = [mq commandBufferWithUnretainedReferences];
+    if (!cb) cb = [mq commandBuffer];
     q->activeCmdBuf = (__bridge_retained void*)cb;
   }
   return (__bridge id<MTLCommandBuffer>)q->activeCmdBuf;
@@ -113,6 +124,7 @@ static void endComputeEnc(_cl_command_queue* q) {
   if (q->activeCompEnc) {
     id<MTLComputeCommandEncoder> enc = (__bridge_transfer id<MTLComputeCommandEncoder>)q->activeCompEnc;
     q->activeCompEnc = nullptr;
+    resetEncoderCache(q);
     [enc endEncoding];
   }
 }
@@ -122,6 +134,7 @@ static id<MTLComputeCommandEncoder> ensureComputeEnc(_cl_command_queue* q) {
     id<MTLCommandBuffer> cb = ensureCmdBuf(q);
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     q->activeCompEnc = (__bridge_retained void*)enc;
+    resetEncoderCache(q);
   }
   return (__bridge id<MTLComputeCommandEncoder>)q->activeCompEnc;
 }
@@ -259,6 +272,8 @@ cl_context clCreateContext(const intptr_t*, unsigned nDevices, const cl_device_i
     id<MTLBuffer> dummy = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
     memset([dummy contents], 0, 64);
     ctx->dummyBuf = (__bridge_retained void*)dummy;
+    id<MTLCommandQueue> iq = [dev newCommandQueue];
+    ctx->initQueue = (__bridge_retained void*)iq;
     ensureFillPipelines(dev);
     if (err) *err = CL_SUCCESS;
     return ctx;
@@ -268,7 +283,8 @@ cl_context clCreateContext(const intptr_t*, unsigned nDevices, const cl_device_i
 int clReleaseContext(cl_context ctx) {
   @autoreleasepool {
     if (ctx) {
-      if (ctx->dummyBuf) { id<MTLBuffer> b = (__bridge_transfer id<MTLBuffer>)ctx->dummyBuf; (void)b; }
+      if (ctx->dummyBuf)  { id<MTLBuffer> b = (__bridge_transfer id<MTLBuffer>)ctx->dummyBuf; (void)b; }
+      if (ctx->initQueue) { id<MTLCommandQueue> q = (__bridge_transfer id<MTLCommandQueue>)ctx->initQueue; (void)q; }
       delete ctx;
     }
     return CL_SUCCESS;
@@ -481,12 +497,30 @@ cl_mem clCreateBuffer(cl_context ctx, cl_mem_flags flags, size_t size, void* hos
   @autoreleasepool {
     id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx->dev->mtlDevice;
     size_t allocSz = std::max<size_t>(size, 16);
+    bool hostMapped = (flags & (CL_MEM_ALLOC_HOST_PTR | CL_MEM_USE_HOST_PTR)) != 0;
+    bool usePrivate = !hostMapped;
+
     id<MTLBuffer> mb = nil;
-    if ((flags & CL_MEM_COPY_HOST_PTR) && hostPtr) {
-      mb = [dev newBufferWithBytes:hostPtr length:allocSz options:MTLResourceStorageModeShared];
+    if (!usePrivate) {
+      if ((flags & CL_MEM_COPY_HOST_PTR) && hostPtr) {
+        mb = [dev newBufferWithBytes:hostPtr length:allocSz options:MTLResourceStorageModeShared];
+      } else {
+        mb = [dev newBufferWithLength:allocSz options:MTLResourceStorageModeShared];
+      }
     } else {
-      mb = [dev newBufferWithLength:allocSz options:MTLResourceStorageModeShared];
+      mb = [dev newBufferWithLength:allocSz options:MTLResourceStorageModePrivate];
+      if (mb && (flags & CL_MEM_COPY_HOST_PTR) && hostPtr && size > 0) {
+        id<MTLBuffer> stage = [dev newBufferWithBytes:hostPtr length:size options:MTLResourceStorageModeShared];
+        id<MTLCommandQueue> iq = (__bridge id<MTLCommandQueue>)ctx->initQueue;
+        id<MTLCommandBuffer> cb = [iq commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromBuffer:stage sourceOffset:0 toBuffer:mb destinationOffset:0 size:size];
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+      }
     }
+
     if (!mb) {
       if (err) *err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
       return nullptr;
@@ -494,6 +528,7 @@ cl_mem clCreateBuffer(cl_context ctx, cl_mem_flags flags, size_t size, void* hos
     auto* b = new _cl_mem;
     b->mtlBuffer = (__bridge_retained void*)mb;
     b->size = size;
+    b->isPrivate = usePrivate;
     {
       std::lock_guard<std::mutex> lk(g_bufMutex);
       g_allocatedBuffers.insert(b);
@@ -527,6 +562,8 @@ cl_command_queue clCreateCommandQueueWithProperties(cl_context ctx, cl_device_id
     auto* q = new _cl_command_queue;
     q->context = ctx;
     q->mtlQueue = (__bridge_retained void*)mq;
+    id<MTLEvent> sharedEv = [dev newEvent];
+    q->sharedMtlEvent = (__bridge_retained void*)sharedEv;
     q->group = dispatch_group_create();
     if (props) {
       for (int i = 0; props[i]; i += 2) {
@@ -549,6 +586,7 @@ int clReleaseCommandQueue(cl_command_queue q) {
   @autoreleasepool {
     if (q) {
       clFinish(q);
+      if (q->sharedMtlEvent) { id<MTLEvent> ev = (__bridge_transfer id<MTLEvent>)q->sharedMtlEvent; (void)ev; }
       if (q->mtlQueue) { id<MTLCommandQueue> mq = (__bridge_transfer id<MTLCommandQueue>)q->mtlQueue; (void)mq; }
       delete q;
     }
@@ -597,7 +635,7 @@ int clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, unsigned workDim,
       ev->status.store(CL_RUNNING, std::memory_order_relaxed);
       ev->hasTimings = true;
       ev->commandType = CL_COMMAND_NDRANGE_KERNEL;
-      retainEvent(ev); // 1 ref for completion block, 1 ref for caller
+      retainEvent(ev);
 
       dispatch_group_t grp = q->group;
       dispatch_group_enter(grp);
@@ -617,14 +655,22 @@ int clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, unsigned workDim,
     }
 
     id<MTLComputeCommandEncoder> enc = ensureComputeEnc(q);
-    [enc setComputePipelineState:pso];
+    if (q->lastPso != k->pso) {
+      [enc setComputePipelineState:pso];
+      q->lastPso = k->pso;
+    }
     for (int i = 0; i < k->numArgs; ++i) {
       const auto& a = k->args[i];
       if (a.isBuf) {
         id<MTLBuffer> mb = (a.buf && a.buf->mtlBuffer) ? (__bridge id<MTLBuffer>)a.buf->mtlBuffer : dummy;
-        [enc setBuffer:mb offset:0 atIndex:i];
+        void* rawMb = (__bridge void*)mb;
+        if (q->lastBuf[i] != rawMb) {
+          [enc setBuffer:mb offset:0 atIndex:i];
+          q->lastBuf[i] = rawMb;
+        }
       } else if (a.size > 0) {
         [enc setBytes:a.scalar length:a.size atIndex:i];
+        q->lastBuf[i] = nullptr; // setBytes shares the [[buffer(i)]] slot
       }
     }
     [enc dispatchThreadgroups:MTLSizeMake(groupsX, groupsY, 1)
@@ -639,7 +685,9 @@ int clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, unsigned workDim,
       *event = ev;
     }
 
-    if (++q->pendingDispatches >= 600) {
+    // Flush sub-batches every 64 dispatches (~12-16 squarings) so Metal hardware stays
+    // continuously fed across Queue.cpp's 500-command marker boundaries with zero idle gap.
+    if (++q->pendingDispatches >= 64) {
       commitQueueUnlocked(q);
     }
     return CL_SUCCESS;
@@ -651,34 +699,73 @@ int clEnqueueReadBuffer(cl_command_queue q, cl_mem buf, cl_bool blocking,
                         unsigned, const cl_event*, cl_event* event) {
   if (!q || !buf || !ptr) return CL_INVALID_VALUE;
   @autoreleasepool {
-    if (blocking) {
-      clFinish(q);
-      id<MTLBuffer> mb = (__bridge id<MTLBuffer>)buf->mtlBuffer;
-      memcpy(ptr, static_cast<const char*>([mb contents]) + offset, size);
+    id<MTLBuffer> mb = (__bridge id<MTLBuffer>)buf->mtlBuffer;
+
+    if (!buf->isPrivate) {
+      if (blocking) {
+        clFinish(q);
+        memcpy(ptr, static_cast<const char*>([mb contents]) + offset, size);
+        if (event) {
+          auto* ev = new _cl_event;
+          ev->status.store(CL_COMPLETE, std::memory_order_relaxed);
+          ev->commandType = CL_COMMAND_READ_BUFFER;
+          *event = ev;
+        }
+        return CL_SUCCESS;
+      }
+      std::lock_guard<std::mutex> lk(q->mtx);
+      ensureCmdBuf(q);
+      q->pendingCallbacks.emplace_back([mb, offset, size, ptr]() {
+        memcpy(ptr, static_cast<const char*>([mb contents]) + offset, size);
+      });
       if (event) {
         auto* ev = new _cl_event;
-        ev->status.store(CL_COMPLETE, std::memory_order_relaxed);
+        ev->ownerQueue = q;
+        ev->status.store(CL_RUNNING, std::memory_order_relaxed);
         ev->commandType = CL_COMMAND_READ_BUFFER;
+        enqueuePendingEvent(q, ev);
         *event = ev;
       }
+      commitQueueUnlocked(q);
       return CL_SUCCESS;
     }
 
-    std::lock_guard<std::mutex> lk(q->mtx);
-    ensureCmdBuf(q);
-    id<MTLBuffer> mb = (__bridge id<MTLBuffer>)buf->mtlBuffer;
-    q->pendingCallbacks.emplace_back([mb, offset, size, ptr]() {
-      memcpy(ptr, static_cast<const char*>([mb contents]) + offset, size);
-    });
+    // Private GPU buffer: stage via MTLBlitCommandEncoder
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)q->context->dev->mtlDevice;
+    id<MTLBuffer> stage = [dev newBufferWithLength:std::max<size_t>(size, 16) options:MTLResourceStorageModeShared];
+    {
+      std::lock_guard<std::mutex> lk(q->mtx);
+      endComputeEnc(q);
+      id<MTLCommandBuffer> cb = ensureCmdBuf(q);
+      id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+      [blit copyFromBuffer:mb sourceOffset:offset toBuffer:stage destinationOffset:0 size:size];
+      [blit endEncoding];
+
+      if (!blocking) {
+        q->pendingCallbacks.emplace_back([stage, size, ptr]() {
+          memcpy(ptr, [stage contents], size);
+        });
+        if (event) {
+          auto* ev = new _cl_event;
+          ev->ownerQueue = q;
+          ev->status.store(CL_RUNNING, std::memory_order_relaxed);
+          ev->commandType = CL_COMMAND_READ_BUFFER;
+          enqueuePendingEvent(q, ev);
+          *event = ev;
+        }
+        commitQueueUnlocked(q);
+        return CL_SUCCESS;
+      }
+    }
+
+    clFinish(q);
+    memcpy(ptr, [stage contents], size);
     if (event) {
       auto* ev = new _cl_event;
-      ev->ownerQueue = q;
-      ev->status.store(CL_RUNNING, std::memory_order_relaxed);
+      ev->status.store(CL_COMPLETE, std::memory_order_relaxed);
       ev->commandType = CL_COMMAND_READ_BUFFER;
-      enqueuePendingEvent(q, ev);
       *event = ev;
     }
-    commitQueueUnlocked(q);
     return CL_SUCCESS;
   }
 }
@@ -688,9 +775,10 @@ int clEnqueueWriteBuffer(cl_command_queue q, cl_mem buf, cl_bool blocking,
                          unsigned, const cl_event*, cl_event* event) {
   if (!q || !buf || !ptr) return CL_INVALID_VALUE;
   @autoreleasepool {
-    if (blocking) {
+    id<MTLBuffer> mb = (__bridge id<MTLBuffer>)buf->mtlBuffer;
+
+    if (!buf->isPrivate && blocking) {
       clFinish(q);
-      id<MTLBuffer> mb = (__bridge id<MTLBuffer>)buf->mtlBuffer;
       memcpy(static_cast<char*>([mb contents]) + offset, ptr, size);
       if (event) {
         auto* ev = new _cl_event;
@@ -701,22 +789,33 @@ int clEnqueueWriteBuffer(cl_command_queue q, cl_mem buf, cl_bool blocking,
       return CL_SUCCESS;
     }
 
-    std::lock_guard<std::mutex> lk(q->mtx);
-    endComputeEnc(q);
     id<MTLDevice> dev = (__bridge id<MTLDevice>)q->context->dev->mtlDevice;
-    id<MTLBuffer> stage = [dev newBufferWithBytes:ptr length:size options:MTLResourceStorageModeShared];
-    id<MTLBuffer> dst   = (__bridge id<MTLBuffer>)buf->mtlBuffer;
-    id<MTLCommandBuffer> cb = ensureCmdBuf(q);
-    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-    [blit copyFromBuffer:stage sourceOffset:0 toBuffer:dst destinationOffset:offset size:size];
-    [blit endEncoding];
-    if (event) {
-      auto* ev = new _cl_event;
-      ev->ownerQueue = q;
-      ev->status.store(CL_RUNNING, std::memory_order_relaxed);
-      ev->commandType = CL_COMMAND_WRITE_BUFFER;
-      enqueuePendingEvent(q, ev);
-      *event = ev;
+    id<MTLBuffer> stage = [dev newBufferWithBytes:ptr length:std::max<size_t>(size, 16) options:MTLResourceStorageModeShared];
+    {
+      std::lock_guard<std::mutex> lk(q->mtx);
+      endComputeEnc(q);
+      id<MTLCommandBuffer> cb = ensureCmdBuf(q);
+      id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+      [blit copyFromBuffer:stage sourceOffset:0 toBuffer:mb destinationOffset:offset size:size];
+      [blit endEncoding];
+      if (!blocking && event) {
+        auto* ev = new _cl_event;
+        ev->ownerQueue = q;
+        ev->status.store(CL_RUNNING, std::memory_order_relaxed);
+        ev->commandType = CL_COMMAND_WRITE_BUFFER;
+        enqueuePendingEvent(q, ev);
+        *event = ev;
+      }
+    }
+
+    if (blocking) {
+      clFinish(q);
+      if (event) {
+        auto* ev = new _cl_event;
+        ev->status.store(CL_COMPLETE, std::memory_order_relaxed);
+        ev->commandType = CL_COMMAND_WRITE_BUFFER;
+        *event = ev;
+      }
     }
     return CL_SUCCESS;
   }
@@ -755,6 +854,7 @@ int clEnqueueFillBuffer(cl_command_queue q, cl_mem buf, const void* pattern,
     std::lock_guard<std::mutex> lk(q->mtx);
     id<MTLComputeCommandEncoder> enc = ensureComputeEnc(q);
     id<MTLBuffer> mb = (__bridge id<MTLBuffer>)buf->mtlBuffer;
+    resetEncoderCache(q);
 
     if (patternSize == 8 && size % 8 == 0) {
       uint32_t n = uint32_t(size / 8);
@@ -796,7 +896,7 @@ int clEnqueueFillBuffer(cl_command_queue q, cl_mem buf, const void* pattern,
 void* clEnqueueMapBuffer(cl_command_queue q, cl_mem buf, cl_bool blocking, cl_map_flags,
                          size_t offset, size_t, unsigned, const cl_event*, cl_event* event, int* err) {
   if (event) *event = nullptr;
-  if (!buf || !buf->mtlBuffer) { if (err) *err = CL_INVALID_VALUE; return nullptr; }
+  if (!buf || !buf->mtlBuffer || buf->isPrivate) { if (err) *err = CL_INVALID_VALUE; return nullptr; }
   if (blocking && q) clFinish(q);
   id<MTLBuffer> mb = (__bridge id<MTLBuffer>)buf->mtlBuffer;
   if (err) *err = CL_SUCCESS;
@@ -810,7 +910,6 @@ int clEnqueueUnmapMemObject(cl_command_queue, cl_mem, void*, unsigned, const cl_
 
 int clEnqueueMarkerWithWaitList(cl_command_queue q, unsigned nWaits, const cl_event* waits, cl_event* event) {
   if (!q) return CL_INVALID_VALUE;
-  // Flush signaling queues outside q->mtx to avoid lock inversion across multi-queues
   if (nWaits > 0 && waits) {
     for (unsigned i = 0; i < nWaits; ++i) {
       if (waits[i] && waits[i]->ownerQueue && waits[i]->ownerQueue != q) {
@@ -835,14 +934,14 @@ int clEnqueueMarkerWithWaitList(cl_command_queue q, unsigned nWaits, const cl_ev
       ev->status.store(CL_RUNNING, std::memory_order_relaxed);
       ev->commandType = CL_COMMAND_MARKER;
 
-      id<MTLDevice> dev = (__bridge id<MTLDevice>)q->context->dev->mtlDevice;
-      id<MTLEvent> me = [dev newEvent];
+      u64 val = ++q->nextSignalVal;
+      id<MTLEvent> me = (__bridge id<MTLEvent>)q->sharedMtlEvent;
       ev->mtlEvent = (__bridge_retained void*)me;
-      ev->signalVal = 1;
+      ev->signalVal = val;
 
       endComputeEnc(q);
       id<MTLCommandBuffer> cb = ensureCmdBuf(q);
-      [cb encodeSignalEvent:me value:1];
+      [cb encodeSignalEvent:me value:val];
       enqueuePendingEvent(q, ev);
       *event = ev;
     }
@@ -920,13 +1019,13 @@ int clGetDeviceInfo(cl_device_id d, cl_device_info info, size_t size, void* valu
       return CL_SUCCESS;
     }
     case CL_DEVICE_VENDOR_ID: {
-      u32 vid = 0x106B; // Apple
+      u32 vid = 0x106B;
       if (sizeRet) *sizeRet = sizeof(vid);
       if (value && size >= sizeof(vid)) memcpy(value, &vid, sizeof(vid));
       return CL_SUCCESS;
     }
     case CL_DEVICE_DOUBLE_FP_CONFIG: {
-      u64 cfg = 0; // No native FP64 on Apple Silicon Metal -> activates NO_FP64=1
+      u64 cfg = 0;
       if (sizeRet) *sizeRet = sizeof(cfg);
       if (value && size >= sizeof(cfg)) memcpy(value, &cfg, sizeof(cfg));
       return CL_SUCCESS;
@@ -961,6 +1060,17 @@ int clGetDeviceInfo(cl_device_id d, cl_device_info info, size_t size, void* valu
       u64 l2 = 16ULL * 1024 * 1024;
       if (sizeRet) *sizeRet = sizeof(l2);
       if (value && size >= sizeof(l2)) memcpy(value, &l2, sizeof(l2));
+      return CL_SUCCESS;
+    }
+    case CL_DEVICE_TOPOLOGY_AMD: {
+      uint64_t regId = [dev registryID];
+      cl_device_topology_amd top{};
+      top.pcie.type     = 1;
+      top.pcie.bus      = char((regId >> 16) & 0xFF);
+      top.pcie.device   = char((regId >> 8) & 0xFF);
+      top.pcie.function = char(regId & 0x7);
+      if (sizeRet) *sizeRet = sizeof(top);
+      if (value && size >= sizeof(top)) memcpy(value, &top, sizeof(top));
       return CL_SUCCESS;
     }
     case CL_DRIVER_VERSION:
