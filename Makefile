@@ -6,6 +6,7 @@
 
 DEBUG = 0
 CUDA = 0
+METAL = 0
 STATIC_RUNTIME = 0
 STATIC_CUDA = 0
 
@@ -39,6 +40,12 @@ ifeq ($(CUDA), 1)
  else
   OPENCL_LIBS = $(CUDA_ROOT_LIBS) -L/usr/local/cuda/lib64 -Wl,-rpath,'$$ORIGIN' -lnvrtc -lcuda -lpthread
  endif
+else ifeq ($(METAL), 1)
+ BIN=build-metal
+ CXX = clang++
+ CUDAFLAGS = -DMETAL_BACKEND -Isrc/metal
+ CUDAOBJS = $(BIN)/clwrap_metal.o $(BIN)/metal_preprocess.o
+ OPENCL_LIBS = -framework Metal -framework Foundation
 else
  BIN=build-release
  CUDAFLAGS =
@@ -108,7 +115,7 @@ $(BIN)/prpll-amd: ${OBJS}
 	$(CXX) $(LDFLAGS) $(CXXFLAGS) -o $@ ${OBJS} $(LIBPATH) -lamdocl64 -L/opt/rocm/lib
 
 clean:
-	rm -rf build-debug build-release build-cuda
+	rm -rf build-debug build-release build-cuda build-metal
 
 $(BIN)/%.o : src/%.cpp $(DEPDIR)/%.d
 	$(COMPILE.cc) $(OUTPUT_OPTION) $<
@@ -116,6 +123,14 @@ $(BIN)/%.o : src/%.cpp $(DEPDIR)/%.d
 
 $(BIN)/%.o : src/cuda/%.cpp $(DEPDIR)/%.d
 	$(COMPILE.cc) $(OUTPUT_OPTION) $<
+	$(POSTCOMPILE)
+
+$(BIN)/%.o : src/metal/%.cpp $(DEPDIR)/%.d
+	$(COMPILE.cc) $(OUTPUT_OPTION) $<
+	$(POSTCOMPILE)
+
+$(BIN)/%.o : src/metal/%.mm $(DEPDIR)/%.d
+	$(COMPILE.cc) -fobjc-arc $(OUTPUT_OPTION) $<
 	$(POSTCOMPILE)
 
 # src/bundle.cpp is just a wrapping of the OpenCL sources (*.cl) as a C string (as well as the CUDA OpenCL translation code)

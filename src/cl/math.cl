@@ -1245,6 +1245,14 @@ u64 OVERLOAD weakModM61(u128 a, u32 num_bits) {
           : "=r"(r.x), "=r"(r.y) : "r"(l.x), "r"(l.y), "r"(h.x), "r"(h.y));
   }
   return as_ulong(r);
+#elif METAL_BACKEND
+  // Avoid 64-bit shifts across 32-bit register pairs on Apple Silicon GPUs
+  uint2 l = as_uint2(u128_lo64(a)), h = as_uint2(u128_hi64(a));
+  u32 f0 = (h.x << 3) | (l.y >> 29), f1 = (h.y << 3) | (h.x >> 29);
+  u64 lo61 = as_ulong((uint2)(l.x, l.y & 0x1FFFFFFFu));
+  if (num_bits <= 125) return lo61 + as_ulong((uint2)(f0, f1));
+  return lo61 + as_ulong((uint2)(f0, f1 & 0x1FFFFFFFu)) + (h.y >> 26);
+
 #elif AMDGPU && defined(__has_builtin) && __has_builtin(__builtin_amdgcn_alignbit)
   // The same sums with a >> 61 from two funnel shifts of the 32-bit halves (v_alignbit_b32) instead of a 64-bit shift (v_lshlrev_b64,
   // slower than a 32-bit op on RDNA3), a 32-bit shift and an or
@@ -1284,6 +1292,9 @@ u64 OVERLOAD weakModM61x8(u128 a) {
 #elif AMDGPU && defined(__has_builtin) && __has_builtin(__builtin_amdgcn_alignbit)
   uint2 l = as_uint2(u128_lo64(a));
   return u128_hi64(a) + as_ulong((uint2)(__builtin_amdgcn_alignbit(l.y, l.x, 3), l.y >> 3));
+#elif METAL_BACKEND
+  uint2 l = as_uint2(u128_lo64(a));
+  return u128_hi64(a) + as_ulong((uint2)((l.y << 29) | (l.x >> 3), l.y >> 3));
 #else
   return u128_hi64(a) + (u128_lo64(a) >> 3);
 #endif
@@ -1319,6 +1330,20 @@ u64 OVERLOAD weakModM61x4(u128 a) {
 // If n <= 6 result will be at most (n+1)*M61+epsilon.
 // If n > 6 result will be at most 2*M61+epsilon.
 Z61 OVERLOAD weakMul(Z61 a, Z61 b, const u32 a_m61_count, const u32 b_m61_count) {
+#if METAL_BACKEND
+  // For inputs < 2*M61 (< 2^62), 31-bit + 31-bit uint split uses 3 zero-extended 32x32->64 products
+  // and folds (a1*b1)*2^62 == 2*(a1*b1) mod M61 directly without 128-bit carry chains.
+  if (a_m61_count == 2 && b_m61_count == 2) {
+    u32 a0 = (u32)a & 0x7FFFFFFFu, a1 = (u32)(a >> 31);
+    u32 b0 = (u32)b & 0x7FFFFFFFu, b1 = (u32)(b >> 31);
+    u64 p0 = (u64)a0 * b0;
+    u64 p1 = (u64)a0 * b1 + (u64)a1 * b0;
+    u64 p2 = ((u64)a1 * b1) << 1;
+    u64 p1_mod = ((u64)(p1 & 0x3FFFFFFFu) << 31) + (p1 >> 30);
+    u64 s = (p0 & M61) + (p0 >> 61) + p1_mod + p2;
+    return (s & M61) + (s >> 61);
+  }
+#endif
   u128 ab = (a_m61_count + b_m61_count <= 9) ? mul64s(a, b) : mul64(a, b);                               // Max value is (a_m61_count - 1) * (b_m61_count - 1) * M61^2 + epsilon
   if ((a_m61_count - 1) * (b_m61_count - 1) <= 6) {
     return weakModM61(ab, 125);                         // Max value is ((a_m61_count - 1) * (b_m61_count - 1) + 1) * M61 + epsilon

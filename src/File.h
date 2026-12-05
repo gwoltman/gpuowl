@@ -17,6 +17,8 @@
 #include <vector>
 #include <string>
 #include <optional>
+#include <chrono>
+#include <thread>
 
 #if defined(_WIN32) || defined(__WIN32__)
 #include <io.h>
@@ -57,6 +59,7 @@ class File {
   FILE* f = nullptr;
   const bool readOnly;
   bool unterminatedLastLineOK = false;
+  bool unterminatedLastLineWait = false;
   
   File(const fs::path &path, const string& mode, bool throwOnError);
 
@@ -104,7 +107,7 @@ public:
 
   File(FILE* f, string  name) : f{f}, readOnly{false}, name{std::move(name)} {}
   
-  File(File&& other)  noexcept : f{other.f}, readOnly{other.readOnly}, unterminatedLastLineOK{other.unterminatedLastLineOK}, name{other.name} { other.f = nullptr; }
+  File(File&& other)  noexcept : f{other.f}, readOnly{other.readOnly}, unterminatedLastLineOK{other.unterminatedLastLineOK}, unterminatedLastLineWait{other.unterminatedLastLineWait}, name{other.name} { other.f = nullptr; }
   
   File& operator=(File&& other) noexcept ;
 
@@ -203,8 +206,13 @@ public:
   bool empty() { return size() == 0; }
 
   // For hand-edited files that PRPLL never appends to (config.txt, tune.txt): accept a last line with no newline.
-  // worktodo files keep the check, as lines are appended to them and deleted by exact match (see deleteLine()).
   void allowUnterminatedLastLine() { unterminatedLastLineOK = true; }
+
+  // For worktodo files, which other programs (AutoPrimeNet, an editor) append to while PRPLL reads them:  a last line with no
+  // newline may be one still being written, so wait a moment for the rest of it, then take what is there as the whole line.
+  // Throwing instead would stop PRPLL right after it wrote a result but before it deleted the finished assignment, and the
+  // next run would redo it.
+  void waitForUnterminatedLastLine() { unterminatedLastLineWait = true; }
 
   // Returns newline-ended line.
   std::string readLine() {
@@ -215,6 +223,16 @@ public:
     string line = buf;
     if (line.empty() || line.back() != '\n') {
       if (unterminatedLastLineOK && feof(this->get())) { return line + '\n'; }
+      if (unterminatedLastLineWait && !line.empty() && feof(this->get())) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        clearerr(this->get());
+        while (line.back() != '\n' && fgets(buf, sizeof(buf), this->get())) { line += buf; }
+        if (line.back() != '\n') {
+          log("%s : line \"%s\" does not end with a newline, taking it as complete\n", name.c_str(), line.c_str());
+          line += '\n';
+        }
+        return line;
+      }
       log("%s : line \"%s\" does not end with a newline\n", name.c_str(), line.c_str());
       throw ReadError{name};
     }

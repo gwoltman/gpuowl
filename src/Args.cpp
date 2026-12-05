@@ -332,39 +332,48 @@ void Args::printHelp() {
   printf(R"(
 PRPLL is "PRobable Prime and Lucas-Lehmer Categorizer", AKA "Purple-cat"
 
-PRPLL is an OpenCL/CUDA (GPU) program for primality testing Mersenne numbers (of the form 2^n - 1).
+PRPLL is an OpenCL/CUDA (GPU) program for primality testing Mersenne numbers
+(of the form 2^n - 1).
 
-To check that OpenCL is installed correctly use the command "clinfo". If clinfo does not find any
-devices or otherwise fails, this program will not run.
+To check that OpenCL is installed correctly use the command "clinfo". If clinfo
+does not find any devices or otherwise fails, this program will not run.
 
-This program is tested on Linux/ROCm (AMD GPUs); it also runs on Windows and on Nvidia GPUs.
+This program is tested on Linux/ROCm (AMD GPUs); it also runs on Windows and
+on Nvidia GPUs.
 
 For information about Mersenne primes search see https://www.mersenne.org/
 
-Run "prpll -h"; If this displays a list of OpenCL devices, it means that PRPLL is detecting the GPUs
-and should be able to run.
+Run "prpll -h"; If this displays a list of OpenCL devices, it means that PRPLL
+is detecting the GPUs and should be able to run.
 
 
 Worktodo:
-PRPLL keeps the active tasks in per-worker files worktodo-0.txt, worktodo-1.txt etc in the local directory.
-These per-worker files are supplied from the global worktodo.txt file if -pool is used.
-In turn the work files can be supplied through AutoPrimeNet, located at https://download.mersenne.ca/AutoPrimeNet
+PRPLL keeps the active tasks in per-worker files worktodo-0.txt, worktodo-1.txt
+etc in the local directory.  These per-worker files are supplied from the
+global worktodo.txt file if -pool is used.  In turn the work files can be
+supplied through AutoPrimeNet, located at:
+  https://download.mersenne.ca/AutoPrimeNet
 
-It is also possible to manually add exponents by adding lines of the form "PRP=118063003" to worktodo-<N>.txt
+It is also possible to manually add exponents by adding lines of the form
+"PRP=118063003" to worktodo-<N>.txt
 
 P-1 factoring (see docs/pm1.md):
-  Pminus1=[AID,]1,2,<p>,-1,<B1>,<B2>       : P-1 with the given bounds (B2 <= B1: stage 1 only)
-  Pfactor=[AID,]1,2,<p>,-1,<tf>,<saved>    : P-1 with bounds chosen by prpll for an exponent trial factored to 2^<tf>, where a
-                                             factor saves <saved> primality tests (as in Prime95's Pfactor lines, e.g. 1 or 2).
-                                             The bounds maximise the expected saving for the stage 2 memory this GPU has, are
-                                             logged and kept in the P-1 savefile; with too little memory for stage 2, B2 = B1.  A
-                                             line whose P-1 can't save more than it costs, even with stage 2's largest table, is
-                                             removed without a result.
+  Pminus1=[AID,]1,2,<p>,-1,<B1>,<B2>
+    P-1 with the given bounds (B2 <= B1: stage 1 only).
+  Pfactor=[AID,]1,2,<p>,-1,<tf>,<saved>
+    P-1 with bounds chosen by prpll for an exponent trial factored to 2^<tf>,
+    where a factor saves <saved> primality tests (as in Prime95's Pfactor
+    lines, e.g. 1 or 2).  The bounds maximise the expected saving for the
+    stage 2 memory this GPU has, are logged and kept in the P-1 savefile; with
+    too little memory for stage 2, B2 = B1.  A line whose P-1 can't save more
+    than it costs, even with stage 2's largest table, is removed without a
+    result.
 
 
-The configuration options listed below can be passed on the command line or can be put in a file
-named "config.txt" in the prpll run directory.  The options for one run are command line only:  -h, -info, -version,
--dir, -prp, -ll, -verify, -iters, -fft, -time, -roe, -setup, -tune, -ztune and -carryTune.
+The configuration options listed below can be passed on the command line or can
+be put in a file named "config.txt" in the prpll run directory.  The options
+for one run are command line only:  -h, -info, -version, -dir, -prp, -ll,
+-verify, -iters, -fft, -time, -roe, -setup, -tune, -ztune and -carryTune.
 
 
 -h                 : print general help, list of FFTs, list of devices
@@ -375,11 +384,14 @@ named "config.txt" in the prpll run directory.  The options for one run are comm
                      Multiple PRPLL instances, each in its own directory, can share a pool of assignments.
                      Results are still written locally, to results-<N>.txt in each instance's own directory.
 -verbose           : print more log, useful for developers
--v 10              : also report the register, LDS/shared memory and spill use of the main kernels, and save their assembly (AMD)
-                     or PTX (CUDA) in the kernel-dump directory.  -v 11 does so for every kernel.
+-v 10              : also report the register, LDS/shared memory and spill use
+                     of the main kernels, and save their assembly (AMD) or PTX
+                     (CUDA) in the kernel-dump directory.  -v 11 does so for
+                     every kernel.
 -version           : print only the version and exit
 -user <name>       : specify the mersenne.org user name (for result reporting)
--workers <N>       : specify the number of parallel PRP tests to run (default 1; always 1 with -prp, -ll, -verify)
+-workers <N>       : specify the number of parallel PRP tests to run
+                     (default 1; always 1 with -prp, -ll, -verify)
 
 -fft <spec>        : specify FFT or FFTs to use:
                      - a specific configuration: 256:13:1K
@@ -388,69 +400,107 @@ named "config.txt" in the prpll run directory.  The options for one run are comm
                      - a list: 256:13:1K,8M
                      See the list of FFTs at the end.
 
--od <value>        : Overdrive the FFT range (ROE, CARRY32 limits). This allows to use a lower FFT for a given
-                     exponent (thus faster), but increases the risk of errors. The presence of errors is detected,
-                     but the errors are nevertheless costly computationally and better avoided.
-                     A <value> of 1 extends the range by 0.1%% (and this would be acceptable); a value of 10
-                     extends the range by 1%% (and this would be quite too much WRT errors).
+-od <value>        : Overdrive the FFT range (ROE, CARRY32 limits).  This
+                     allows using a lower FFT for a given exponent (thus
+                     faster), but increases the risk of errors.  Errors are
+                     detected, but are costly computationally and better
+                     avoided.  A <value> of 1 extends the range by 0.1%% (and
+                     this would be acceptable); a value of 10 extends the range
+                     by 1%% (and this would be quite too much WRT errors).
 
 -block <value>     : PRP block size, one of: 1000, 500, 200. Default 1000.
--carry long|short  : long replaces carryFused with separate FFT and carry kernels, which is much slower (about 25%%).
-                     It is only needed at very low bits/word, which PRPLL detects and handles itself.  short is the default.
+-carry long|short  : long replaces carryFused with separate FFT and carry
+                     kernels, which is much slower (about 25%%).  It is only
+                     needed at very low bits/word, which PRPLL detects and
+                     handles itself.  short is the default.
 -prp <exponent>    : run a single PRP test and exit, ignoring worktodo.txt
 -ll <exponent>     : run a single LL test and exit, ignoring worktodo.txt
--verify <file>     : verify the PRP proof contained in <file> and exit, ignoring worktodo.txt
--smallest          : work on smallest exponent in worktodo.txt rather than the first exponent in worktodo.txt    
--proof <power>     : generate proof of power <power> (default: optimal depending on exponent).
-                     A lower power reduces disk space requirements but increases the verification cost.
-                     A higher power increases disk usage a lot.
-                     e.g. proof power 10 for a 120M exponent uses about %.0fGB of disk space.
-                     -proof 0 disables proof generation: the PRP result is reported without a proof.
--autoverify <power>: self-verify a generated proof only when its power is at least <power>. Default 0,
-                     i.e. verify every proof. Self-verification costs about E/2^power iterations, so it
-                     is cheap at high proof powers and expensive at low ones; it must also complete in
-                     the same run that generated the proof. Use e.g. -autoverify 9 to skip it for the
-                     low powers, or a value above the maximum power to skip it entirely.
--iters <N>         : run next PRP test (or P-1 stage 1) for <N> iterations and exit; P-1 stage 2 stops after about <N>
-                     multiplications.
--mprimeDir <dir>   : P-1 (Pminus1= and Pfactor= lines): prpll runs stage 1, its GCD and, when the line asks for it (B2 > B1)
-                     and stage 1 found no factor, stage 2 and its GCD.  When stage 2 can't run here (too little GPU memory,
-                     an FFT type it does not support), write the stage 1 residue as an mprime savefile into <dir> and append
-                     the assignment to <dir>/worktodo.add, so that mprime (30.10 or later) runs stage 2 and reports the
-                     result.  Without it such a line is reported for B1 alone.
--mprimeStage2      : with -mprimeDir, hand every P-1 stage 2 to mprime, also when it could run on the GPU (mprime's
-                     polynomial stage 2 with lots of system RAM is much faster at large B2).  prpll runs stage 1; mprime
-                     runs the stage 1 GCD on its way into stage 2.  Pfactor= bounds are still chosen for this GPU's memory.
--mlucasDir <dir>   : as -mprimeDir, for Mlucas (v21):  write the stage 1 residue as an Mlucas savefile p<exponent> (and its
-                     stage 1 exponent as p<exponent>.s1_prod) into <dir> and append the assignment to <dir>/worktodo.txt,
-                     so that Mlucas runs the stage 1 GCD and stage 2 and reports the result.  Mlucas has no worktodo.add:
-                     a line appended at the moment a running Mlucas finishes an assignment can be lost.  Needs B1 >= 10000
-                     (Mlucas's minimum); earlier Mlucas files of the exponent in <dir> (p<p>, q<p>, p<p>.s2, p<p>.stat)
-                     stop the hand-off.  With both -mprimeDir and -mlucasDir, exponents up to 920800000 (Prime95's limit
-                     with AVX) go to mprime, larger ones to Mlucas.
--mlucasStage2      : with -mlucasDir, hand every P-1 stage 2 that goes to Mlucas to it, also when it could run on the GPU
-                     (as -mprimeStage2).
-P-1 inside PRP tests: a PRP line whose tests-saved field is above 0 (PRP=AID,1,2,p,-1,<tf>,<tests saved>: PrimeNet
-                     wants P-1 done) gets P-1 from the PRP's own squarings, with bounds chosen for <tf>, -pm1TestsSaved
-                     (not the line's value) and this GPU's memory; with tests saved 0, none.  A line without the two
-                     fields gets it with <tf> assumed from the exponent; a -prp test does not.
-                     Stage 1 costs about 15%% of a stage 1 run on its own, and GPU memory for 2^L residue buffers (with
-                     too little, or -maxAlloc too low, there is no P-1) until the PRP passes iteration 1.44 * B1.  Then
-                     the P-1 result is written ("integrated":true) and stage 2 runs while the PRP test waits.  A factor
-                     ends the PRP test.  Only for PRP tests started with it; a restart keeps the bounds (p1prp-<p>).
--pm1TestsSaved <x> : the primality tests a factor saves, for the bounds of the P-1 inside PRP tests (default 1.02: the PRP
-                     test plus its proof and the certificate).  Pfactor= lines use their own field.
--maxAlloc <size>   : a cap on the GPU memory prpll allocates on its device (e.g. 8G; it is counted per device).  Without it the
-                     cap is the memory free on the GPU when prpll starts less 1 GB (90%% of its RAM if that can't be queried).
-                     P-1 stage 2 uses residue-sized buffers for its table, as many as pay for themselves (a larger table pairs more
-                     of the primes) and fit in the memory free on the GPU when it starts less 1 GB (where the free memory
-                     can't be queried, 90%% of the GPU's RAM; on Windows less 15%% of the GPU's RAM, at least 2.5 GB), and
-                     with -maxAlloc in no more than the cap.  It runs with as
-                     few as 6 of them beside the GPU's own, more slowly.  The bounds of a Pfactor line are chosen for that
+-verify <file>     : verify the PRP proof contained in <file> and exit,
+                     ignoring worktodo.txt
+-smallest          : work on smallest exponent in worktodo.txt rather than the
+                     first exponent in worktodo.txt
+-proof <power>     : generate proof of power <power> (default: optimal
+                     depending on exponent).  A lower power reduces disk space
+                     requirements but increases the verification cost.  A
+                     higher power increases disk usage a lot, e.g. proof power
+                     10 for a 120M exponent uses about %.0fGB of disk space.
+                     -proof 0 disables proof generation: the PRP result is
+                     reported without a proof.
+-autoverify <power>: self-verify a generated proof only when its power is at
+                     least <power>.  Default 0, i.e. verify every proof.
+                     Self-verification costs about E/2^power iterations, so it
+                     is cheap at high proof powers and expensive at low ones;
+                     it must also complete in the same run that generated the
+                     proof.  Use e.g. -autoverify 9 to skip it for the low
+                     powers, or a value above the maximum power to skip it
+                     entirely.
+-iters <N>         : run next PRP test (or P-1 stage 1) for <N> iterations and
+                     exit; P-1 stage 2 stops after about <N> multiplications.
+-mprimeDir <dir>   : P-1 (Pminus1= and Pfactor= lines): prpll runs stage 1, its
+                     GCD and, when the line asks for it (B2 > B1) and stage 1
+                     found no factor, stage 2 and its GCD.  When stage 2 can't
+                     run here (too little GPU memory, an FFT type it does not
+                     support), write the stage 1 residue as an mprime savefile
+                     into <dir> and append the assignment to
+                     <dir>/worktodo.add, so that mprime (30.10 or later) runs
+                     stage 2 and reports the result.  Without it such a line is
+                     reported for B1 alone.
+-mprimeStage2      : with -mprimeDir, hand every P-1 stage 2 to mprime, also
+                     when it could run on the GPU (mprime's polynomial stage 2
+                     with lots of system RAM is much faster at large B2).
+                     prpll runs stage 1; mprime runs the stage 1 GCD on its way
+                     into stage 2.  Pfactor= bounds are still chosen for this
+                     GPU's memory.
+-mlucasDir <dir>   : as -mprimeDir, for Mlucas (v21): write the stage 1 residue
+                     as an Mlucas savefile p<exponent> (and its stage 1
+                     exponent as p<exponent>.s1_prod) into <dir> and append the
+                     assignment to <dir>/worktodo.txt, so that Mlucas runs the
+                     stage 1 GCD and stage 2 and reports the result.  Mlucas
+                     has no worktodo.add: a line appended at the moment a
+                     running Mlucas finishes an assignment can be lost.  Needs
+                     B1 >= 10000 (Mlucas's minimum); earlier Mlucas files of
+                     the exponent in <dir> (p<p>, q<p>, p<p>.s2, p<p>.stat)
+                     stop the hand-off.  With both -mprimeDir and -mlucasDir,
+                     exponents up to 920800000 (Prime95's limit with AVX) go to
+                     mprime, larger ones to Mlucas.
+-mlucasStage2      : with -mlucasDir, hand every P-1 stage 2 that goes to
+                     Mlucas to it, also when it could run on the GPU (as
+                     -mprimeStage2).
+P-1 inside PRP tests: a PRP line whose tests-saved field is above 0
+                     (PRP=AID,1,2,p,-1,<tf>,<tests saved>: PrimeNet wants P-1
+                     done) gets P-1 from the PRP's own squarings, with bounds
+                     chosen for <tf>, -pm1TestsSaved (not the line's value) and
+                     this GPU's memory; with tests saved 0, none.  A line
+                     without the two fields gets it with <tf> assumed from the
+                     exponent; a -prp test does not.  Stage 1 costs about 15%%
+                     of a stage 1 run on its own, and GPU memory for 2^L
+                     residue buffers (with too little, or -maxAlloc too low,
+                     there is no P-1) until the PRP passes iteration 1.44 * B1.
+                     Then the P-1 result is written ("integrated":true) and
+                     stage 2 runs while the PRP test waits.  A factor ends the
+                     PRP test.  Only for PRP tests started with it; a restart
+                     keeps the bounds (p1prp-<p>).
+-pm1TestsSaved <x> : the primality tests a factor saves, for the bounds of the
+                     P-1 inside PRP tests (default 1.02: the PRP test plus its
+                     proof and the certificate).  Pfactor= lines use their own
+                     field.
+-maxAlloc <size>   : a cap on the GPU memory prpll allocates on its device
+                     (e.g. 8G; it is counted per device).  Without it the cap
+                     is the memory free on the GPU when prpll starts less 1 GB
+                     (90%% of its RAM if that can't be queried).  P-1 stage 2
+                     uses residue-sized buffers for its table, as many as pay
+                     for themselves (a larger table pairs more of the primes)
+                     and fit in the memory free on the GPU when it starts less
+                     1 GB (where the free memory can't be queried, 90%% of the
+                     GPU's RAM; on Windows less 15%% of the GPU's RAM, at least
+                     2.5 GB), and with -maxAlloc in no more than the cap.  It
+                     runs with as few as 6 of them beside the GPU's own, more
+                     slowly.  The bounds of a Pfactor line are chosen for that
                      memory.
 -save <N>          : specify the number of savefiles to keep (default %u).
 -noclean           : do not delete data after the test is complete.
--cache             : use binary kernel cache; useful with repeated use of -roeTune and -tune
+-cache             : use binary kernel cache; useful with repeated use of
+                     -roeTune and -tune
 -roe               : measure the Round-Off Error (Z) for more iterations (slow)
 -time              : collect and print a per-kernel GPU timing profile
 -log <N>           : log progress and checkpoint every <N> iterations (positive multiple of 1000; default 20000)
@@ -459,155 +509,267 @@ P-1 inside PRP tests: a PRP line whose tests-saved field is above 0 (PRP=AID,1,2
                      PRP test does not change it.  Off by default.
 
 )"   // split in two:  MSVC rejects a string literal longer than 16380 characters (error C2026)
-R"(-use <define>      : comma separated list of defines for configuring openCL code, such as:
-  -use FAST_BARRIER: on AMD Radeon VII and older AMD GPUs, use a faster barrier().  This option
-                     may not work on Nvidia GPUs.  It is ignored on RDNA and on MI200 and later
-                     AMD GPUs, where the faster barrier gives wrong results.
-  -use NO_ASM      : do not use __asm() blocks (inline assembly); also accepted as NOASM
-  -use SLEEP_WAIT=<0|1>: 1 = when the GPU's queue is full, wait by sleeping and polling (the default on all but AMD GPUs);
-                     0 = wait in clFinish (the AMD default).  Try SLEEP_WAIT=1 if PRPLL uses 100%% of a CPU core per worker on AMD.
-  -use TAIL_KERNELS=<val> : change how tailSquare and tailMul operate according to <val>:
+R"(-use <define>      : comma separated list of defines for configuring openCL
+                     code, such as:
+  -use FAST_BARRIER: on AMD Radeon VII and older AMD GPUs, use a faster
+                     barrier().  This option may not work on Nvidia GPUs.  It
+                     is ignored on RDNA and on MI200 and later AMD GPUs, where
+                     the faster barrier gives wrong results.
+  -use NO_ASM      : do not use __asm() blocks (inline assembly); also accepted
+                     as NOASM
+  -use SLEEP_WAIT=<0|1>
+                     1 = when the GPU's queue is full, wait by sleeping and
+                     polling (the default on all but AMD GPUs); 0 = wait in
+                     clFinish (the AMD default).  Try SLEEP_WAIT=1 if PRPLL
+                     uses 100%% of a CPU core per worker on AMD.
+  -use TAIL_KERNELS=<val>
+                     change how tailSquare and tailMul operate:
                      0 = single wide, single kernel
                      1 = single wide, two kernels
                      2 = double wide, single kernel
                      3 = double wide, two kernels
-                     11, 13 = 1, 3 with the second kernel (the self-paired lines) in a queue of its own
-  -use TAIL_TRIGS=<val> : change how tailSquare computes final trig values according to <val>:
+                         11, 13 = 1, 3 with the second kernel (the self-paired
+                         lines) in a queue of its own
+  -use TAIL_TRIGS=<val>
+                     change how tailSquare computes final trig values:
                      2 = calculate from scratch, no memory read
-                     1 = calculate using one complex multiply from cached memory and uncached memory
+                     1 = calculate using one complex multiply from cached
+                         memory and uncached memory
                      0 = read trig values from memory
-  -use INPLACE=n   : Perform tranforms in-place.  Great if the reduced memory usage fits in the GPU's L2 cache.
-                     0 = not in-place, 1 = nVidia friendly access pattern, 2 = AMD friendly access pattern,
-                     3 = padded layout (fewer address calculations, 256-byte runs; tuned on a Radeon Pro VII).
-                     Default 1 on nVidia, 2 on wave32 AMD (RDNA), 0 otherwise.
-  -use PAD=<val>   : insert pad bytes to possibly improve memory access patterns.  Val is number bytes to pad.
-  -use MIDDLE_IN_LDS_TRANSPOSE=0|1  : Transpose values in local memory before writing to global memory
-  -use MIDDLE_OUT_LDS_TRANSPOSE=0|1 : Transpose values in local memory before writing to global memory
-  -use TABMUL_CHAIN=<val>: Controls how trig values are obtained in WIDTH and HEIGHT when FFT-spec is 1.
+  -use INPLACE=n   : Perform transforms in-place.  Great if the reduced memory
+                     usage fits in the GPU's L2 cache.
+                     0 = not in-place, 1 = nVidia friendly access pattern,
+                     2 = AMD friendly access pattern, 3 = padded layout (fewer
+                     address calculations, 256-byte runs; tuned on a Radeon
+                     Pro VII).  Default 1 on nVidia, 2 on wave32 AMD (RDNA),
+                     0 otherwise.
+  -use PAD=<val>   : insert pad bytes to possibly improve memory access
+                     patterns.  Val is number of bytes to pad.
+  -use MIDDLE_IN_LDS_TRANSPOSE=0|1
+                     Transpose values in local memory before writing to global
+                     memory
+  -use MIDDLE_OUT_LDS_TRANSPOSE=0|1
+                     Transpose values in local memory before writing to global
+                     memory
+  -use TABMUL_CHAIN=<val>
+                     Controls how trig values are obtained in WIDTH and HEIGHT
+                     when FFT-spec is 1:
                      0 = All trig values are pre-computed and read from memory.
-                     1 = Read one trig value and compute the next 3 or 7 (chained multiplies, slightly less accurate).
-                     TABMUL_CHAIN31 and TABMUL_CHAIN32 do the same for the M31 and FP32 parts.
-  -use CMUL61WHERE=n: which M61 trig tables also hold, for each value, the terms its complex multiply would otherwise compute.
-                     The sum of:  1 = WIDTH and HEIGHT (default on AMD), 10 = middleMul (and PFA rows), 100 = middleMul2 (and PFA
-                     twiddles).  Default 0 elsewhere.
-  -use PM1_JACOBI=1: P-1 stage 1: also check a loaded savefile and the final residue with a Jacobi symbol on the GPU (about
-                     as long as the GCD: two minutes at 100M bits).  The Gerbicz check already covers the arithmetic.
-  -use CERT_GEC=0  : CERT: turn off the Gerbicz check of the squarings (on by default; the log gives its overhead, under 1%%
-                     from 400K squarings).
-  -use LL_JACOBI=0: LL: turn off the Jacobi check, on by default.  The symbol (s - 2 | 2^p-1) must be -1.  It catches about
-                     half of all errors (each error is caught at the first check after it, or never), and a failed check
-                     goes back to the last residue that passed;  more frequent checks only shorten that rollback.  The final
-                     residue is always checked, and the checks at log steps take about 1%% of the test's time.
-  -use 256RADIX8_W, 256RADIX8_H : at a WIDTH (or HEIGHT) of 256 use the radix-8 code (32 threads per line, no
-                     variant 0) instead of radix 4.  Faster on Radeon VII, and for FP64 on TitanV; slower for NTTs on TitanV.
+                     1 = Read one trig value and compute the next 3 or 7
+                         (chained multiplies, slightly less accurate).
+                     TABMUL_CHAIN31 and TABMUL_CHAIN32 do the same for the M31
+                     and FP32 parts.
+  -use CMUL61WHERE=n
+                     which M61 trig tables also hold, for each value, the terms
+                     its complex multiply would otherwise compute.  The sum of:
+                     1 = WIDTH and HEIGHT (default on AMD),
+                     10 = middleMul (and PFA rows),
+                     100 = middleMul2 (and PFA twiddles).  Default 0 elsewhere.
+  -use PM1_JACOBI=1: P-1 stage 1: also check a loaded savefile and the final
+                     residue with a Jacobi symbol on the GPU (about as long as
+                     the GCD: two minutes at 100M bits).  The Gerbicz check
+                     already covers the arithmetic.
+  -use CERT_GEC=0  : CERT: turn off the Gerbicz check of the squarings (on by
+                     default; the log gives its overhead, under 1%% from 400K
+                     squarings).
+  -use LL_JACOBI=0 : LL: turn off the Jacobi check, on by default.  The symbol
+                     (s - 2 | 2^p-1) must be -1.  It catches about half of all
+                     errors (each error is caught at the first check after it,
+                     or never), and a failed check goes back to the last
+                     residue that passed; more frequent checks only shorten
+                     that rollback.  The final residue is always checked, and
+                     the checks at log steps take about 1%% of the test's time.
+  -use 256RADIX8_W, 256RADIX8_H
+                     at a WIDTH (or HEIGHT) of 256 use the radix-8 code (32
+                     threads per line, no variant 0) instead of radix 4.
+                     Faster on Radeon VII, and for FP64 on TitanV; slower for
+                     NTTs on TitanV.
 
   -use DEBUG       : enable asserts in OpenCL kernels (slow, developers)
-  -use STATS=<val> : enable carry statistics collection & logging (developers), for the kernel according to <val>:
-                     1 = CarryFused, 2 = CarryFusedMul, 4 = CarryA, 8 = CarryMul
+  -use STATS=<val> : enable carry statistics collection & logging (developers),
+                     for the kernel according to <val>:
+                     1 = CarryFused, 2 = CarryFusedMul, 4 = CarryA,
+                     8 = CarryMul
 
--setup             : Tune PRPLL for this GPU, asking what it will test (first-time tests, double checks, 100M-digit tests or your
-                     own range) and how thoroughly to tune (Minimal, Adequate or Robust, with time estimates).  The existing
-                     config.txt, tune.txt and tune-pm1.txt are renamed with the date when tuning starts.  Needs a terminal.
-                     Running prpll with no arguments (other than -device, -uid, -pci or -dir) in a folder with no config.txt
-                     and no tune.txt does the same.  The new config.txt selects the GPU that was tuned:  -setup keeps the
-                     -device, -uid or -pci of the command line or the old config.txt; a first run writes -device.
--tune <options>    : Looks for best settings to include in config.txt.  Times many FFTs to find fastest one to test exponents -- written to tune.txt.
-                     An -fft <spec> can be given on the command line to limit which FFTs are timed.
-                     Options are not required.  If present, the options are a comma separated list from below.
-                         noconfig     - Skip timings to find best config.txt settings.
-                         inplace      - Skip timings for not-in-place FFTs and NTTs.  All nVidia GPUs seem to prefer in-place FFTs and NTTs.
-                         fp64         - Tune for settings that affect FP64 FFTs.  Time FP64 FFTs for tune.txt.
-                         ntt          - Tune for settings that affect integer NTTs.  Time integer NTTs for tune.txt.
-                         fp32=0       - Do not time FFTs with an FP32 part, nor tune settings that affect them.  Some openCL compilers
-                                        have trouble with FP32.
-                         minexp=<val> - Time FFTs to find the best one for exponents greater than <val>.  Default 75M.
-                         maxexp=<val> - Time FFTs to find the best one for exponents less than <val>.  Default 350M.
-                                        Exponents can be whole numbers or use a K, M or G suffix: 150000000, 150M, 142.5M.
-                                        Without an -fft <spec>, only FFTs in [minexp, maxexp] are timed, so tuning
-                                        for a small exponent (e.g. PRP-CF at 18M) needs both ends set low, e.g.
-                                        -tune exp=10M-20M
-                         exp=<min>-<max> - Same as minexp=<min>,maxexp=<max>.
-                         fp6431       - Time FP64+M31 FFTs for tune.txt.  Only GPUs with great FP64 performance will find this beneficial.
-                                        fp6431=2 times only them, e.g. to add them to a tune.txt made with -tune fp64.
-                         1k256        - Also time the 1K:256 and 256:1K shapes.  512:512 is almost always better.
-                         m61          - Also time M61-only NTTs (FFT type 3).
-                         pfa=0        - Do not time hybrid FFTs (FP32 or FP64 with M31 and/or M61) with a non-power-of-two middle.  By default they are timed.
-                                        The groups fp32, fp6431, 1k256, m61 and pfa can be set to 2 (e.g. pfa=2) to time only their FFTs.
-                                        config.txt settings are then not tuned, and the FFTs already in tune.txt are kept.
-                         quick=<val>  - Use higher values for a quicker, potentially less accurate tune.  Val ranges from 1 to 10.  Default 7.
-                         warmup=<secs> - Run the GPU this long before the first timing, so that it is timed hot, as it will run.  Default 15;
-                                        0 skips it.
-                         regs         - (CUDA, AMD) Only retune the settings of the FFTs already in tune.txt (of the -fft <spec> shapes,
-                                        if given, and of the entries used for exponents from minexp to maxexp, if either is given):
-                                        INPLACE, the weight table and in-place tile sizes, MULTI_Q (FFTs with two number types) and (CUDA)
-                                        L2 persistence, the register limits and WMUL.  -tune does this for the FFTs it adds.  Rerun it after a new CUDA driver/toolkit
-                                        or PRPLL version.  The settings are added to each tune.txt line, e.g. REGxxxx=<val>.
-                         regs=long    - Like regs, and also TAIL_KERNELS and LDSSWIZ (where LDS padding does not fit).  Takes longer.  regs=short is the same as regs.
-                         variants     - Time all the other variants of FFT shapes already in tune.txt.  Only FFTs with an FP64
-                                        part (FP64 and FP64+M31) have variants.  More accurate variants extend an entry's
-                                        max exponent a bit.  Variants that earn a tune.txt entry then get their register usage tuned (CUDA, AMD).
-                                        Only variants with a max exponent from minexp to maxexp (if given) are timed.  Warning: this
-                                        can take a long time, so a narrow minexp/maxexp range is recommended.
-                         fine         - (CUDA, AMD) Time FFTs as -tune does, but an FFT within 2%% of earning a tune.txt entry gets its register
-                                        limits tuned, and is added if it then earns the entry.  config.txt settings are not tuned.
-                         fine=<pct>   - Like fine, for FFTs within <pct> percent of earning a tune.txt entry.
-                         workers=<N>  - Time config.txt settings with N workers running concurrently (as with -workers N), scoring their
-                                        combined throughput.  FFT timings for tune.txt still use one worker.
-                         level=<lvl>  - What -setup runs.  minimal: times the config.txt settings that matter most and writes the
-                                        expected best values of the others (in their own group, marked as not timed), times one FFT
-                                        family without FP32+M61 (type 2) or the mirrored shapes, and does not tune the register usage.
-                                        adequate: -tune without the register tuning.  robust: -tune, then -tune variants (FP64).
-                         pm1          - Time P-1 stage 2 multiplications instead (all the FFT types stage 2 supports; FP64 types as
-                                        above) and write the fastest FFT for each exponent range, with its stage 2 settings (INPLACE,
-                                        TAIL_KERNELS, MULTI_Q), to tune-pm1.txt.  Does not change tune.txt or config.txt.  Stage 2
-                                        uses tune-pm1.txt first, then tune.txt.  With pm1: noconfig skips the settings, m61 is timed
-                                        by default (m61=0 skips it), and minexp/maxexp/exp, quick, warmup, fp64, ntt, fp32=0, fp6431,
-                                        1k256, pfa=0 and -fft work as above; regs, variants, fine, tk and inplace do not apply.
+-setup             : Tune PRPLL for this GPU, asking what it will test
+                     (first-time tests, double checks, 100M-digit tests or your
+                     own range) and how thoroughly to tune (Minimal, Adequate
+                     or Robust, with time estimates).  The existing config.txt,
+                     tune.txt and tune-pm1.txt are renamed with the date when
+                     tuning starts.  Needs a terminal.  Running prpll with no
+                     arguments (other than -device, -uid, -pci or -dir) in a
+                     folder with no config.txt and no tune.txt does the same.
+                     The new config.txt selects the GPU that was tuned: -setup
+                     keeps the -device, -uid or -pci of the command line or the
+                     old config.txt; a first run writes -device.
+-tune <options>    : Looks for best settings to include in config.txt.  Times
+                     many FFTs to find fastest one to test exponents -- written
+                     to tune.txt.  An -fft <spec> can be given on the command
+                     line to limit which FFTs are timed.  Options are not
+                     required; if present, they are a comma separated list:
+  noconfig         : Skip timings to find best config.txt settings.
+  inplace          : Skip timings for not-in-place FFTs and NTTs.  All nVidia
+                     GPUs seem to prefer in-place FFTs and NTTs.
+  fp64             : Tune for settings that affect FP64 FFTs.  Time FP64 FFTs
+                     for tune.txt.
+  ntt              : Tune for settings that affect integer NTTs.  Time integer
+                     NTTs for tune.txt.
+  fp32=0           : Do not time FFTs with an FP32 part, nor tune settings that
+                     affect them.  Some openCL compilers have trouble with
+                     FP32.
+  minexp=<val>     : Time FFTs to find the best one for exponents greater than
+                     <val>.  Default 75M.
+  maxexp=<val>     : Time FFTs to find the best one for exponents less than
+                     <val>.  Default 350M.  Exponents can be whole numbers or
+                     use a K, M or G suffix: 150000000, 150M, 142.5M.  Without
+                     an -fft <spec>, only FFTs in [minexp, maxexp] are timed,
+                     so tuning for a small exponent (e.g. PRP-CF at 18M) needs
+                     both ends set low, e.g. -tune exp=10M-20M
+  exp=<min>-<max>  : Same as minexp=<min>,maxexp=<max>.
+  fp6431           : Time FP64+M31 FFTs for tune.txt.  Only GPUs with great
+                     FP64 performance will find this beneficial.  fp6431=2
+                     times only them, e.g. to add them to a tune.txt made with
+                     -tune fp64.
+  1k256            : Also time the 1K:256 and 256:1K shapes.  512:512 is almost
+                     always better.
+  m61              : Also time M61-only NTTs (FFT type 3).
+  pfa=0            : Do not time hybrid FFTs (FP32 or FP64 with M31 and/or M61)
+                     with a non-power-of-two middle.  By default they are
+                     timed.  The groups fp32, fp6431, 1k256, m61 and pfa can be
+                     set to 2 (e.g. pfa=2) to time only their FFTs.  config.txt
+                     settings are then not tuned, and the FFTs already in
+                     tune.txt are kept.
+  quick=<val>      : Use higher values for a quicker, potentially less accurate
+                     tune.  Val ranges from 1 to 10.  Default 7.
+  warmup=<secs>    : Run the GPU this long before the first timing, so that it
+                     is timed hot, as it will run.  Default 15; 0 skips it.
+  regs             : (CUDA, AMD) Only retune the settings of the FFTs already
+                     in tune.txt (of the -fft <spec> shapes, if given, and of
+                     the entries used for exponents from minexp to maxexp, if
+                     either is given): INPLACE, the weight table and in-place
+                     tile sizes, MULTI_Q (FFTs with two number types) and
+                     (CUDA) L2 persistence, the register limits and WMUL.
+                     -tune does this for the FFTs it adds.  Rerun it after a
+                     new CUDA driver/toolkit or PRPLL version.  The settings
+                     are added to each tune.txt line, e.g. REGxxxx=<val>.
+  regs=long        : Like regs, and also TAIL_KERNELS and LDSSWIZ (where LDS
+                     padding does not fit).  Takes longer.  regs=short is the
+                     same as regs.
+  variants         : Time all the other variants of FFT shapes already in
+                     tune.txt.  Only FFTs with an FP64 part (FP64 and FP64+M31)
+                     have variants.  More accurate variants extend an entry's
+                     max exponent a bit.  Variants that earn a tune.txt entry
+                     then get their register usage tuned (CUDA, AMD).  Only
+                     variants with a max exponent from minexp to maxexp (if
+                     given) are timed.  Warning: this can take a long time, so
+                     a narrow minexp/maxexp range is recommended.
+  fine             : (CUDA, AMD) Time FFTs as -tune does, but an FFT within 2%%
+                     of earning a tune.txt entry gets its register limits
+                     tuned, and is added if it then earns the entry.
+                     config.txt settings are not tuned.
+  fine=<pct>       : Like fine, for FFTs within <pct> percent of earning a
+                     tune.txt entry.
+  workers=<N>      : Time config.txt settings with N workers running
+                     concurrently (as with -workers N), scoring their combined
+                     throughput.  FFT timings for tune.txt still use one
+                     worker.
+  level=<lvl>      : What -setup runs.  minimal: times the config.txt settings
+                     that matter most and writes the expected best values of
+                     the others (in their own group, marked as not timed),
+                     times one FFT family without FP32+M61 (type 2) or the
+                     mirrored shapes, and does not tune the register usage.
+                     adequate: -tune without the register tuning.  robust:
+                     -tune, then -tune variants (FP64).
+  pm1              : Time P-1 stage 2 multiplications instead (all the FFT
+                     types stage 2 supports; FP64 types as above) and write the
+                     fastest FFT for each exponent range, with its stage 2
+                     settings (INPLACE, TAIL_KERNELS, MULTI_Q), to
+                     tune-pm1.txt.  Does not change tune.txt or config.txt.
+                     Stage 2 uses tune-pm1.txt first, then tune.txt.  With pm1:
+                     noconfig skips the settings, m61 is timed by default
+                     (m61=0 skips it), and minexp/maxexp/exp, quick, warmup,
+                     fp64, ntt, fp32=0, fp6431, 1k256, pfa=0 and -fft work as
+                     above; regs, variants, fine, tk and inplace do not apply.
 -device <N>        : select the GPU at position N in the list of devices
--device <P>:<D>    : select GPU D of OpenCL platform P (GPUs counted per platform)
+-device <P>:<D>    : select GPU D of OpenCL platform P (GPUs counted per
+                     platform)
 -uid    <UID>      : select the GPU with the given UID (on ROCm/AMDGPU, Linux)
 -pci    <BDF>      : select the GPU with the given PCI BDF, e.g. "0c:00.0"
 
-Device selection : use one of -uid <UID>, -pci <BDF>, -device <N>, see the list below
+Device selection : use one of -uid <UID>, -pci <BDF>, -device <N>,
+                   see the list below
 
 )", ProofSet::diskUsageGB(120000000, 10), nSavefiles);
 
   vector<cl_device_id> deviceIds = getAllDeviceIDs();
   if (!deviceIds.empty()) {
-    printf(" N  :  P:D  : PCI BDF |   UID            |   Driver                 |    Device\n");
+    struct DevRow { string pd, bdf, uid, drv, dev, board; };
+    vector<DevRow> rows;
+    int pdW = 3, bdfW = 7, uidW = 0, drvW = 6;
+    for (unsigned i = 0; i < deviceIds.size(); ++i) {
+      cl_device_id id = deviceIds[i];
+      string bdf = getBdfFromDevice(id);
+      string uid = getUidFromBdf(bdf);
+      string drv = getDriverVersion(id);
+      string pd = getPlatformDeviceFromPos(i);
+      pdW = std::max(pdW, int(pd.size()));
+      bdfW = std::max(bdfW, int(bdf.size()));
+      if (!uid.empty()) { uidW = std::max(uidW, std::max(3, int(uid.size()))); }
+      drvW = std::max(drvW, int(drv.size()));
+      rows.push_back({std::move(pd), std::move(bdf), std::move(uid), std::move(drv), getDeviceName(id), getBoardName(id)});
+    }
+    if (uidW) {
+      printf(" N : %*s : %*s | %-*s | %-*s | Device\n", pdW, "P:D", bdfW, "PCI BDF", uidW, "UID", drvW, "Driver");
+    } else {
+      printf(" N : %*s : %*s | %-*s | Device\n", pdW, "P:D", bdfW, "PCI BDF", drvW, "Driver");
+    }
+    for (unsigned i = 0; i < rows.size(); ++i) {
+      const auto& r = rows[i];
+      char head[160];
+      int const headLen = uidW
+        ? snprintf(head, sizeof(head), "%2u : %*s : %*s | %*s | %-*s | ", i, pdW, r.pd.c_str(), bdfW, r.bdf.c_str(), uidW, r.uid.c_str(), drvW, r.drv.c_str())
+        : snprintf(head, sizeof(head), "%2u : %*s : %*s | %-*s | ", i, pdW, r.pd.c_str(), bdfW, r.bdf.c_str(), drvW, r.drv.c_str());
+      string const name = r.board.empty() ? r.dev : (r.dev + " | " + r.board);
+      if (headLen + int(name.size()) <= 79) {
+        printf("%s%s\n", head, name.c_str());
+      } else if (!r.board.empty() && headLen + int(r.dev.size()) <= 79) {
+        printf("%s%s\n    %s\n", head, r.dev.c_str(), r.board.c_str());
+      } else {
+        printf("%s\n    %s\n", head, name.c_str());
+      }
+    }
   }
-  for (unsigned i = 0; i < deviceIds.size(); ++i) {
-    cl_device_id id = deviceIds[i];
-    string const bdf = getBdfFromDevice(id);
-    printf("%2u  : %5s : %7s | %16s | %-24s | %s | %s\n",
-           i,
-           getPlatformDeviceFromPos(i).c_str(),
-           bdf.c_str(),
-           getUidFromBdf(bdf).c_str(),
-           getDriverVersion(id).c_str(),
-           getDeviceName(id).c_str(),
-           getBoardName(id).c_str()
-           );
-
-  }
-  printf("\nFFT Configurations (specify with -fft <type>:<width>:<middle>:<height> from the set below):\n");
+  printf("\nFFT Configurations (specify with -fft <type>:<width>:<middle>:<height>\n"
+         "from the set below):\n");
 
   vector<FFTShape> const configs = FFTShape::allShapes();
   for (auto [type, name] : {pair{FFT64, "FP64"}, {FFT3161, "M31+M61 NTT"}, {FFT3261, "FP32+M61"}, {FFT61, "M61 NTT"},
                             {FFT323161, "FP32+M31+M61"}, {FFT6431, "FP64+M31"}}) {
     printf("\nFFT type %d: %s\n"
-           " Size   MaxExp   BPW    FFT\n", type, name);
+           " Size   MaxExp    BPW  FFT\n", type, name);
     u32 activeSize = 0;
     float maxBpw = 0;
-    string variants;
+    vector<string> variants;
     auto flush = [&]() {
       if (variants.empty()) { return; }
-      printf("%5s  %7.2fM  %.2f  %s\n",
-             numberK(activeSize).c_str(),
-             // activeSize * FFTShape::MIN_BPW / 1'000'000,
-             activeSize * maxBpw / 1'000'000.0,
-             maxBpw,
-             variants.c_str());
+      char head[48];
+      int const headLen = snprintf(head, sizeof(head), "%5s  %7.2fM  %5.2f  ",
+                                   numberK(activeSize).c_str(),
+                                   activeSize * maxBpw / 1'000'000.0,
+                                   maxBpw);
+      printf("%s", head);
+      int col = headLen;
+      for (size_t i = 0; i < variants.size(); ++i) {
+        bool const more = i + 1 < variants.size();
+        int const need = int(variants[i].size()) + (more ? 1 : 0);
+        if (i > 0 && col + need > 79) {
+          printf("\n%*s", headLen, "");
+          col = headLen;
+        }
+        printf("%s%s", variants[i].c_str(), more ? "," : "");
+        col += need;
+      }
+      printf("\n");
       variants.clear();
     };
     for (const FFTShape& c : configs) {
@@ -618,8 +780,7 @@ Device selection : use one of -uid <UID>, -pci <BDF>, -device <N>, see the list 
         maxBpw = 0;
       }
       maxBpw = max(maxBpw, c.maxBpw());
-      if (!variants.empty()) { variants.push_back(','); }
-      variants += c.spec();
+      variants.push_back(c.spec());
     }
     flush();
   }

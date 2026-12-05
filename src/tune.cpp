@@ -3022,13 +3022,16 @@ optional<Choice> ask(bool setupGiven, const string& mainLine, int device) {
   Choice choice;
   if (setupGiven) {
     printf("\nPRPLL setup:  tune PRPLL for this GPU again.\n\n"
-           "Once tuning starts, the current config.txt and tune.txt (and tune-pm1.txt) are kept under dated names and new ones are\n"
-           "written.  The GPU selection (-device, -uid or -pci) is kept; copy any other settings you want from the old file.\n\n");
+           "Once tuning starts, the current config.txt and tune.txt (and tune-pm1.txt)\n"
+           "are kept under dated names and new ones are written.  The GPU selection\n"
+           "(-device, -uid or -pci) is kept; copy any other settings you want from the\n"
+           "old file.\n\n");
   } else {
     printf("\nWelcome to PRPLL.\n\n"
-           "This folder has no config.txt and no tune.txt yet.  PRPLL runs fastest once it has timed its settings and FFTs on this\n"
-           "GPU, and it saves what it finds in config.txt and tune.txt.  This takes a while, but only needs doing once (prpll -setup\n"
-           "does it again, e.g. after a new GPU driver or PRPLL version).\n\n");
+           "This folder has no config.txt and no tune.txt yet.  PRPLL runs fastest once\n"
+           "it has timed its settings and FFTs on this GPU, and it saves what it finds\n"
+           "in config.txt and tune.txt.  This takes a while, but only needs doing once\n"
+           "(prpll -setup does it again, e.g. after a new GPU driver or PRPLL version).\n\n");
   }
 
   // The GPU:  as the command line or config.txt selects it, else the user's choice when there is more than one.  The new config.txt
@@ -3049,8 +3052,8 @@ optional<Choice> ask(bool setupGiven, const string& mainLine, int device) {
   }
   vector<cl_device_id> const devices = getAllDeviceIDs();
   if (choice.gpu.empty() && devices.size() > 1) {
-    printf("Which GPU should be set up?  (Each GPU needs a folder of its own:  run prpll -setup in another folder, or with\n"
-           "-dir <folder>, for the others.)\n");
+    printf("Which GPU should be set up?  (Each GPU needs a folder of its own: run\n"
+           "prpll -setup in another folder, or with -dir <folder>, for the others.)\n");
     for (u32 i = 0; i < devices.size() && i < 9; ++i) {
       string const bdf = getBdfFromDevice(devices[i]);
       float const ram = getGpuRamGB(devices[i]);
@@ -3091,13 +3094,14 @@ optional<Choice> ask(bool setupGiven, const string& mainLine, int device) {
         auto const lo = dash == string::npos ? std::nullopt : Args::parseExponent(a->substr(0, dash));
         auto const hi = dash == string::npos ? std::nullopt : Args::parseExponent(a->substr(dash + 1));
         if (lo && hi && *lo >= 1'000'000 && *lo < *hi) { minExp = *lo; maxExp = *hi; break; }
-        printf("Please give two exponents, the smaller first and at least 1M, e.g. 120M-140M or 120000000-140000000.\n");
+        printf("Please give two exponents, the smaller first and at least 1M,\n"
+               "e.g. 120M-140M or 120000000-140000000.\n");
       }
       break;
   }
 
-  printf("\nHow thorough should the tuning be?  The times are rough:  most of each timing is compiling GPU code, so a slow CPU\n"
-         "takes longer.\n");
+  printf("\nHow thorough should the tuning be?  The times are rough: most of each\n"
+         "timing is compiling GPU code, so a slow CPU takes longer.\n");
   const char* const levels[] = {"minimal", "adequate", "robust"};
   const char* const names[] = {"Minimal", "Adequate [Easily upgraded to Robust]", "Robust [Recommended]"};
   for (u32 i = 0; i < 3; ++i) {
@@ -3106,7 +3110,8 @@ optional<Choice> ask(bool setupGiven, const string& mainLine, int device) {
   printf("  q. Quit\n");
   u32 const level = choose(3, 3);
   if (!level) { return {}; }
-  printf("\nTuning starts now.  It writes its progress to gpuowl-0.log too.  Ctrl+C stops it; prpll -setup starts over.\n\n");
+  printf("\nTuning starts now.  It writes its progress to gpuowl-0.log too.\n"
+         "Ctrl+C stops it; prpll -setup starts over.\n\n");
   // quick=4:  each timing is mostly compiling, so timing 5000 iterations rather than -tune's 1200 costs little and is more accurate
   choice.tune = "level="s + levels[level - 1] + ",exp=" + expText(minExp) + '-' + expText(maxExp) + ",quick=4,workers=1";
   return choice;

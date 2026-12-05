@@ -22,6 +22,7 @@ bool sizeMatches(const fs::path& path, u64 initialSize) {
 
 bool copyWithout(const string& skipLine, const fs::path& src, const fs::path& dst) {
   File fi = File::openRead(src);
+  fi.waitForUnterminatedLastLine();
   File fo = File::openWrite(dst);
   bool found = false;
   for (const string& line : fi) {
@@ -72,4 +73,15 @@ bool deleteLine(const fs::path& path, const string& targetLine, u64 initialSize)
 
   fancyRename(tmp, path);
   return true;
+}
+
+void appendLine(const fs::path& path, const string& line) {
+  bool newline = false;
+  if (fileSize(path) > 0) {
+    if (File fi = File::openRead(path)) {
+      fseek(fi.get(), -1, SEEK_END);
+      newline = fgetc(fi.get()) != '\n';
+    }
+  }
+  File::append(path, (newline ? "\n" : "") + line);
 }
