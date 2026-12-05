@@ -633,7 +633,7 @@ KernelHolder KernelCompiler::loadAux(const string& fileName, const string& kerne
 void KernelCompiler::declare(const string& kernelName, const string& args) { declaredArgs[kernelName].push_back(args); }
 
 std::future<KernelHolder> KernelCompiler::load(const string& fileName, const string& kernelName, const string& args) const {
-#ifdef CUDA_BACKEND
+#if defined(CUDA_BACKEND) || defined(METAL_BACKEND)
   // NVRTC compiles independently per thread, so the ~36 kernels of a Gpu
   // compile in parallel — bounded to the core count and to eight: each
   // NVRTC instance holds a few hundred MB while it runs, so 36 at once, or
