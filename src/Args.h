@@ -78,6 +78,7 @@ public:
   bool clean = true;
   int verbose = 0;
   bool useCache = false;
+  bool progress = false;       // -progress:  write progress-<N>.txt at each log (initProgress)
   bool profile = false;
   bool smallest = false;
 

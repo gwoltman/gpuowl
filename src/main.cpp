@@ -46,6 +46,7 @@ static void gpuWorker(GpuCommon shared, i32 instance) {
     initLog(("gpuowl-"s + to_string(instance) + ".log").c_str());
     log("PRPLL %s, instance %d\n", VERSION, instance);
   }
+  if (shared.args->progress) { initProgress("progress-"s + to_string(instance) + ".txt"); }     // -progress, named as gpuowl-<N>.log
 
   try {
     while (auto task = Worktodo::getTask(*shared.args, instance)) { task->execute(shared, instance); }
