@@ -836,13 +836,16 @@ int clEnqueueWriteBuffer(cl_command_queue q, cl_mem buf, cl_bool blocking,
       id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
       [blit copyFromBuffer:stage sourceOffset:0 toBuffer:mb destinationOffset:offset size:size];
       [blit endEncoding];
-      if (!blocking && event) {
-        auto* ev = new _cl_event;
-        ev->ownerQueue = q;
-        ev->status.store(CL_RUNNING, std::memory_order_relaxed);
-        ev->commandType = CL_COMMAND_WRITE_BUFFER;
-        enqueuePendingEvent(q, ev);
-        *event = ev;
+      if (!blocking) {
+        q->pendingCallbacks.emplace_back([stage]() { (void)stage; });
+        if (event) {
+          auto* ev = new _cl_event;
+          ev->ownerQueue = q;
+          ev->status.store(CL_RUNNING, std::memory_order_relaxed);
+          ev->commandType = CL_COMMAND_WRITE_BUFFER;
+          enqueuePendingEvent(q, ev);
+          *event = ev;
+        }
       }
     }
 
@@ -888,6 +891,15 @@ int clEnqueueFillBuffer(cl_command_queue q, cl_mem buf, const void* pattern,
                         size_t patternSize, size_t offset, size_t size,
                         unsigned, const cl_event*, cl_event* event) {
   if (!q || !buf || !pattern) return CL_INVALID_VALUE;
+  if (size == 0) {
+    if (event) {
+      auto* ev = new _cl_event;
+      ev->status.store(CL_COMPLETE, std::memory_order_relaxed);
+      ev->commandType = CL_COMMAND_FILL_BUFFER;
+      *event = ev;
+    }
+    return CL_SUCCESS;
+  }
   @autoreleasepool {
     std::lock_guard<std::mutex> lk(q->mtx);
     id<MTLComputeCommandEncoder> enc = ensureComputeEnc(q);
