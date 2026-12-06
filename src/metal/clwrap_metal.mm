@@ -24,6 +24,7 @@ struct _cl_command_queue {
   void* sharedMtlEvent{};  // persistent id<MTLEvent> for zero-alloc markers
   u64   nextSignalVal{0};
   dispatch_group_t group{};
+  std::atomic<int> refCount{1};
   std::mutex mtx;
   std::vector<std::function<void()>> pendingCallbacks;
   std::vector<cl_event> pendingEvents;
