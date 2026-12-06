@@ -60,9 +60,9 @@ endif
 COMMON_FLAGS = -Wall -Wextra $(CUDAFLAGS) -std=c++20
 
 ifeq ($(STATIC_RUNTIME),1)
- IS_APPLE_CLANG := $(if $(filter Darwin,$(HOST_OS)),$(findstring Apple clang,$(shell $(CXX) --version 2>/dev/null)))
- ifneq ($(IS_APPLE_CLANG),)
-  $(warning STATIC_RUNTIME=1 is not supported with Apple Clang ($(CXX)); linking dynamically against system libc++)
+ IS_DARWIN_CLANG := $(if $(filter Darwin,$(HOST_OS)),$(findstring clang,$(shell $(CXX) --version 2>&1)))
+ ifneq ($(IS_DARWIN_CLANG),)
+  $(warning STATIC_RUNTIME=1 is not supported with Clang on macOS ($(CXX)); linking dynamically against system libc++)
  else
   LDFLAGS += -static-libstdc++ -static-libgcc
  endif
