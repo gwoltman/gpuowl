@@ -4281,7 +4281,7 @@ CERTResult Gpu::isCERT(const Task& task) {
 
   // Get CERT start value
   char fname[32];
-  sprintf(fname, "M%" PRIu64 ".cert", E);
+  snprintf(fname, sizeof(fname), "M%" PRIu64 ".cert", E);
 
 // AutoPrimenet.py does not add the cert entry to worktodo.txt until it has successfully downloaded the .cert file.
 
