@@ -60,7 +60,12 @@ endif
 COMMON_FLAGS = -Wall -Wextra $(CUDAFLAGS) -std=c++20
 
 ifeq ($(STATIC_RUNTIME),1)
- LDFLAGS += -static-libstdc++ -static-libgcc
+ IS_APPLE_CLANG := $(if $(filter Darwin,$(HOST_OS)),$(findstring Apple clang,$(shell $(CXX) --version 2>/dev/null)))
+ ifneq ($(IS_APPLE_CLANG),)
+  $(warning STATIC_RUNTIME=1 is not supported with Apple Clang ($(CXX)); linking dynamically against system libc++)
+ else
+  LDFLAGS += -static-libstdc++ -static-libgcc
+ endif
 
  ifeq ($(findstring MINGW, $(HOST_OS)), MINGW)
 # For mingw-64 use this:
