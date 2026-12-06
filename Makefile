@@ -1,4 +1,4 @@
-# Use "make CUDA=1" for a CUDA build, use "make DEBUG=1" for a debug build
+# Use "make CUDA=1" for a CUDA build, use "make METAL=1" for a Metal build, use "make DEBUG=1" for a debug build
 
 # The build artifacts are put in the "build-release" subfolder (or "build-debug" for a debug build).
 

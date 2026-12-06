@@ -20,7 +20,7 @@
 
 PRPLL implements two primality tests for Mersenne numbers: PRP ("PRobable Prime") and LL ("Lucas-Lehmer") as the name suggests.
 
-PRPLL is an OpenCL (GPU) and CUDA program for primality testing Mersenne numbers.
+PRPLL is an OpenCL (GPU), Metal, and CUDA program for primality testing Mersenne numbers.
 
 
 ## Build
