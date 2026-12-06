@@ -7,12 +7,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <functional>
 #include <mutex>
 #include <sstream>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
@@ -143,10 +146,10 @@ static void enumerateDevices() {
 }
 
 static id<MTLCommandBuffer> ensureCmdBuf(_cl_command_queue* q) {
-  if (!q->activeCmdBuf) {
+  if (!q->activeCmdBuf) [[unlikely]] {
     id<MTLCommandQueue> mq = (__bridge id<MTLCommandQueue>)q->mtlQueue;
     id<MTLCommandBuffer> cb = [mq commandBufferWithUnretainedReferences];
-    if (!cb) cb = [mq commandBuffer];
+    if (!cb) [[unlikely]] cb = [mq commandBuffer];
     q->activeCmdBuf = (__bridge_retained void*)cb;
   }
   return (__bridge id<MTLCommandBuffer>)q->activeCmdBuf;
@@ -162,7 +165,7 @@ static void endComputeEnc(_cl_command_queue* q) {
 }
 
 static id<MTLComputeCommandEncoder> ensureComputeEnc(_cl_command_queue* q) {
-  if (!q->activeCompEnc) {
+  if (!q->activeCompEnc) [[unlikely]] {
     id<MTLCommandBuffer> cb = ensureCmdBuf(q);
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     q->activeCompEnc = (__bridge_retained void*)enc;
@@ -218,23 +221,47 @@ static std::string serializeProgram(const _cl_program* p) {
   return oss.str();
 }
 
-static bool deserializeProgram(_cl_program* p, const std::string& blob) {
+static bool deserializeProgram(_cl_program* p, std::string_view blob) {
   if (!blob.starts_with(CACHE_MAGIC)) return false;
-  std::istringstream iss(blob.substr(sizeof(CACHE_MAGIC) - 1));
+  blob.remove_prefix(sizeof(CACHE_MAGIC) - 1);
+
+  auto nextLine = [&]() -> std::string_view {
+    size_t nl = blob.find('\n');
+    if (nl == std::string_view::npos) return {};
+    std::string_view line = blob.substr(0, nl);
+    blob.remove_prefix(nl + 1);
+    return line;
+  };
+
   size_t count = 0;
-  if (!(iss >> count)) return false;
+  std::string_view countLine = nextLine();
+  if (auto [ptr, ec] = std::from_chars(countLine.data(), countLine.data() + countLine.size(), count);
+      ec != std::errc{}) {
+    return false;
+  }
+
   for (size_t i = 0; i < count; ++i) {
-    std::string kname;
+    std::string_view line = nextLine();
+    size_t sp1 = line.find(' ');
+    if (sp1 == std::string_view::npos) return false;
+    size_t sp2 = line.find(' ', sp1 + 1);
+    if (sp2 == std::string_view::npos) return false;
+
+    std::string_view kname = line.substr(0, sp1);
+    std::string_view wgSv  = line.substr(sp1 + 1, sp2 - sp1 - 1);
+    std::string_view mskSv = line.substr(sp2 + 1);
+
     int wg = 256;
     uint64_t mask = 0;
-    if (!(iss >> kname >> wg >> mask)) return false;
-    p->kernelWgSizes[kname] = wg;
-    p->kernelBufMasks[kname] = mask;
+    if (std::from_chars(wgSv.data(), wgSv.data() + wgSv.size(), wg).ec != std::errc{}) return false;
+    if (std::from_chars(mskSv.data(), mskSv.data() + mskSv.size(), mask).ec != std::errc{}) return false;
+
+    std::string key(kname);
+    p->kernelWgSizes[key] = wg;
+    p->kernelBufMasks[std::move(key)] = mask;
   }
-  if (iss.peek() == '\n') iss.get();
-  std::ostringstream rest;
-  rest << iss.rdbuf();
-  p->mslSource = rest.str();
+
+  p->mslSource.assign(blob.data(), blob.size());
   return !p->mslSource.empty();
 }
 
@@ -341,7 +368,7 @@ cl_program clCreateProgramWithBinary(cl_context ctx, unsigned, const cl_device_i
   auto* p = new _cl_program;
   p->context = ctx;
   if (lengths && binaries && lengths[0] > 0) {
-    std::string blob((const char*)binaries[0], lengths[0]);
+    std::string_view blob(reinterpret_cast<const char*>(binaries[0]), lengths[0]);
     if (!deserializeProgram(p, blob)) {
       if (binaryStatus) binaryStatus[0] = CL_INVALID_BINARY;
       if (err) *err = CL_INVALID_BINARY;
@@ -461,7 +488,18 @@ cl_kernel clCreateKernel(cl_program prog, const char* name, int* err) {
     }
     id<MTLDevice> dev = (__bridge id<MTLDevice>)prog->context->dev->mtlDevice;
     NSError* nsErr = nil;
-    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&nsErr];
+    MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
+    desc.computeFunction = fn;
+    if (auto it = prog->kernelWgSizes.find(name); it != prog->kernelWgSizes.end() && it->second > 0) {
+      desc.maxTotalThreadsPerThreadgroup = it->second;
+      if ((it->second % 32) == 0) {
+        desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+      }
+    }
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithDescriptor:desc
+                                                                         options:MTLPipelineOptionNone
+                                                                      reflection:nil
+                                                                           error:&nsErr];
     if (!pso) {
       fprintf(stderr, "Metal pipeline creation failed for '%s': %s\n",
               name, nsErr ? [[nsErr localizedDescription] UTF8String] : "?");
@@ -637,7 +675,7 @@ int clReleaseCommandQueue(cl_command_queue q) {
 int clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, unsigned workDim,
                            const size_t*, const size_t* globalSize, const size_t* localSize,
                            unsigned, const cl_event*, cl_event* event) {
-  if (!q || !k) return CL_INVALID_VALUE;
+  if (!q || !k) [[unlikely]] return CL_INVALID_VALUE;
   @autoreleasepool {
     std::lock_guard<std::mutex> lk(q->mtx);
 
@@ -645,13 +683,17 @@ int clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, unsigned workDim,
     size_t lsX = localSize ? localSize[0] : size_t(k->reqWorkGroupSize);
     size_t gsY = (workDim > 1) ? globalSize[1] : 1;
     size_t lsY = (workDim > 1 && localSize) ? localSize[1] : 1;
-    size_t groupsX = (gsX + lsX - 1) / lsX;
-    size_t groupsY = (gsY + lsY - 1) / lsY;
+    size_t groupsX = std::has_single_bit(lsX)
+        ? ((gsX + lsX - 1) >> std::countr_zero(lsX))
+        : ((gsX + lsX - 1) / lsX);
+    size_t groupsY = std::has_single_bit(lsY)
+        ? ((gsY + lsY - 1) >> std::countr_zero(lsY))
+        : ((gsY + lsY - 1) / lsY);
 
     id<MTLBuffer> dummy = (__bridge id<MTLBuffer>)q->context->dummyBuf;
     id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)k->pso;
 
-    if (event && q->profiling) {
+    if (event && q->profiling) [[unlikely]] {
       commitQueueUnlocked(q);
       id<MTLCommandQueue> mq = (__bridge id<MTLCommandQueue>)q->mtlQueue;
       id<MTLCommandBuffer> cb = [mq commandBuffer];
@@ -711,13 +753,13 @@ int clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, unsigned workDim,
         }
       } else if (a.size > 0) {
         [enc setBytes:a.scalar length:a.size atIndex:i];
-        q->lastBuf[i] = nullptr; // setBytes shares the [[buffer(i)]] slot
+        q->lastBuf[i] = nullptr;
       }
     }
     [enc dispatchThreadgroups:MTLSizeMake(groupsX, groupsY, 1)
         threadsPerThreadgroup:MTLSizeMake(lsX, lsY, 1)];
 
-    if (event) {
+    if (event) [[unlikely]] {
       auto* ev = new _cl_event;
       ev->ownerQueue = q;
       ev->status.store(CL_RUNNING, std::memory_order_relaxed);
@@ -726,9 +768,7 @@ int clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, unsigned workDim,
       *event = ev;
     }
 
-    // Flush sub-batches every 64 dispatches (~12-16 squarings) so Metal hardware stays
-    // continuously fed across Queue.cpp's 500-command marker boundaries with zero idle gap.
-    if (++q->pendingDispatches >= 64) {
+    if (++q->pendingDispatches >= 64) [[unlikely]] {
       commitQueueUnlocked(q);
     }
     return CL_SUCCESS;
