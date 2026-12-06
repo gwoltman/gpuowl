@@ -621,19 +621,15 @@ cl_command_queue clCreateCommandQueueWithPropertiesAPPLE(cl_context ctx, cl_devi
 }
 
 int clReleaseCommandQueue(cl_command_queue q) {
-  @autoreleasepool {
-    if (q) {
-      {
-        std::lock_guard<std::mutex> lk(g_queueMutex);
-        g_activeQueues.erase(q);
-      }
-      clFinish(q);
-      if (q->sharedMtlEvent) { id<MTLEvent> ev = (__bridge_transfer id<MTLEvent>)q->sharedMtlEvent; (void)ev; }
-      if (q->mtlQueue) { id<MTLCommandQueue> mq = (__bridge_transfer id<MTLCommandQueue>)q->mtlQueue; (void)mq; }
-      delete q;
+  if (q) {
+    {
+      std::lock_guard<std::mutex> lk(g_queueMutex);
+      g_activeQueues.erase(q);
     }
-    return CL_SUCCESS;
+    clFinish(q);
+    releaseQueue(q);
   }
+  return CL_SUCCESS;
 }
 
 int clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, unsigned workDim,
