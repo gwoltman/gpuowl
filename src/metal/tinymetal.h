@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 #include <map>
@@ -42,8 +43,8 @@ struct _cl_program {
   std::string mslSource;
   std::string buildOptions;
   std::string buildLog;
-  std::map<std::string, int> kernelWgSizes;
-  std::map<std::string, uint64_t> kernelBufMasks;
+  std::map<std::string, int, std::less<>> kernelWgSizes;
+  std::map<std::string, uint64_t, std::less<>> kernelBufMasks;
   void* mtlLibrary{}; // bridged id<MTLLibrary>
   bool compiled{false};
 };

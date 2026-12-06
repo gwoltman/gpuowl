@@ -1,14 +1,18 @@
 #include "metal_preprocess.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
+#include <csignal>
+#include <sys/wait.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <ranges>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -218,7 +222,16 @@ static std::string preCleanOpenCL(const std::string& src) {
 
 // Simple recursive-descent constant integer evaluator for KERNEL(expr) after macro expansion
 namespace {
-struct ConstEval {
+  struct TransparentStringHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept {
+      return std::hash<std::string_view>{}(sv);
+    }
+  };
+  
+  using StringSet = std::unordered_set<std::string, TransparentStringHash, std::equal_to<>>;
+  
+  struct ConstEval {
   std::string_view s;
   size_t p{0};
   void skipWs() { while (p < s.size() && std::isspace((unsigned char)s[p])) ++p; }
@@ -324,9 +337,9 @@ static bool isIdentChar(char c) {
 
 // Convert OpenCL vector casts `(ulong2)(a, b)` -> `ulong2(a, b)` and double literals `1.0` -> `1.0f`
 static std::string cleanTokensForMSL(const std::string& s) {
-  static const std::unordered_set<std::string_view> vecTypes = {
-      "float2", "int2", "uint2", "long2", "ulong2", "int4", "uint4",
-      "Word2", "T2", "F2", "GF31", "GF61"
+  static constexpr std::array<std::string_view, 12> vecTypes = {
+    "float2", "int2", "uint2", "long2", "ulong2", "int4", "uint4",
+    "Word2", "T2", "F2", "GF31", "GF61"
   };
 
   std::string out;
@@ -352,7 +365,7 @@ static std::string cleanTokensForMSL(const std::string& s) {
       while (j < n && isIdentChar(s[j])) ++j;
       std::string_view name(s.data() + idStart, j - idStart);
       while (j < n && s[j] == ' ') ++j;
-      if (!name.empty() && j < n && s[j] == ')' && vecTypes.contains(name)) {
+      if (!name.empty() && j < n && s[j] == ')' && std::ranges::find(vecTypes, name) != vecTypes.end()) {
         size_t after = j + 1;
         while (after < n && s[after] == ' ') ++after;
         if (after < n && s[after] == '(') {
@@ -482,8 +495,8 @@ static bool callsFunction(std::string_view body, std::string_view fn) {
 
 // Qualify unqualified local pointer declarations `int4 *pu = ...` and casts `(int4 *)u` inside bodies
 static std::string qualifyBodyPointers(std::string_view sv,
-                                       const std::unordered_set<std::string>& pointerTypedefs) {
-  static const std::unordered_set<std::string_view> skipWords = {
+                                       const StringSet& pointerTypedefs) {
+  static constexpr std::array<std::string_view, 19> skipWords = {
       "return", "else", "case", "goto", "break", "continue",
       "if", "for", "while", "do", "switch",
       "device", "threadgroup", "constant", "thread",
@@ -529,7 +542,7 @@ static std::string qualifyBodyPointers(std::string_view sv,
         while (j < n && isIdentChar(sv[j])) ++j;
         std::string_view tok(sv.data() + ws, j - ws);
         if (tok == "device" || tok == "threadgroup" || tok == "constant" || tok == "thread" ||
-            pointerTypedefs.contains(std::string(tok))) {
+            pointerTypedefs.contains(tok)) {
           hasAddrSpace = true;
         }
         ++identCount;
@@ -570,7 +583,7 @@ static std::string qualifyBodyPointers(std::string_view sv,
         size_t ws = j;
         while (j < n && isIdentChar(sv[j])) ++j;
         std::string_view tok(sv.data() + ws, j - ws);
-        if (skipWords.contains(tok) || pointerTypedefs.contains(std::string(tok))) {
+        if (std::ranges::find(skipWords, tok) != skipWords.end() || pointerTypedefs.contains(tok)) {
           bad = true;
           break;
         }
@@ -609,7 +622,7 @@ static std::string qualifyBodyPointers(std::string_view sv,
   return out;
 }
 
-static std::string rewriteCallsInRange(std::string_view sv, const std::unordered_set<std::string>& needsWi) {
+static std::string rewriteCallsInRange(std::string_view sv, const StringSet& needsWi) {
   std::string out;
   out.reserve(sv.size() + 64);
   size_t i = 0, n = sv.size();
@@ -624,7 +637,7 @@ static std::string rewriteCallsInRange(std::string_view sv, const std::unordered
       bool memberAccess = (i > 0 && (sv[i - 1] == '.' || sv[i - 1] == '>'));
       size_t start = i;
       while (i < n && isIdentChar(sv[i])) ++i;
-      std::string ident(sv.substr(start, i - start));
+      std::string_view ident = sv.substr(start, i - start);
       if (!memberAccess && needsWi.contains(ident)) {
         size_t j = i;
         while (j < n && std::isspace((unsigned char)sv[j])) ++j;
@@ -692,7 +705,7 @@ static std::vector<std::string> splitParams(std::string_view params) {
 static MetalTranslatedProgram translateFlatC(const std::string& flatSrc) {
   std::string s = cleanTokensForMSL(flatSrc);
   std::vector<TopItem> items;
-  std::unordered_set<std::string> pointerTypedefs;
+  StringSet pointerTypedefs;
 
   size_t i = 0, n = s.size();
   while (i < n) {
@@ -831,7 +844,7 @@ static MetalTranslatedProgram translateFlatC(const std::string& flatSrc) {
   }
 
   // Fixed-point pass: find all helper functions that transitively use _mtl_wi
-  std::unordered_set<std::string> needsWi;
+  StringSet needsWi;
   for (const auto& it : items) {
     if (it.kind == TopItem::FUNC && containsIdentifier(it.body, "_mtl_wi")) {
       needsWi.insert(it.name);
@@ -1027,6 +1040,15 @@ MetalTranslatedProgram compileOpenCLToMSL(
   cmd << "\"" << inFile.string() << "\" -o \"" << outFile.string() << "\" 2>\"" << errFile.string() << "\"";
 
   int rc = std::system(cmd.str().c_str());
+  if (rc != 0 && ((WIFSIGNALED(rc) && WTERMSIG(rc) == SIGINT) ||
+                  (WIFEXITED(rc) && WEXITSTATUS(rc) == 130))) {
+    std::error_code ec;
+    fs::remove(inFile, ec);
+    fs::remove(outFile, ec);
+    fs::remove(errFile, ec);
+    std::raise(SIGINT);
+    throw std::runtime_error("Interrupted by SIGINT");
+  }
   std::string preprocessed;
   if (rc == 0) {
     std::ifstream of(outFile);
