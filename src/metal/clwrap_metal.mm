@@ -193,6 +193,7 @@ static void commitQueueUnlocked(_cl_command_queue* q) {
     for (cl_event ev : evs) {
       if (ev) {
         ev->status.store(st, std::memory_order_release);
+        ev->status.notify_all();
         releaseEvent(ev);
       }
     }
@@ -684,6 +685,7 @@ int clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, unsigned workDim,
         ev->endNs   = (t1 > t0) ? u64((t1 - t0) * 1e9) : 0;
         ev->status.store(([done status] == MTLCommandBufferStatusError) ? CL_OUT_OF_RESOURCES : CL_COMPLETE,
                          std::memory_order_release);
+        ev->status.notify_all();
         releaseEvent(ev);
         dispatch_group_leave(grp);
       }];
@@ -1028,7 +1030,7 @@ int clWaitForEvents(unsigned n, const cl_event* events) {
       clFlush(ev->ownerQueue);
     }
     while (ev->status.load(std::memory_order_acquire) == CL_RUNNING) {
-      usleep(50);
+      ev->status.wait(CL_RUNNING, std::memory_order_acquire);
     }
   }
   return CL_SUCCESS;
