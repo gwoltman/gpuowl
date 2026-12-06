@@ -476,6 +476,7 @@ cl_kernel clCreateKernel(cl_program prog, const char* name, int* err) {
     }
     if (auto it = prog->kernelBufMasks.find(name); it != prog->kernelBufMasks.end()) {
       k->bufferArgMask = it->second;
+      k->hasBufMask = true;
     }
     if (err) *err = CL_SUCCESS;
     return k;
@@ -507,7 +508,7 @@ int clSetKernelArg(cl_kernel k, unsigned pos, size_t size, const void* value) {
     return CL_SUCCESS;
   }
 
-  if (size == sizeof(cl_mem) && value) {
+  if (!k->hasBufMask && size == sizeof(cl_mem) && value) {
     cl_mem cand = *(const cl_mem*)value;
     if (cand) {
       std::lock_guard<std::mutex> lk(g_bufMutex);

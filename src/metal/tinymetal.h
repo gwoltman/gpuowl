@@ -55,6 +55,7 @@ struct _cl_kernel {
   int numArgs{0};
   int reqWorkGroupSize{256};
   uint64_t bufferArgMask{0};
+  bool hasBufMask{false};
 
   static constexpr int MAX_ARGS = 32;
   struct ArgSlot {
