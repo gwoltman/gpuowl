@@ -363,9 +363,6 @@ jobs:
     - name: Install
       run: |
         $CXX --version
-        if ! xcrun -f metal >/dev/null 2>&1; then
-          xcodebuild -downloadComponent MetalToolchain
-        fi
     - name: Script
       run: |
         make DEBUG=1 METAL=1 -j "$(sysctl -n hw.ncpu)"
