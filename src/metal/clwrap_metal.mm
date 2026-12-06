@@ -70,6 +70,35 @@ static std::mutex g_bufMutex;
 static std::unordered_set<cl_command_queue> g_activeQueues;
 static std::mutex g_queueMutex;
 
+static void retainQueue(cl_command_queue q) {
+  if (q) q->refCount.fetch_add(1, std::memory_order_relaxed);
+}
+
+static void releaseQueue(cl_command_queue q) {
+  if (q && q->refCount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+    @autoreleasepool {
+      if (q->sharedMtlEvent) { id<MTLEvent> ev = (__bridge_transfer id<MTLEvent>)q->sharedMtlEvent; (void)ev; }
+      if (q->mtlQueue) { id<MTLCommandQueue> mq = (__bridge_transfer id<MTLCommandQueue>)q->mtlQueue; (void)mq; }
+      delete q;
+    }
+  }
+}
+
+static void drainActiveQueues() {
+  std::vector<cl_command_queue> queues; {
+    std::lock_guard<std::mutex> lk(g_queueMutex);
+    queues.reserve(g_activeQueues.size());
+    for (cl_command_queue q : g_activeQueues) {
+      retainQueue(q);
+      queues.push_back(q);
+    }
+  }
+  for (cl_command_queue q : queues) {
+    clFinish(q);
+    releaseQueue(q);
+  }
+}
+
 static std::mutex g_fillMtx;
 static id<MTLComputePipelineState> g_fillPso1 = nil;
 static id<MTLComputePipelineState> g_fillPso4 = nil;
