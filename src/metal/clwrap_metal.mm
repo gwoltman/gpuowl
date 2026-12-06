@@ -484,6 +484,7 @@ cl_kernel clCreateKernel(cl_program prog, const char* name, int* err) {
 int clReleaseKernel(cl_kernel k) {
   @autoreleasepool {
     if (k) {
+      drainActiveQueues();
       if (k->pso) { id<MTLComputePipelineState> p = (__bridge_transfer id<MTLComputePipelineState>)k->pso; (void)p; }
       delete k;
     }
@@ -573,14 +574,7 @@ cl_mem clCreateBuffer(cl_context ctx, cl_mem_flags flags, size_t size, void* hos
 int clReleaseMemObject(cl_mem buf) {
   @autoreleasepool {
     if (buf) {
-      std::vector<cl_command_queue> queues;
-      {
-        std::lock_guard<std::mutex> lk(g_queueMutex);
-        queues.assign(g_activeQueues.begin(), g_activeQueues.end());
-      }
-      for (cl_command_queue q : queues) {
-        clFinish(q);
-      }
+      drainActiveQueues();
       {
         std::lock_guard<std::mutex> lk(g_bufMutex);
         g_allocatedBuffers.erase(buf);
