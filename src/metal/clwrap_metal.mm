@@ -66,6 +66,8 @@ static std::once_flag g_devOnce;
 
 static std::unordered_set<cl_mem> g_allocatedBuffers;
 static std::mutex g_bufMutex;
+static std::unordered_set<cl_command_queue> g_activeQueues;
+static std::mutex g_queueMutex;
 
 static std::mutex g_fillMtx;
 static id<MTLComputePipelineState> g_fillPso1 = nil;
@@ -541,6 +543,14 @@ cl_mem clCreateBuffer(cl_context ctx, cl_mem_flags flags, size_t size, void* hos
 int clReleaseMemObject(cl_mem buf) {
   @autoreleasepool {
     if (buf) {
+      std::vector<cl_command_queue> queues;
+      {
+        std::lock_guard<std::mutex> lk(g_queueMutex);
+        queues.assign(g_activeQueues.begin(), g_activeQueues.end());
+      }
+      for (cl_command_queue q : queues) {
+        clFinish(q);
+      }
       {
         std::lock_guard<std::mutex> lk(g_bufMutex);
         g_allocatedBuffers.erase(buf);
@@ -572,6 +582,10 @@ cl_command_queue clCreateCommandQueueWithProperties(cl_context ctx, cl_device_id
         }
       }
     }
+    {
+      std::lock_guard<std::mutex> lk(g_queueMutex);
+      g_activeQueues.insert(q);
+    }
     if (err) *err = CL_SUCCESS;
     return q;
   }
@@ -585,6 +599,10 @@ cl_command_queue clCreateCommandQueueWithPropertiesAPPLE(cl_context ctx, cl_devi
 int clReleaseCommandQueue(cl_command_queue q) {
   @autoreleasepool {
     if (q) {
+      {
+        std::lock_guard<std::mutex> lk(g_queueMutex);
+        g_activeQueues.erase(q);
+      }
       clFinish(q);
       if (q->sharedMtlEvent) { id<MTLEvent> ev = (__bridge_transfer id<MTLEvent>)q->sharedMtlEvent; (void)ev; }
       if (q->mtlQueue) { id<MTLCommandQueue> mq = (__bridge_transfer id<MTLCommandQueue>)q->mtlQueue; (void)mq; }
