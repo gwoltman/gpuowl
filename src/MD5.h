@@ -1,10 +1,12 @@
+#pragma once
+
 #include "common.h"
 
 struct MD5Context {
   int isInit;
-  unsigned buf[4];
-  unsigned bits[2];
-  unsigned char in[64];
+  alignas(16) u32 buf[4];
+  u32 bits[2];
+  alignas(64) unsigned char in[64];
 };
 
 void MD5Init(MD5Context*);
