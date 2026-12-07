@@ -21,7 +21,6 @@ public:
   string finish() && {
     array<unsigned char, 16> digest;
     MD5Final(digest, &context);
-    string s;
     static constexpr char hex[] = "0123456789abcdef";
     string s(32, '\0');
     char* out = s.data();
