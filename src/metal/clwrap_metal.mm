@@ -315,11 +315,15 @@ unsigned clGetPlatformIDs(unsigned num, cl_platform_id* platforms, unsigned* num
 int clGetDeviceIDs(cl_platform_id, cl_device_type, unsigned num, cl_device_id* devices, unsigned* numRet) {
   enumerateDevices();
   unsigned n = unsigned(g_devices.size());
+  if (n == 0) {
+    fprintf(stderr, "Error: No Metal-compatible GPU found on this system.\n");
+    return CL_DEVICE_NOT_FOUND;
+  }
   if (numRet) *numRet = n;
   if (devices) {
     for (unsigned i = 0; i < std::min(num, n); ++i) devices[i] = &g_devices[i];
   }
-  return n > 0 ? CL_SUCCESS : CL_DEVICE_NOT_FOUND;
+  return CL_SUCCESS;
 }
 
 cl_context clCreateContext(const intptr_t*, unsigned nDevices, const cl_device_id* devices,
