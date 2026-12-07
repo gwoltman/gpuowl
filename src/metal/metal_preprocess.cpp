@@ -30,8 +30,8 @@ static const char* OPENCL_PRE_H = R"pre(
 #define __local threadgroup
 #define local threadgroup
 #define __constant constant
-#define restrict
-#define __restrict__
+#define restrict __restrict
+#define __restrict__ __restrict
 #define CLK_LOCAL_MEM_FENCE 1
 #define CLK_GLOBAL_MEM_FENCE 2
 #define memory_order_relaxed 0
