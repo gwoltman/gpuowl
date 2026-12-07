@@ -145,7 +145,7 @@ ProofSet::ProofSet(u64 E, u32 power)
 
 void ProofSet::rebuildPoints() {
   points.clear();
-
+  points.reserve((1u << power) + 1);
   points.push_back(0);
   u32 p;
   u64 span;
