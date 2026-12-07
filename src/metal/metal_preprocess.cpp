@@ -997,6 +997,17 @@ MetalTranslatedProgram compileOpenCLToMSL(
   static std::atomic<uint64_t> jobId{0};
 
   {
+    static std::once_flag cltCheckOnce;
+    std::call_once(cltCheckOnce, [] {
+      if (std::system("/usr/bin/xcode-select -p >/dev/null 2>&1") != 0) {
+        fprintf(stderr,
+                "\nError: Apple Command Line Tools (clang) are required to run the Metal build of PRPLL.\n"
+                "Install them by running:\n\n"
+                "    xcode-select --install\n\n"
+                "Then run PRPLL again.\n");
+        std::exit(1);
+      }
+    });
     std::lock_guard<std::mutex> lk(dirMutex);
     if (baseDir.empty()) {
       baseDir = fs::temp_directory_path() / ("prpll_mtl_" + std::to_string(getpid()));
