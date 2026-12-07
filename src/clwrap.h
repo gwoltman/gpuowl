@@ -56,8 +56,8 @@ std::string getUUID(int seqId);
 std::string errMes(int err);
 void check(int err, const char *file, int line, const char *func, string_view mes);
 
-#define CHECK1(err) check(err, __FILE__, __LINE__, __func__, #err)
-#define CHECK2(err, mes) check(err, __FILE__, __LINE__, __func__, mes)
+#define CHECK1(err) do { int _e = (err); if (_e != CL_SUCCESS) [[unlikely]] { check(_e, __FILE__, __LINE__, __func__, #err); } } while (0)
+#define CHECK2(err, mes) do { int _e = (err); if (_e != CL_SUCCESS) [[unlikely]] { check(_e, __FILE__, __LINE__, __func__, mes); } } while (0)
 
 vector<cl_device_id> getAllDeviceIDs();
 string getShortInfo(cl_device_id device);

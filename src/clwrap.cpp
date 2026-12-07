@@ -61,10 +61,14 @@ public:
   }
 };
 
+[[noreturn]] static void throwGpuError(int err, const char *file, int line, const char *func, string_view mes) {
+  throw gpu_error(err, file, line, func, mes);
+}
+
 void check(int err, const char *file, int line, const char *func, string_view mes) {  
-  if (err != CL_SUCCESS) {
+  if (err != CL_SUCCESS) [[unlikely]] {
     // log("CL error %s (%d) %s\n", errMes(err).c_str(), err, mes.c_str());
-    throw gpu_error(err, file, line, func, mes);
+    throwGpuError(err, file, line, func, mes);
   }
 }
 
