@@ -206,7 +206,10 @@ std::optional<Task> parseBody(const std::string& line, const std::string& body) 
 std::optional<Task> parse(const std::string& line) {
   if (line.empty() || line[0] == '#') { return {}; }
   // The line keeps its "\n" (or "\r\n"); strip it so that a last field such as the exponent parses.
-  return parseBody(line, rstripNewline(line));
+  string const body = rstripNewline(line);
+  // Blank (or whitespace-only) lines are skipped silently
+  if (body.find_first_not_of(" \t\r") == string::npos) { return {}; }
+  return parseBody(line, body);
 }
 
 // Whether Task::execute can run exponent E: FFTConfig::bestFit throws "No FFT" when E is above every FFT's maxExp,
