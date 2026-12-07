@@ -19,7 +19,7 @@ public:
   void update(const void* data, u32 size) { MD5Update(&context, reinterpret_cast<const unsigned char*>(data), size); }
   
   string finish() && {
-    array<unsigned char, 16> digest;
+    unsigned char digest[16];
     MD5Final(digest, &context);
     static constexpr char hex[] = "0123456789abcdef";
     string s(32, '\0');
