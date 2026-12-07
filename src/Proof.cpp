@@ -6,6 +6,7 @@
 #include "Gpu.h"
 
 #include <algorithm>
+#include <bit>
 #include <utility>
 #include <vector>
 #include <string>
@@ -13,10 +14,7 @@
 #include <filesystem>
 #include <cinttypes>
 
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
-#error Byte order must be Little Endian
-#endif
-
+static_assert(std::endian::native == std::endian::little, "Byte order must be Little Endian");
 
 namespace proof {
 
