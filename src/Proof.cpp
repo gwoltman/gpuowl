@@ -28,7 +28,7 @@ array<u64, 4> hashWords(u64 E, array<u64, 4> prefix, const Words& words) {
 
 string fileHash(const fs::path& filePath) {
   File fi = File::openReadThrow(filePath);
-  char buf[64 * 1024];
+  alignas(64) char buf[64 * 1024];
   MD5 h;
   size_t size = 0;
   while ((size = fi.readUpTo(buf, sizeof(buf)))) { h.update(buf, u32(size)); }
