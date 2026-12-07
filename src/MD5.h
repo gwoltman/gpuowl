@@ -19,13 +19,15 @@ public:
   void update(const void* data, u32 size) { MD5Update(&context, reinterpret_cast<const unsigned char*>(data), size); }
   
   string finish() && {
-    unsigned char digest[16];
+    array<unsigned char, 16> digest;
     MD5Final(digest, &context);
     string s;
-    char const hex[] = "0123456789abcdef";
+    static constexpr char hex[] = "0123456789abcdef";
+    string s(32, '\0');
+    char* out = s.data();
     for (unsigned char const i : digest) {
-      s.push_back(hex[i >> 4]);
-      s.push_back(hex[i & 0xf]);
+      *out++ = hex[i >> 4];
+      *out++ = hex[i & 0xf];
     }
     return s;
   }
