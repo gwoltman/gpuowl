@@ -1,4 +1,4 @@
-# Use "make CUDA=1" for a CUDA build, use "make DEBUG=1" for a debug build
+# Use "make CUDA=1" for a CUDA build, use "make METAL=1" for a Metal build, use "make DEBUG=1" for a debug build
 
 # The build artifacts are put in the "build-release" subfolder (or "build-debug" for a debug build).
 
@@ -60,7 +60,12 @@ endif
 COMMON_FLAGS = -Wall -Wextra $(CUDAFLAGS) -std=c++20
 
 ifeq ($(STATIC_RUNTIME),1)
- LDFLAGS += -static-libstdc++ -static-libgcc
+ IS_DARWIN_CLANG := $(if $(filter Darwin,$(HOST_OS)),$(findstring clang,$(shell $(CXX) --version 2>&1)))
+ ifneq ($(IS_DARWIN_CLANG),)
+  $(warning STATIC_RUNTIME=1 is not supported with Clang on macOS ($(CXX)); linking dynamically against system libc++)
+ else
+  LDFLAGS += -static-libstdc++ -static-libgcc
+ endif
 
  ifeq ($(findstring MINGW, $(HOST_OS)), MINGW)
 # For mingw-64 use this:

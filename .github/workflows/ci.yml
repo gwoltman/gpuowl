@@ -321,8 +321,8 @@ jobs:
         name: win_x86_msvc_cuda_prpll
         path: build-msvc/
 
-  macOS:
-    name: macOS
+  macOS-OpenCL:
+    name: macOS OpenCL
 
     runs-on: ${{ matrix.os }}
     strategy:
@@ -345,5 +345,32 @@ jobs:
     - uses: actions/upload-artifact@v7
       if: always()
       with:
-        name: macos_${{ endsWith(matrix.os, '-intel') && 'x86' || 'arm' }}_prpll
+        name: macos_${{ endsWith(matrix.os, '-intel') && 'x86' || 'arm' }}_opencl_prpll
+        path: build-debug/
+
+  macOS-Metal:
+    name: macOS Metal
+
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [macos-26-intel, macos-latest]
+      fail-fast: false
+    env:
+      CXX: clang++
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install
+      run: |
+        $CXX --version
+    - name: Script
+      run: |
+        make DEBUG=1 METAL=1 -j "$(sysctl -n hw.ncpu)"
+        cd build-debug
+        rm -f -- *.o
+        ./prpll -h
+    - uses: actions/upload-artifact@v7
+      if: always()
+      with:
+        name: macos_${{ endsWith(matrix.os, '-intel') && 'x86' || 'arm' }}_metal_prpll
         path: build-debug/

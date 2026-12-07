@@ -10,6 +10,7 @@ This will produce a file "prpll" in the build-debug or build-release subdirector
 
 Use "make" to do a release build in the "build-release" subdirectory.
 Use "make CUDA=1" to produce a CUDA version in the "build-cuda" subdirectory.
+Use "make METAL=1" to produce a Metal version in the "build-metal" subdirectory.
 Use "make DEBUG=1" to produce a debug build in the "build-debug" subdirectory.
 Use "make exe" for a Windows build.
 Use "make clean" to remove the "build-debug" and "build-release" directories.

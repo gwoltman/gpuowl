@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <string>
 #include <utility>
@@ -8,8 +9,8 @@
 
 struct MetalTranslatedProgram {
   std::string mslSource;
-  std::map<std::string, int> kernelWgSizes;
-  std::map<std::string, uint64_t> kernelBufMasks;
+  std::map<std::string, int, std::less<>> kernelWgSizes;
+  std::map<std::string, uint64_t, std::less<>> kernelBufMasks;
 };
 
 MetalTranslatedProgram compileOpenCLToMSL(

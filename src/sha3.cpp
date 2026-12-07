@@ -19,6 +19,7 @@
 */
 
 #include "sha3.h"
+#include <cstdint>
 #include <cstring>
 
 /*
@@ -395,7 +396,7 @@ void SHA3Update(
 ){
   unsigned int i = 0;
 #if SHA3_BYTEORDER==1234
-  if( (p->nLoaded % 8)==0 && ((aData - (const unsigned char*)nullptr)&7)==0 ){
+  if( (p->nLoaded % 8)==0 && (reinterpret_cast<std::uintptr_t>(aData) & 7)==0 ){
     for(; i+7<nData; i+=8){
       p->u.s[p->nLoaded/8] ^= *(u64*)&aData[i];
       p->nLoaded += 8;
