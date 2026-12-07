@@ -300,6 +300,8 @@ std::pair<Proof, vector<u64>> ProofSet::computeProof(Gpu *gpu) const {
 
   vector<Words> middles;
   vector<u64> hashes;
+  middles.reserve(power);
+  hashes.reserve(power);
 
   auto hash = proof::hashWords(E, B);
 
@@ -312,7 +314,7 @@ std::pair<Proof, vector<u64>> ProofSet::computeProof(Gpu *gpu) const {
     for (u32 i = 0; i < (1u << p); ++i) {
       Words const w = load(points[s * (i * 2 + 1) - 1]);
       gpu->writeIn(*bufIt++, w);
-      for (u32 k = 0; i & (1u << k); ++k) {
+      for (u32 k = 0, trailingOnes = u32(std::countr_one(i)); k < trailingOnes; ++k) {
         assert(k <= p - 1);
         --bufIt;
         u64 const h = hashes[p - 1 - k];
