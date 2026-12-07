@@ -109,7 +109,7 @@ vector<cl_device_id> getAllDeviceIDs() {
     unsigned n = 0;
     auto kind = false ? CL_DEVICE_TYPE_GPU : CL_DEVICE_TYPE_ALL;
     err = clGetDeviceIDs(platforms[i], kind, 64, devices, &n);
-    if (err != CL_SUCCESS) {
+    if (err != CL_SUCCESS) [[unlikely]] {
       continue;
     }
     for (unsigned k = 0; k < n; ++k) { ret.push_back(devices[k]); }
