@@ -23,7 +23,7 @@
 #include "common.h"
 
 struct SHA3Context {
-  union {
+  alignas(64) union {
     u64 s[25];                /* Keccak state. 5x5 lines of 64 bits each */
     unsigned char x[1600];    /* ... or 1600 bytes */
   } u;

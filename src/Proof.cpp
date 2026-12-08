@@ -6,6 +6,7 @@
 #include "Gpu.h"
 
 #include <algorithm>
+#include <bit>
 #include <utility>
 #include <vector>
 #include <string>
@@ -13,10 +14,7 @@
 #include <filesystem>
 #include <cinttypes>
 
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
-#error Byte order must be Little Endian
-#endif
-
+static_assert(std::endian::native == std::endian::little, "Byte order must be Little Endian");
 
 namespace proof {
 
@@ -30,7 +28,7 @@ array<u64, 4> hashWords(u64 E, array<u64, 4> prefix, const Words& words) {
 
 string fileHash(const fs::path& filePath) {
   File fi = File::openReadThrow(filePath);
-  char buf[64 * 1024];
+  alignas(64) char buf[64 * 1024];
   MD5 h;
   size_t size = 0;
   while ((size = fi.readUpTo(buf, sizeof(buf)))) { h.update(buf, u32(size)); }
@@ -147,7 +145,7 @@ ProofSet::ProofSet(u64 E, u32 power)
 
 void ProofSet::rebuildPoints() {
   points.clear();
-
+  points.reserve((1u << power) + 1);
   points.push_back(0);
   u32 p;
   u64 span;
@@ -302,6 +300,8 @@ std::pair<Proof, vector<u64>> ProofSet::computeProof(Gpu *gpu) const {
 
   vector<Words> middles;
   vector<u64> hashes;
+  middles.reserve(power);
+  hashes.reserve(power);
 
   auto hash = proof::hashWords(E, B);
 
@@ -314,7 +314,7 @@ std::pair<Proof, vector<u64>> ProofSet::computeProof(Gpu *gpu) const {
     for (u32 i = 0; i < (1u << p); ++i) {
       Words const w = load(points[s * (i * 2 + 1) - 1]);
       gpu->writeIn(*bufIt++, w);
-      for (u32 k = 0; i & (1u << k); ++k) {
+      for (u32 k = 0, trailingOnes = u32(std::countr_one(i)); k < trailingOnes; ++k) {
         assert(k <= p - 1);
         --bufIt;
         u64 const h = hashes[p - 1 - k];

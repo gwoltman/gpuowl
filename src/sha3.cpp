@@ -19,30 +19,16 @@
 */
 
 #include "sha3.h"
+#include <bit>
 #include <cstdint>
 #include <cstring>
 
-/*
-** Macros to determine whether the machine is big or little endian,
-** and whether or not that determination is run-time or compile-time.
-**
-** For best performance, an attempt is made to guess at the byte-order
-** using C-preprocessor macros.  If that is unsuccessful, or if
-** -DSHA3_BYTEORDER=0 is set, then byte-order is determined
-** at run-time.
-*/
-#ifndef SHA3_BYTEORDER
-# if defined(i386)     || defined(__i386__)   || defined(_M_IX86) ||    \
-     defined(__x86_64) || defined(__x86_64__) || defined(_M_X64)  ||    \
-     defined(_M_AMD64) || defined(_M_ARM)     || defined(__x86)   ||    \
-     defined(__arm__)
-#   define SHA3_BYTEORDER    1234
-# elif defined(sparc)    || defined(__ppc__)
-#   define SHA3_BYTEORDER    4321
-# else
-#   define SHA3_BYTEORDER 0
-# endif
-#endif
+
+static_assert(std::endian::native == std::endian::little || std::endian::native == std::endian::big, "SHA3 requires little-endian or big-endian byte order");
+
+[[nodiscard]] constexpr u64 rotl64(u64 a, int s) noexcept {
+return std::rotl(a, s);
+}
 
 /*
 ** A single step of the Keccak mixing function for a 1600-bit state
@@ -52,7 +38,7 @@ static void KeccakF1600Step(SHA3Context *p){
   u64 B0, B1, B2, B3, B4;
   u64 C0, C1, C2, C3, C4;
   u64 D0, D1, D2, D3, D4;
-  static const u64 RC[] = {
+  static constexpr u64 RC[24] = {
     0x0000000000000001ULL,  0x0000000000008082ULL,
     0x800000000000808aULL,  0x8000000080008000ULL,
     0x000000000000808bULL,  0x0000000080000001ULL,
@@ -66,32 +52,33 @@ static void KeccakF1600Step(SHA3Context *p){
     0x8000000080008081ULL,  0x8000000000008080ULL,
     0x0000000080000001ULL,  0x8000000080008008ULL
   };
-# define A00 (p->u.s[0])
-# define A01 (p->u.s[1])
-# define A02 (p->u.s[2])
-# define A03 (p->u.s[3])
-# define A04 (p->u.s[4])
-# define A10 (p->u.s[5])
-# define A11 (p->u.s[6])
-# define A12 (p->u.s[7])
-# define A13 (p->u.s[8])
-# define A14 (p->u.s[9])
-# define A20 (p->u.s[10])
-# define A21 (p->u.s[11])
-# define A22 (p->u.s[12])
-# define A23 (p->u.s[13])
-# define A24 (p->u.s[14])
-# define A30 (p->u.s[15])
-# define A31 (p->u.s[16])
-# define A32 (p->u.s[17])
-# define A33 (p->u.s[18])
-# define A34 (p->u.s[19])
-# define A40 (p->u.s[20])
-# define A41 (p->u.s[21])
-# define A42 (p->u.s[22])
-# define A43 (p->u.s[23])
-# define A44 (p->u.s[24])
-# define ROL64(a,x) (((a)<<(x))|((a)>>(64-(x))))
+  u64* s = std::assume_aligned<64>(p->u.s);
+  # define A00 (s[0])
+  # define A01 (s[1])
+  # define A02 (s[2])
+  # define A03 (s[3])
+  # define A04 (s[4])
+  # define A10 (s[5])
+  # define A11 (s[6])
+  # define A12 (s[7])
+  # define A13 (s[8])
+  # define A14 (s[9])
+  # define A20 (s[10])
+  # define A21 (s[11])
+  # define A22 (s[12])
+  # define A23 (s[13])
+  # define A24 (s[14])
+  # define A30 (s[15])
+  # define A31 (s[16])
+  # define A32 (s[17])
+  # define A33 (s[18])
+  # define A34 (s[19])
+  # define A40 (s[20])
+  # define A41 (s[21])
+  # define A42 (s[22])
+  # define A43 (s[23])
+  # define A44 (s[24])
+  # define ROL64(a, x) rotl64((a), (x))
 
   for(i=0; i<24; i+=4){
     C0 = A00^A10^A20^A30^A40;
@@ -365,78 +352,118 @@ static void KeccakF1600Step(SHA3Context *p){
 }
 
 void SHA3Init(SHA3Context *p, int iSize) {
-  memset(p, 0, sizeof(*p));
-  if( iSize>=128 && iSize<=512 ){
-    p->nRate = (1600 - ((iSize + 31)&~31)*2)/8;
-  }else{
-    p->nRate = (1600 - 2*256)/8;
+  std::memset(p, 0, sizeof(*p));
+  if (iSize >= 128 && iSize <= 512) {
+    p->nRate = (1600 - ((iSize + 31) & ~31) * 2) / 8;
+  } else {
+    p->nRate = (1600 - 2 * 256) / 8;
   }
-#if SHA3_BYTEORDER==1234
-  /* Known to be little-endian at compile-time. No-op */
-#elif SHA3_BYTEORDER==4321
-  p->ixMask = 7;  /* Big-endian */
-#else
-  {
-    static unsigned int one = 1;
-    if( 1==*(unsigned char*)&one ){
-      /* Little endian.  No byte swapping. */
-      p->ixMask = 0;
-    }else{
-      /* Big endian.  Byte swap. */
-      p->ixMask = 7;
-    }
+  if constexpr (std::endian::native == std::endian::big) {
+    p->ixMask = 7;
   }
-#endif
 }
 
-void SHA3Update(
-  SHA3Context *p,
-  const unsigned char *aData,
-  unsigned int nData
-){
+void SHA3Update(SHA3Context *p, const unsigned char *aData, unsigned int nData) {
   unsigned int i = 0;
-#if SHA3_BYTEORDER==1234
-  if( (p->nLoaded % 8)==0 && (reinterpret_cast<std::uintptr_t>(aData) & 7)==0 ){
-    for(; i+7<nData; i+=8){
-      p->u.s[p->nLoaded/8] ^= *(u64*)&aData[i];
+
+  if constexpr (std::endian::native == std::endian::little) {
+    u64* s = std::assume_aligned<64>(p->u.s);
+
+    // 1. Align p->nLoaded to an 8-byte boundary if needed
+    while (i < nData && (p->nLoaded & 7u) != 0) {
+      p->u.x[p->nLoaded++] ^= aData[i++];
+      if (p->nLoaded == p->nRate) {
+        KeccakF1600Step(p);
+        p->nLoaded = 0;
+      }
+    }
+
+    // 2. Finish any partially filled block in 8-byte chunks
+    while (i + 8 <= nData && p->nLoaded > 0) {
+      u64 word;
+      std::memcpy(&word, aData + i, sizeof(word));
+      s[p->nLoaded / 8] ^= word;
+      i += 8;
       p->nLoaded += 8;
-      if( p->nLoaded>=p->nRate ){
+      if (p->nLoaded == p->nRate) {
+        KeccakF1600Step(p);
+        p->nLoaded = 0;
+      }
+    }
+
+    // 3. Hot path: absorb full blocks directly (nLoaded == 0)
+    const unsigned int rate = p->nRate;
+    if (rate == 136) [[likely]] {
+      // SHA3-256 fast path: fixed 17-word count lets Clang/GCC unroll & vectorize
+      while (i + 136 <= nData) {
+        for (unsigned int w = 0; w < 17; ++w) {
+          u64 word;
+          std::memcpy(&word, aData + i + w * 8, sizeof(word));
+          s[w] ^= word;
+        }
+        KeccakF1600Step(p);
+        i += 136;
+      }
+    } else {
+      const unsigned int rateWords = rate / 8;
+      while (i + rate <= nData) {
+        for (unsigned int w = 0; w < rateWords; ++w) {
+          u64 word;
+          std::memcpy(&word, aData + i + w * 8, sizeof(word));
+          s[w] ^= word;
+        }
+        KeccakF1600Step(p);
+        i += rate;
+      }
+    }
+
+    // 4. Trailing full 8-byte words (< nRate bytes remain)
+    while (i + 8 <= nData) {
+      u64 word;
+      std::memcpy(&word, aData + i, sizeof(word));
+      s[p->nLoaded / 8] ^= word;
+      i += 8;
+      p->nLoaded += 8;
+    }
+
+    // 5. Final 0..7 leftover bytes
+    while (i < nData) {
+      p->u.x[p->nLoaded++] ^= aData[i++];
+      if (p->nLoaded == p->nRate) [[unlikely]] {
+        KeccakF1600Step(p);
+        p->nLoaded = 0;
+      }
+    }
+  } else {
+    for (; i < nData; ++i) {
+      p->u.x[p->nLoaded ^ 0x07u] ^= aData[i];
+      p->nLoaded++;
+      if (p->nLoaded == p->nRate) {
         KeccakF1600Step(p);
         p->nLoaded = 0;
       }
     }
   }
-#endif
-  for(; i<nData; i++){
-#if SHA3_BYTEORDER==1234
-    p->u.x[p->nLoaded] ^= aData[i];
-#elif SHA3_BYTEORDER==4321
-    p->u.x[p->nLoaded^0x07] ^= aData[i];
-#else
-    p->u.x[p->nLoaded^p->ixMask] ^= aData[i];
-#endif
-    p->nLoaded++;
-    if( p->nLoaded==p->nRate ){
-      KeccakF1600Step(p);
-      p->nLoaded = 0;
-    }
-  }
 }
 
-unsigned char *SHA3Final(SHA3Context *p){
-  unsigned int i;
-  if( p->nLoaded==p->nRate-1 ){
+unsigned char *SHA3Final(SHA3Context *p) {
+  if (p->nLoaded == p->nRate - 1) {
     const unsigned char c1 = 0x86;
     SHA3Update(p, &c1, 1);
-  }else{
+  } else {
     const unsigned char c2 = 0x06;
     const unsigned char c3 = 0x80;
     SHA3Update(p, &c2, 1);
     p->nLoaded = p->nRate - 1;
     SHA3Update(p, &c3, 1);
   }
-  for(i=0; i<p->nRate; i++){
-    p->u.x[i+p->nRate] = p->u.x[i^p->ixMask];
+
+  if constexpr (std::endian::native == std::endian::little) {
+    std::memcpy(&p->u.x[p->nRate], p->u.x, p->nRate);
+  } else {
+    for (unsigned int i = 0; i < p->nRate; ++i) {
+      p->u.x[i + p->nRate] = p->u.x[i ^ p->ixMask];
+    }
   }
   return &p->u.x[p->nRate];
 }
