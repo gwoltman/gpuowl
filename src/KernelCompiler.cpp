@@ -5,6 +5,7 @@
 #include "timeutil.h"
 #include "Args.h"
 
+#include <array>
 #include <cassert>
 #include <cctype>
 #include <cinttypes>
@@ -18,7 +19,11 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <shared_mutex>
+#include <string_view>
+#include <unordered_map>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 
@@ -40,13 +45,125 @@ static_assert(sizeof(Program) == sizeof(cl_program));
 // * various: -fno-bin-source -fno-bin-amdil
 
 #ifndef CUDA_BACKEND
-// Does the device's compiler accept this -cl-std?  Compiles an empty kernel with just that option.
-static bool acceptsClStd(cl_context context, cl_device_id deviceId, const string& clStd) {
-  Program probe = loadSource(context, "kernel void probe() {}\n");
-  if (!probe) { return false; }
-  string const opts = "-cl-std=" + clStd;
-  return clCompileProgram(probe.get(), 1, &deviceId, opts.c_str(), 0, nullptr, nullptr, nullptr, nullptr) == CL_SUCCESS;
+namespace {
+
+struct ProbeKey {
+  cl_device_id device;
+  string clStd;
+  string opt;
+};
+
+struct ProbeKeyView {
+  cl_device_id device;
+  string_view clStd;
+  string_view opt;
+};
+
+struct ProbeKeyHash {
+  using is_transparent = void;
+
+  static size_t combine(cl_device_id d, string_view a, string_view b) noexcept {
+    size_t h = std::hash<cl_device_id>{}(d);
+    h ^= std::hash<string_view>{}(a) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    h ^= std::hash<string_view>{}(b) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+  }
+
+  size_t operator()(const ProbeKey& k) const noexcept { return combine(k.device, k.clStd, k.opt); }
+  size_t operator()(const ProbeKeyView& k) const noexcept { return combine(k.device, k.clStd, k.opt); }
+};
+
+struct ProbeKeyEq {
+  using is_transparent = void;
+
+  bool operator()(const ProbeKey& a, const ProbeKey& b) const noexcept {
+    return a.device == b.device && a.clStd == b.clStd && a.opt == b.opt;
+  }
+  bool operator()(const ProbeKey& a, const ProbeKeyView& b) const noexcept {
+    return a.device == b.device && a.clStd == b.clStd && a.opt == b.opt;
+  }
+  bool operator()(const ProbeKeyView& a, const ProbeKey& b) const noexcept {
+    return a.device == b.device && a.clStd == b.clStd && a.opt == b.opt;
+  }
+  bool operator()(const ProbeKeyView& a, const ProbeKeyView& b) const noexcept {
+    return a.device == b.device && a.clStd == b.clStd && a.opt == b.opt;
+  }
+};
+
+constexpr bool isAsciiSpace(char c) noexcept {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
 }
+
+constexpr bool hasOption(string_view opts, string_view flag) noexcept {
+  size_t pos = 0;
+  while ((pos = opts.find(flag, pos)) != string_view::npos) {
+    bool const leftOk  = (pos == 0) || isAsciiSpace(opts[pos - 1]);
+    size_t const end   = pos + flag.size();
+    bool const rightOk = (end == opts.size()) || isAsciiSpace(opts[end]);
+    if (leftOk && rightOk) { return true; }
+    pos = end;
+  }
+  return false;
+}
+
+} // namespace
+
+// Does the device's compiler accept this -cl-std? Cached per (deviceId, clStd) with zero allocations on hit.
+static bool acceptsClStd(cl_context context, cl_device_id deviceId, string_view clStd) {
+  static std::shared_mutex m;
+  static std::unordered_map<ProbeKey, bool, ProbeKeyHash, ProbeKeyEq> cache;
+  ProbeKeyView const lookup{deviceId, clStd, {}};
+  {
+    std::shared_lock lock{m};
+    if (auto it = cache.find(lookup); it != cache.end()) [[likely]] { return it->second; }
+  }
+
+  bool ok = false;
+  if (Program probe = loadSource(context, "kernel void probe() {}\n")) {
+    string opts;
+    opts.reserve(8 + clStd.size());
+    opts.append("-cl-std=");
+    opts.append(clStd);
+    ok = clCompileProgram(probe.get(), 1, &deviceId, opts.c_str(), 0, nullptr, nullptr, nullptr, nullptr) == CL_SUCCESS;
+  }
+
+  std::unique_lock lock{m};
+  cache.emplace(ProbeKey{deviceId, string(clStd), {}}, ok);
+  return ok;
+}
+
+#ifndef METAL_BACKEND
+// Probes whether clCompileProgram accepts `opt` alongside `-cl-std=<clStd>` without compiler warnings.
+// Cached per (deviceId, clStd, opt) with zero allocations on subsequent -tune constructions.
+static bool acceptsCompileOption(cl_context context, cl_device_id deviceId, string_view clStd, string_view opt) {
+  static std::shared_mutex m;
+  static std::unordered_map<ProbeKey, bool, ProbeKeyHash, ProbeKeyEq> cache;
+  ProbeKeyView const lookup{deviceId, clStd, opt};
+  {
+    std::shared_lock lock{m};
+    if (auto it = cache.find(lookup); it != cache.end()) [[likely]] { return it->second; }
+  }
+
+  static constexpr std::array<string_view, 3> kRejectTokens = {"unknown", "unrecognized", "ignored"};
+  bool ok = false;
+  if (Program probe = loadSource(context, "kernel void probe(global int* p) { p[get_global_id(0)] = 1; }\n")) {
+    string opts;
+    opts.reserve(9 + clStd.size() + opt.size());
+    opts.append("-cl-std=");
+    opts.append(clStd);
+    opts.push_back(' ');
+    opts.append(opt);
+    if (clCompileProgram(probe.get(), 1, &deviceId, opts.c_str(), 0, nullptr, nullptr, nullptr, nullptr) == CL_SUCCESS) {
+      string const mes = getBuildLog(probe.get(), deviceId);
+      ok = !std::ranges::any_of(kRejectTokens, [&](string_view tok) { return mes.find(tok) != string::npos; });
+    }
+  }
+
+  std::unique_lock lock{m};
+  cache.emplace(ProbeKey{deviceId, string(clStd), string(opt)}, ok);
+  return ok;
+}
+#endif
 #endif
 
 #ifndef CUDA_BACKEND
@@ -196,7 +313,8 @@ KernelCompiler::KernelCompiler(const Args& args, const Context* context, const s
   // Every GPU driver we run on accepts -cl-std=CL2.0.  Some OpenCL 3.0 implementations (POCL; likely Mesa rusticl)
   // offer no OpenCL C 2.0 at all and reject the option, but do offer OpenCL C 3.0, whose optional features cover what
   // the kernels use from 2.0 (generic address space, memory-order atomics).  Probe once and fall back.
-  string clStd = "CL2.0";
+  string_view clStd = "CL2.0";
+  string extraSafeFlags;
 #ifndef CUDA_BACKEND
   if (saveTemps && !getenv("PRPLL_ASM_REEXEC")) {
     static bool noted = false;
@@ -212,6 +330,21 @@ KernelCompiler::KernelCompiler(const Args& args, const Context* context, const s
     clStd = "CL3.0";
     log("OpenCL C 2.0 is not available on this device; compiling the kernels as OpenCL C 3.0\n");
   }
+#ifndef METAL_BACKEND
+  // -cl-uniform-work-group-size removes OpenCL 2.0+ non-uniform work-group prologue checks;
+  // -cl-no-signed-zeros is safe for IBDWT (preserves rint/fma rounding).
+  // Kept strictly in baseArgs (clCompileProgram) and never linkArgs (POCL rejects compile-only flags on link).
+  static constexpr std::array<string_view, 2> kSafeFlags = {
+    "-cl-uniform-work-group-size",
+    "-cl-no-signed-zeros",
+  };
+  for (string_view const flag : kSafeFlags) {
+    if (!hasOption(clArgs, flag) && acceptsCompileOption(context->get(), deviceId, clStd, flag)) {
+      extraSafeFlags.push_back(' ');
+      extraSafeFlags.append(flag);
+    }
+  }
+#endif
   if (saveTemps) { removeFiles(newCompilerTemps(before)); }
   if (isAmdGpu(deviceId)) {
     maxWaves = maxWavesPerSimd(getDeviceName(deviceId));
@@ -220,7 +353,14 @@ KernelCompiler::KernelCompiler(const Args& args, const Context* context, const s
     ldsPerCU = getLocalMemSize(deviceId);   // AMD: a workgroup can use up to the whole CU's LDS budget
   }
 #endif
-  baseArgs = "-cl-finite-math-only -cl-std=" + clStd + ' ' + clArgs;
+  static constexpr string_view kBasePrefix = "-cl-finite-math-only -cl-std=";
+  baseArgs.reserve(kBasePrefix.size() + clStd.size() + extraSafeFlags.size() + 1 + clArgs.size());
+  baseArgs.append(kBasePrefix);
+  baseArgs.append(clStd);
+  baseArgs.append(extraSafeFlags);
+  baseArgs.push_back(' ');
+  baseArgs.append(clArgs);
+
   // Mesa rusticl translates the kernels to SPIR-V without optimizing 128-bit integer arithmetic away, cannot handle it, and aborts
   // the whole process ("InvalidBitWidth: Invalid bit width in input: 128").  NO_INT128 tells base.cl/math.cl to avoid their 128-bit
   // types.  (In OpenCL C long long is 128 bits:  hence no ll/ull literals in the kernels or in the host's -D values, which give
@@ -509,10 +649,16 @@ Program KernelCompiler::compile(const string& fileName, [[maybe_unused]] const s
   return build(fileName, extraArgs);
 }
 
-static string to_hex(u64 d) {
-  char buf[64];
-  snprintf(buf, sizeof(buf), "%016" PRIx64, d);
-  return buf;
+static constexpr std::array<char, 16> toHexArray(u64 d) noexcept {
+  constexpr std::array<char, 16> kHex = {
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
+  };
+  std::array<char, 16> out{};
+  for (int i = 15; i >= 0; --i) {
+    out[static_cast<size_t>(i)] = kHex[d & 0xfu];
+    d >>= 4;
+  }
+  return out;
 }
 
 #ifdef CUDA_BACKEND
@@ -533,12 +679,17 @@ static string takeRegLimit(const string& args, int& maxRegs, int& minBlocks, boo
 }
 #endif
 
+// `key` is already the first 64 bits of a SHA3-256 digest, so an identity hash avoids redundant mixing.
+struct IdentityU64Hash {
+  size_t operator()(u64 k) const noexcept { return static_cast<size_t>(k); }
+};
+
 // The tuners build a Gpu for every FFT and setting they time, and many of those compile kernels with exactly the same source and
 // defines as an earlier one (in a -tune config phase about 30% of the compiles).  So while tuning, the binaries of this process's
 // compiles are kept in memory, under the same key as the -cache files, and loaded from there.  Bounded: past the limit new binaries
 // are simply not kept.
-static std::mutex memCacheMutex;
-static std::map<u64, string> memCache;
+static std::shared_mutex memCacheMutex;
+static std::unordered_map<u64, std::shared_ptr<const string>, IdentityU64Hash> memCache;
 static size_t memCacheBytes = 0;
 static constexpr size_t MEM_CACHE_LIMIT = size_t(1) << 30;
 
@@ -560,20 +711,42 @@ KernelHolder KernelCompiler::loadAux(const string& fileName, const string& kerne
   u64 const key = own == ownHash.end() ? SHA3::hash(contextHash, fileName, kernelName, compileArgs)[0]
                                        : SHA3::hash(contextHash, own->second, fileName, kernelName, compileArgs)[0];
 
-  if (useCache) {
-    string const f = kernelName + '-' + to_hex(key);
-    cacheFile = cacheDir + '/' + f;
-    program = loadBinary(context, deviceId, cacheFile);
+  auto storeMemCache = [&](string&& bytes) {
+    if (bytes.empty()) [[unlikely]] { return; }
+    size_t const sz = bytes.size();
+    std::unique_lock lock{memCacheMutex};
+    if (!memCache.contains(key) && memCacheBytes + sz <= MEM_CACHE_LIMIT) {
+      if (memCache.emplace(key, std::make_shared<const string>(std::move(bytes))).second) {
+        memCacheBytes += sz;
+      }
+    }
+  };
+
+  // Check in-memory cache first under a shared (reader) lock with zero binary copying.
+  if (useMemCache) {
+    std::shared_ptr<const string> cachedBytes;
+    {
+      std::shared_lock lock{memCacheMutex};
+      if (auto it = memCache.find(key); it != memCache.end()) { cachedBytes = it->second; }
+    }
+    if (cachedBytes && !cachedBytes->empty()) {
+      program = loadBinaryBytes(context, deviceId, *cachedBytes, kernelName);
+    }
   }
 
-  if (!program && useMemCache) {
-    string bytes;
-    {
-      std::lock_guard lock{memCacheMutex};
-      if (auto it = memCache.find(key); it != memCache.end()) { bytes = it->second; }
-    }
-    if (!bytes.empty()) {
-      program = loadBinaryBytes(context, deviceId, bytes, kernelName);
+  if (!program && useCache) {
+    auto const hexKey = toHexArray(key);
+    cacheFile.reserve(cacheDir.size() + 1 + kernelName.size() + 1 + hexKey.size());
+    cacheFile.append(cacheDir);
+    cacheFile.push_back('/');
+    cacheFile.append(kernelName);
+    cacheFile.push_back('-');
+    cacheFile.append(hexKey.data(), hexKey.size());
+
+    string diskBytes;
+    program = loadBinary(context, deviceId, cacheFile, useMemCache ? &diskBytes : nullptr);
+    if (program && useMemCache) {
+      storeMemCache(std::move(diskBytes));
     }
   }
 
@@ -586,23 +759,22 @@ KernelHolder KernelCompiler::loadAux(const string& fileName, const string& kerne
         "run with an empty cache, or without -cache, to see them\n", kernelName.c_str(), cacheDir.c_str());
   }
 
-  if (!program) {
+  if (!program) [[unlikely]] {
     log("Can't compile %s\n", fileName.c_str());
     throw "Can't compile " + fileName;
   }
 
-  // Cache the program before any register limit is applied to it
-  if (!fromCache && useCache) {
-    if (verbose) { log("saving binary to '%s'\n", cacheFile.c_str()); }
-    saveBinary(program.get(), cacheFile);
-  }
-
-  if (!fromCache && useMemCache) {
+  // Cache the program before any register limit is applied to it (fetch binary once for both disk and RAM caches).
+  if (!fromCache && (useCache || useMemCache)) {
     string bytes = getBinary(program.get());
-    std::lock_guard lock{memCacheMutex};
-    if (memCacheBytes + bytes.size() <= MEM_CACHE_LIMIT) {
-      memCacheBytes += bytes.size();
-      memCache.emplace(key, std::move(bytes));
+    if (!bytes.empty()) [[likely]] {
+      if (useCache) {
+        if (verbose) { log("saving binary to '%s'\n", cacheFile.c_str()); }
+        saveBinaryBytes(bytes, cacheFile);
+      }
+      if (useMemCache) {
+        storeMemCache(std::move(bytes));
+      }
     }
   }
 
