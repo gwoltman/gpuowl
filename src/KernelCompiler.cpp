@@ -7,9 +7,11 @@
 #include "Signal.h"
 
 #include <array>
+#include <bit>
 #include <cassert>
 #include <cctype>
 #include <cinttypes>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <future>
@@ -22,12 +24,26 @@
 #include <sstream>
 #include <shared_mutex>
 #include <span>
+#include <limits>
 #include <string_view>
 #include <unordered_map>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <vector>
+
+#ifdef __linux__
+#include <sched.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 using namespace std;
 namespace fs = std::filesystem;
@@ -897,6 +913,242 @@ KernelHolder KernelCompiler::loadAux(const string& fileName, const string& kerne
 
 void KernelCompiler::declare(const string& kernelName, const string& args) { declaredArgs[kernelName].push_back(args); }
 
+namespace {
+  constexpr unsigned DEFAULT_MAX_COMPILE_SLOTS = 8;
+  constexpr unsigned MAX_COMPILE_SLOTS = 32;
+  
+  #ifdef __linux__
+  bool hasExactToken(std::string_view list, std::string_view target, char sep) {
+    while (!list.empty()) {
+      size_t const pos = list.find(sep);
+      std::string_view const tok = (pos == std::string_view::npos) ? list : list.substr(0, pos);
+      if (tok == target) { return true; }
+      if (pos == std::string_view::npos) { break; }
+      list.remove_prefix(pos + 1);
+    }
+    return false;
+  }
+  
+  std::filesystem::path joinCgroupSubpath(const std::filesystem::path& root, std::string_view rel) {
+    while (rel.starts_with('/')) { rel.remove_prefix(1); }
+    return rel.empty() ? root : (root / rel).lexically_normal();
+  }
+  
+  unsigned readCgroupV2Limit() {
+    namespace fs = std::filesystem;
+    std::ifstream cg("/proc/self/cgroup");
+    std::string line;
+    std::string relPath;
+    while (std::getline(cg, line)) {
+      if (line.starts_with("0::")) {
+        relPath = line.substr(3);
+        break;
+      }
+    }
+  
+    fs::path const root("/sys/fs/cgroup");
+    fs::path const start = joinCgroupSubpath(root, relPath);
+    unsigned limit = std::numeric_limits<unsigned>::max();
+  
+    // Walk from the leaf cgroup up to /sys/fs/cgroup so parent-slice quotas
+    // and bind-mounted container roots are both respected.
+    for (fs::path dir = start; ; dir = dir.parent_path()) {
+      if (std::ifstream f(dir / "cpu.max"); f) {
+        std::string quotaStr;
+        int64_t period = 0;
+        if (f >> quotaStr >> period && quotaStr != "max" && period > 0) {
+          int64_t quota = 0;
+          auto const [ptr, ec] = std::from_chars(quotaStr.data(), quotaStr.data() + quotaStr.size(), quota);
+          if (ec == std::errc{} && ptr == quotaStr.data() + quotaStr.size() && quota > 0) {
+            limit = std::min(limit, std::max(1u, static_cast<unsigned>(quota / period)));
+          }
+        }
+      }
+      if (dir == root || dir == dir.parent_path()) { break; }
+    }
+    return (limit == std::numeric_limits<unsigned>::max()) ? 0u : limit;
+  }
+  
+  unsigned readCgroupV1Limit() {
+    namespace fs = std::filesystem;
+    std::ifstream cg("/proc/self/cgroup");
+    std::string line;
+    std::string relPath;
+    while (std::getline(cg, line)) {
+      size_t const c1 = line.find(':');
+      size_t const c2 = (c1 == std::string::npos) ? std::string::npos : line.find(':', c1 + 1);
+      if (c2 == std::string::npos) { continue; }
+      std::string_view const controllers(line.data() + c1 + 1, c2 - c1 - 1);
+      if (hasExactToken(controllers, "cpu", ',')) {
+        relPath = line.substr(c2 + 1);
+        break;
+      }
+    }
+  
+    fs::path const root("/sys/fs/cgroup/cpu");
+    fs::path const start = joinCgroupSubpath(root, relPath);
+    unsigned limit = std::numeric_limits<unsigned>::max();
+  
+    for (fs::path dir = start; ; dir = dir.parent_path()) {
+      int64_t quota = -1;
+      int64_t period = 0;
+      if (std::ifstream fq(dir / "cpu.cfs_quota_us"), fp(dir / "cpu.cfs_period_us");
+          fq && fp && (fq >> quota) && (fp >> period) && quota > 0 && period > 0) {
+        limit = std::min(limit, std::max(1u, static_cast<unsigned>(quota / period)));
+      }
+      if (dir == root || dir == dir.parent_path()) { break; }
+    }
+    return (limit == std::numeric_limits<unsigned>::max()) ? 0u : limit;
+  }
+  #endif
+
+  #ifdef _WIN32
+  unsigned readWindowsTotalCpus() {
+    // Counts logical processors across all processor groups (>64 cores included).
+    DWORD const active = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    if (active > 0) { return static_cast<unsigned>(active); }
+    unsigned const hw = std::thread::hardware_concurrency();
+    return hw > 0 ? hw : 1u;
+  }
+
+  unsigned readWindowsAffinityLimit() {
+    // Handles `start /affinity`, Task Manager "Set affinity", and JOB_OBJECT_LIMIT_AFFINITY.
+    DWORD_PTR procMask = 0;
+    DWORD_PTR sysMask = 0;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &procMask, &sysMask) && procMask != 0) {
+      return static_cast<unsigned>(std::popcount(static_cast<uintptr_t>(procMask)));
+    }
+
+    // If the process spans multiple processor groups (>64 logical CPUs), GetProcessAffinityMask
+    // returns 0 for the masks; sum active processors across the assigned groups instead.
+    USHORT groupCount = 0;
+    if (!GetProcessGroupAffinity(GetCurrentProcess(), &groupCount, nullptr) &&
+        GetLastError() == ERROR_INSUFFICIENT_BUFFER && groupCount > 0) {
+      std::vector<USHORT> groups(groupCount);
+      if (GetProcessGroupAffinity(GetCurrentProcess(), &groupCount, groups.data())) {
+        unsigned total = 0;
+        for (USHORT i = 0; i < groupCount; ++i) {
+          total += static_cast<unsigned>(GetActiveProcessorCount(groups[i]));
+        }
+        if (total > 0) { return total; }
+      }
+    }
+    return 0u;
+  }
+
+  unsigned readWindowsCpuSetLimit() {
+    // Handles Windows 10/11 Process Default CPU Sets (SetProcessDefaultCpuSets / containers).
+    // Loaded dynamically so older SDK/MinGW targets still compile cleanly.
+    using GetProcessDefaultCpuSetsFn = BOOL(WINAPI*)(HANDLE, PULONG, ULONG, PULONG);
+    static auto const fn = []() -> GetProcessDefaultCpuSetsFn {
+      HMODULE const k32 = GetModuleHandleW(L"kernel32.dll");
+      if (!k32) { return nullptr; }
+      return std::bit_cast<GetProcessDefaultCpuSetsFn>(GetProcAddress(k32, "GetProcessDefaultCpuSets"));
+    }();
+    if (!fn) { return 0u; }
+
+    ULONG required = 0;
+    BOOL const ok = fn(GetCurrentProcess(), nullptr, 0, &required);
+    if (ok || GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+      return static_cast<unsigned>(required);  // 0 when no default CPU sets are assigned
+    }
+    return 0u;
+  }
+
+  unsigned readWindowsJobCpuLimit(unsigned totalCpus) {
+    // Windows equivalent of Linux cgroup CPU quotas (used by Windows Containers, Hyper-V/Sandbox,
+    // and Job Object rate limits). Passing nullptr queries the calling process's immediate job.
+  #ifdef JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP
+    JOBOBJECT_CPU_RATE_CONTROL_INFORMATION info{};
+    if (!QueryInformationJobObject(nullptr, JobObjectCpuRateControlInformation,
+                                  &info, sizeof(info), nullptr)) {
+      return 0u;
+    }
+    if (!(info.ControlFlags & JOB_OBJECT_CPU_RATE_CONTROL_ENABLE)) {
+      return 0u;
+    }
+
+    // Rate is expressed in hundredths of a percent (1..10000) of total system CPU capacity.
+    DWORD rate = 0;
+    if (info.ControlFlags & JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP) {
+      rate = info.CpuRate;
+    }
+  #ifdef JOB_OBJECT_CPU_RATE_CONTROL_MIN_MAX_RATE
+    else if (info.ControlFlags & JOB_OBJECT_CPU_RATE_CONTROL_MIN_MAX_RATE) {
+      rate = info.MaxRate;
+    }
+  #endif
+
+    if (rate > 0 && rate <= 10000u && totalCpus > 0) {
+      uint64_t const scaled = (static_cast<uint64_t>(totalCpus) * rate) / 10000u;
+      return std::max(1u, static_cast<unsigned>(scaled));
+    }
+  #else
+    (void)totalCpus;
+  #endif
+    return 0u;
+  }
+  #endif
+  
+  struct CompileSlotConfig {
+    unsigned slots;
+    unsigned detectedCpus;
+    bool fromEnv;
+  };
+  
+  unsigned detectAvailableCpus() {
+    #ifdef _WIN32
+      unsigned const totalCpus = readWindowsTotalCpus();
+      unsigned cpus = totalCpus;
+    
+      if (unsigned const aff = readWindowsAffinityLimit(); aff > 0) {
+        cpus = std::min(cpus, aff);
+      }
+      if (unsigned const cpuSets = readWindowsCpuSetLimit(); cpuSets > 0) {
+        cpus = std::min(cpus, cpuSets);
+      }
+      if (unsigned const job = readWindowsJobCpuLimit(totalCpus); job > 0) {
+        cpus = std::min(cpus, job);
+      }
+      return std::max(1u, cpus);
+    #else
+      unsigned cpus = std::thread::hardware_concurrency();
+      if (cpus == 0) { cpus = 1; }
+    
+    #ifdef __linux__
+      cpu_set_t set;
+      CPU_ZERO(&set);
+      if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+        if (int const n = CPU_COUNT(&set); n > 0) {
+          cpus = std::min(cpus, static_cast<unsigned>(n));
+        }
+      }
+      if (unsigned const v2 = readCgroupV2Limit(); v2 > 0) {
+        cpus = std::min(cpus, v2);
+      } else if (unsigned const v1 = readCgroupV1Limit(); v1 > 0) {
+        cpus = std::min(cpus, v1);
+      }
+    #endif
+    
+      return std::max(1u, cpus);
+    #endif
+  }
+  
+  CompileSlotConfig resolveCompileSlots() {
+    unsigned const detected = detectAvailableCpus();
+    if (const char* env = std::getenv("PRPLL_COMPILE_SLOTS"); env && *env) {
+      std::string_view const sv(env);
+      unsigned requested = 0;
+      auto const [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), requested);
+      if (ec == std::errc{} && ptr == sv.data() + sv.size() && requested > 0) {
+        return {std::clamp(requested, 1u, MAX_COMPILE_SLOTS), detected, true};
+      }
+    }
+    return {std::clamp(detected, 1u, DEFAULT_MAX_COMPILE_SLOTS), detected, false};
+  }
+  
+}  // namespace
+
 std::future<KernelHolder> KernelCompiler::load(const string& fileName, const string& kernelName, const string& args) const {
 #if defined(CUDA_BACKEND) || defined(METAL_BACKEND)
   // NVRTC compiles independently per thread, so the ~36 kernels of a Gpu
@@ -908,18 +1160,24 @@ std::future<KernelHolder> KernelCompiler::load(const string& fileName, const str
   // its shared module counts. The thread logs through this worker's log
   // file and context (LogLink): the log is thread-local, and a fresh thread
   // would otherwise print its "Loaded" lines to stdout alone, unprefixed.
-  static unsigned const maxSlots = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
-  static std::counting_semaphore<8> slots{maxSlots};
+  static CompileSlotConfig const cfg = resolveCompileSlots();
+  static std::counting_semaphore<MAX_COMPILE_SLOTS> slots{static_cast<std::ptrdiff_t>(cfg.slots)};
   if (verbose) {
     static std::once_flag loggedSlots;
-    std::call_once(loggedSlots, [] { log("KernelCompiler: using %u parallel compile slots\n", maxSlots); });
+    std::call_once(loggedSlots, [] {
+      log("KernelCompiler: using %u parallel compile slots (%s, detected %u CPUs)\n",
+          cfg.slots, cfg.fromEnv ? "PRPLL_COMPILE_SLOTS" : "auto", cfg.detectedCpus);
+    });
   }
   checkStopRequested();
   LogLink const link = logLink();
   return async(std::launch::async, [this, fileName, kernelName, args, link] {
     checkStopRequested();
     slots.acquire();
-    struct Release { std::counting_semaphore<8>& s; ~Release() { s.release(); } } release{slots};
+    struct Release { 
+      std::counting_semaphore<MAX_COMPILE_SLOTS>& s; 
+      ~Release() { s.release(); } 
+    } release{slots};
     checkStopRequested();
     LogLinkScope const logScope{link};
     return loadAux(fileName, kernelName, args);
