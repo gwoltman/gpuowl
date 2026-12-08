@@ -16,6 +16,7 @@
 #include <mutex>
 #include <sstream>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -265,19 +266,62 @@ static bool deserializeProgram(_cl_program* p, std::string_view blob) {
   return !p->mslSource.empty();
 }
 
+// The options every kernel library is compiled with.  languageVersion is left unset, so Metal uses the newest MSL the
+// running macOS supports (MSL 2.3 on macOS 11 ... 3.2 on macOS 15); the fence probe below relies on the same default.
+static MTLCompileOptions* makeCompileOptions() {
+  MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+  if (@available(macOS 15.0, *)) {
+    opts.mathMode = MTLMathModeSafe;
+  } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+  }
+  return opts;
+}
+
+// Compiles a kernel using the fences carryFused needs (atomic_thread_fence with thread_scope: MSL 3.2, macOS 15, Apple
+// silicon) and builds its pipeline, which also catches a GPU that the compiler accepts but the driver rejects.
+static bool probeDeviceFence(id<MTLDevice> dev) {
+  if (@available(macOS 15.0, *)) {
+    @autoreleasepool {
+      NSString* src =
+        @"#include <metal_stdlib>\n"
+         "using namespace metal;\n"
+         "kernel void prpll_fence_probe(device atomic_uint* p [[buffer(0)]]) {\n"
+         "  atomic_store_explicit(p, 1u, memory_order_relaxed);\n"
+         "  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);\n"
+         "  atomic_thread_fence(mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_threadgroup);\n"
+         "}\n";
+      NSError* err = nil;
+      id<MTLLibrary> lib = [dev newLibraryWithSource:src options:makeCompileOptions() error:&err];
+      if (!lib) { return false; }
+      id<MTLFunction> fn = [lib newFunctionWithName:@"prpll_fence_probe"];
+      if (!fn) { return false; }
+      return [dev newComputePipelineStateWithFunction:fn error:&err] != nil;
+    }
+  }
+  return false;
+}
+
+bool metalHasDeviceFence(cl_device_id device) {
+  static std::mutex mtx;
+  static std::unordered_map<void*, bool> cache;   // keyed by the bridged id<MTLDevice>
+  std::lock_guard<std::mutex> lock(mtx);
+  if (auto it = cache.find(device->mtlDevice); it != cache.end()) { return it->second; }
+  bool const ok = probeDeviceFence((__bridge id<MTLDevice>)device->mtlDevice);
+  cache.emplace(device->mtlDevice, ok);
+  return ok;
+}
+
 static int buildMetalLibrary(_cl_program* prog) {
   @autoreleasepool {
     if (prog->mtlLibrary) return CL_SUCCESS;
     id<MTLDevice> dev = (__bridge id<MTLDevice>)prog->context->dev->mtlDevice;
-    MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
-    if (@available(macOS 15.0, *)) {
-      opts.mathMode = MTLMathModeSafe;
-    } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-      opts.fastMathEnabled = NO;
-#pragma clang diagnostic pop
-    }
+    MTLCompileOptions* opts = makeCompileOptions();
+    // Turns on the fences in the prelude (metal_preprocess.cpp); without it they are empty and Gpu uses long carry.
+    opts.preprocessorMacros = @{ @"PRPLL_DEVICE_FENCE" : metalHasDeviceFence(prog->context->dev) ? @1 : @0 };
 
     NSError* err = nil;
     NSString* nsSrc = [[NSString alloc] initWithBytes:prog->mslSource.data()
