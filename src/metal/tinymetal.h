@@ -300,3 +300,7 @@ int clGraphLaunch(cl_graph);
 int clGraphRepeat(cl_graph, unsigned, cl_graph*);
 unsigned clGraphKernelCount(cl_graph);
 int clReleaseGraph(cl_graph);
+
+// True when the device can run atomic_thread_fence with thread_scope (MSL 3.2: macOS 15 on Apple silicon), which
+// carryFused's cross-threadgroup hand-off needs.  Probed once per device; without it Gpu uses long carry.
+bool metalHasDeviceFence(cl_device_id device);

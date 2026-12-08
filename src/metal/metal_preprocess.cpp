@@ -97,16 +97,26 @@ inline void ocl_barrier(int flags) {
   }
 }
 
+// atomic_thread_fence and thread_scope need MSL 3.2 (macOS 15) on Apple silicon.  The host compiles a probe kernel
+// once per device (metalHasDeviceFence in clwrap_metal.mm) and defines PRPLL_DEVICE_FENCE=1 only where it builds.
+// Without it the fences are empty:  on Metal only carryFused's cross-threadgroup hand-off needs them (the base.cl
+// mem_fence calls are compiled for AMD and nVidia only), and the host then uses long carry instead of carryFused.
 inline void ocl_mem_fence(int flags) {
+#if PRPLL_DEVICE_FENCE
   if (flags & 2) {
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
   } else if (flags & 1) {
     atomic_thread_fence(mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_threadgroup);
   }
+#else
+  (void)flags;
+#endif
 }
 
 inline void ocl_atomic_fence(int) {
+#if PRPLL_DEVICE_FENCE
   atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+#endif
 }
 
 inline void ocl_atomic_store(device atomic_uint* p, uint v) {

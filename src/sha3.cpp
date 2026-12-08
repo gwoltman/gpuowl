@@ -19,6 +19,7 @@
 */
 
 #include "sha3.h"
+#include <memory>
 #include <bit>
 #include <cstdint>
 #include <cstring>
