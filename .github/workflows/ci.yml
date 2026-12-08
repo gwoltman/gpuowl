@@ -265,6 +265,7 @@ jobs:
     - name: Script
       run: |
         make DEBUG=1 -O -j $env:NUMBER_OF_PROCESSORS
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         cd build-debug
         rm *.o
         .\prpll.exe -h
