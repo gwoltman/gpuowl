@@ -4,6 +4,7 @@
 #include "log.h"
 #include "timeutil.h"
 #include "Args.h"
+#include "Signal.h"
 
 #include <array>
 #include <cassert>
@@ -579,6 +580,12 @@ static bool isImportantKernel(const string& kernelName, const string& args) {
       && args.find("-DMUL3=1") == string::npos && args.find("-DLL=1") == string::npos;
 }
 
+static void checkStopRequested() {
+  if (Signal::stopRequested()) [[unlikely]] {
+    throw "stop requested";
+  }
+}
+
 void KernelCompiler::ensureSourcesLoaded() const {
   std::call_once(clSourcesOnce, [this] {
     const BundleInfo& bundle = getBundleInfo(gcdBundle);
@@ -592,6 +599,7 @@ void KernelCompiler::ensureSourcesLoaded() const {
 }
 
 Program KernelCompiler::build(const string& fileName, const string& extraArgs) const {
+  checkStopRequested();
   ensureSourcesLoaded();
   const BundleInfo& bundle = getBundleInfo(gcdBundle);
 
@@ -619,6 +627,7 @@ Program KernelCompiler::build(const string& fileName, const string& extraArgs) c
     return {};
   }
 
+  checkStopRequested();
   Program p2{clLinkProgram(context, 1, &deviceId, linkArgs.c_str(),
                            1, (cl_program *) &p1, nullptr, nullptr, &err)};
   // The linker's diagnostics live on the linked program.  Asking p1 again instead says nothing about the link
@@ -833,6 +842,7 @@ KernelHolder KernelCompiler::loadAux(const string& fileName, const string& kerne
   }
 
   if (!program) {
+    checkStopRequested();
     fromCache = false;
     program = compile(fileName, kernelName, compileArgs);
   } else if (asmDump && !asmCacheNoted) {
@@ -842,6 +852,7 @@ KernelHolder KernelCompiler::loadAux(const string& fileName, const string& kerne
   }
 
   if (!program) [[unlikely]] {
+    checkStopRequested();
     log("Can't compile %s\n", fileName.c_str());
     throw "Can't compile " + fileName;
   }
@@ -897,11 +908,19 @@ std::future<KernelHolder> KernelCompiler::load(const string& fileName, const str
   // its shared module counts. The thread logs through this worker's log
   // file and context (LogLink): the log is thread-local, and a fresh thread
   // would otherwise print its "Loaded" lines to stdout alone, unprefixed.
-  static std::counting_semaphore<8> slots{std::max(1u, std::min(8u, std::thread::hardware_concurrency()))};
+  static unsigned const maxSlots = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+  static std::counting_semaphore<8> slots{maxSlots};
+  if (verbose) {
+    static std::once_flag loggedSlots;
+    std::call_once(loggedSlots, [] { log("KernelCompiler: using %u parallel compile slots\n", maxSlots); });
+  }
+  checkStopRequested();
   LogLink const link = logLink();
   return async(std::launch::async, [this, fileName, kernelName, args, link] {
+    checkStopRequested();
     slots.acquire();
     struct Release { std::counting_semaphore<8>& s; ~Release() { s.release(); } } release{slots};
+    checkStopRequested();
     LogLinkScope const logScope{link};
     return loadAux(fileName, kernelName, args);
   });
@@ -909,8 +928,13 @@ std::future<KernelHolder> KernelCompiler::load(const string& fileName, const str
   // Serial: the ROCm compiler serializes parallel builds anyway (no benefit
   // measured), and the OpenCL runtime's thread-safety for concurrent
   // clCompileProgram varies by vendor.
+  checkStopRequested();
   std::promise<KernelHolder> promise;
-  promise.set_value(loadAux(fileName, kernelName, args));
+  try {
+    promise.set_value(loadAux(fileName, kernelName, args));
+  } catch (...) {
+    promise.set_exception(std::current_exception());
+  }
   return promise.get_future();
 #endif
 }

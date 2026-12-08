@@ -125,6 +125,8 @@ public:
   u64 backAfterK = 0;      // PRP on a retry FFT (Task::execute):  stop with PrpPastFailPoint at the first passed check at or after it
   u32 nErrorsBefore = 0;   // PRP:  the Gerbicz errors on the FFTs before this one (the savefile may hold fewer)
   Args args;     // This Gpu's own copy: the shared args plus the FFT's tune.txt settings (see withFftUses)
+  void preloadStage2();
+  void preloadPrp(bool forVerify = false);
 
 private:
   std::unique_ptr<Saver<PRPState>> saver;

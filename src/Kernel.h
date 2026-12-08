@@ -41,6 +41,7 @@ public:
 
   ~Kernel();
 
+  void startLoad() { startLoad(compiler); }
   void startLoad(KernelCompiler* compiler);
   void finishLoad();
 
@@ -58,11 +59,7 @@ public:
   template<typename... Args> void setFixedArgs(int pos, const Args &...tail) { setArgs(pos, tail...); }
 
   template<typename... Args> void operator()(const Args &...args) {
-    if (!kernel) {
-      startLoad(compiler);
-      finishLoad();
-    }
-    if (!kernel) { throw std::runtime_error("OpenCL kernel "s + name + " not found"); }
+    if (!kernel) [[unlikely]] { finishLoad(); }
     setArgs(0, args...);
     run();
   }

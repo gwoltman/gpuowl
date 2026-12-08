@@ -595,6 +595,7 @@ Stage2::MulTime Stage2::timeMul(GpuCommon shared, u64 E, const FFTConfig& fft, c
   plan.M = pm1::stage2MaxM(plan.D, TABLE);
   for (u32 n = 1; plan.ns.size() < TABLE; n += 2) { if (std::gcd(n, plan.D) == 1) { plan.ns.push_back(n); } }
   Stage2Run s2{g, plan, x};
+  g.preloadStage2();
   // The memory test first, as in stage 2:  it fills the parts of the buffers that no transform writes, which the table check's sums
   // cover (fresh buffers can hold anything there:  XTX, 6431 timed after other FFTs, "table entry 0 differs between two transforms")
   if (s2.memoryTest() != TABLE || s2.buildTable() != TABLE) { return {std::numeric_limits<double>::infinity()}; }
@@ -975,6 +976,7 @@ Stage2Result Stage2::runOn(GpuCommon shared, u64 E, u64 B1, u64 B2, const vector
     log("EE stage 2: table buffer %u of %u is not usable: planning again with at most %" PRIu64 " table buffers\n", bad, nT, n);
     throw TableTooLarge{n};
   };
+  g.preloadStage2();
   if (u32 const bad = s2.memoryTest(); bad < nT) { shrink(bad); }
 
   P2State state = resume ? saved : P2State{.exponent = E, .k = plan.kBegin, .B1 = B1, .B2 = B2, .D = D, .M = M,

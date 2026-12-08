@@ -1660,6 +1660,100 @@ Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, boo
   queue.finish();
 }
 
+void Gpu::preloadStage2() {
+#if defined(CUDA_BACKEND) || defined(METAL_BACKEND)
+  bool const useFP   = fft.FFT_FP64 || fft.FFT_FP32;
+  bool const useGF31 = fft.NTT_GF31;
+  bool const useGF61 = fft.NTT_GF61;
+
+  // Start slowest NVRTC/Metal compiles first (LPT) so 1-2s carryFused/fftP builds overlap the queue,
+  // plus sum64 so Stage2Run::memoryTest() can begin immediately.
+  kCarryFusedROE.startLoad();
+  kCarryFused.startLoad();
+  kfftP.startLoad();
+  sum64.startLoad();
+
+  auto preloadFamily = [](Kernel& delta, Kernel& mulLow, Kernel& sq,
+                          Kernel& w, Kernel& hin, Kernel& midIn, Kernel& midOut) {
+    delta.startLoad();
+    mulLow.startLoad();
+    sq.startLoad();
+    w.startLoad();
+    hin.startLoad();
+    midIn.startLoad();
+    midOut.startLoad();
+  };
+
+  if (useGF61) {
+    preloadFamily(ktailMulDeltaGF61, ktailMulLowGF61, ktailSquareGF61,
+                  kfftWGF61, kfftHinGF61, kfftMidInGF61, kfftMidOutGF61);
+  }
+  if (useGF31) {
+    preloadFamily(ktailMulDeltaGF31, ktailMulLowGF31, ktailSquareGF31,
+                  kfftWGF31, kfftHinGF31, kfftMidInGF31, kfftMidOutGF31);
+  }
+  if (useFP) {
+    preloadFamily(ktailMulDelta, ktailMulLow, ktailSquare,
+                  kfftW, kfftHin, kfftMidIn, kfftMidOut);
+  }
+
+  kCarryAROE.startLoad();
+  kCarryA.startLoad();
+  carryB.startLoad();
+  transpIn.startLoad();
+  transpOut.startLoad();
+#endif
+}
+
+void Gpu::preloadPrp(bool forVerify) {
+#if defined(CUDA_BACKEND) || defined(METAL_BACKEND)
+  bool const useFP   = fft.FFT_FP64 || fft.FFT_FP32;
+  bool const useGF31 = fft.NTT_GF31;
+  bool const useGF61 = fft.NTT_GF61;
+
+  kCarryFused.startLoad();
+  if (useFP) { kCarryFusedROE.startLoad(); }
+  kfftP.startLoad();
+
+  auto preloadFamily = [&](Kernel& sq, Kernel& mul, Kernel& mulLow,
+                            Kernel& w, Kernel& hin, Kernel& midIn, Kernel& midOut) {
+    sq.startLoad();
+    if (forVerify) {
+      mul.startLoad();
+      mulLow.startLoad();
+      hin.startLoad();
+    }
+    w.startLoad();
+    midIn.startLoad();
+    midOut.startLoad();
+  };
+
+  if (useGF61) {
+    preloadFamily(ktailSquareGF61, ktailMulGF61, ktailMulLowGF61,
+                  kfftWGF61, kfftHinGF61, kfftMidInGF61, kfftMidOutGF61);
+  }
+  if (useGF31) {
+    preloadFamily(ktailSquareGF31, ktailMulGF31, ktailMulLowGF31,
+                  kfftWGF31, kfftHinGF31, kfftMidInGF31, kfftMidOutGF31);
+  }
+  if (useFP) {
+    preloadFamily(ktailSquare, ktailMul, ktailMulLow,
+                  kfftW, kfftHin, kfftMidIn, kfftMidOut);
+  }
+
+  kCarryA.startLoad();
+  if (useFP) { kCarryAROE.startLoad(); }
+  carryB.startLoad();
+  transpIn.startLoad();
+  transpOut.startLoad();
+  if (forVerify) {
+    carryNorm.startLoad();
+    kernIsEqual.startLoad();
+    readResidue.startLoad();
+  }
+#endif
+}
+
 // Optionallly split some of the MiddleIn/Tail/MiddleOut kernels off of executing on the main queue to run on an auxiliary queue.
 // This will increase GPU occupancy but will negatively impact L2 cache coherency.
 // If the L2 cache is large enough so that all FFT data fits in the cache, this ought to be a win.
@@ -3305,6 +3399,7 @@ tuple<bool, u64, RoeInfo, RoeInfo> Gpu::measureROE(bool  /*quick*/) {
 }
 
 double Gpu::timePRP(int quick) {        // Quick varies from 1 (slowest, longest) to 10 (quickest, shortest)
+  preloadPrp(false);
   u32 blockSize{}, iters{}, warmup{};
   u32 const graphBatch = std::clamp(args.value("GRAPH_BATCH", 1), 1, 256);
 
@@ -3446,6 +3541,7 @@ u64 nextPrpFault(u64 k) {
 #endif
 
 PRPResult Gpu::isPrimePRP([[maybe_unused]] const Task& task, const Pm1Report& pm1Report) {
+  preloadPrp(false);
   assert(E == task.exponent);
   auto pm1FactorResult = [] { PRPResult r{}; r.pm1Factor = true; return r; };
 
