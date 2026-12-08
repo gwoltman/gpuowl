@@ -102,7 +102,7 @@ string getBuildLog(cl_program program, cl_device_id deviceId);
 Program loadBinary(cl_context context, cl_device_id deviceId, string_view fileName, string* outBytes = nullptr);
 Program loadBinaryBytes(cl_context context, cl_device_id deviceId, string_view bytes, string_view name);
 string getBinary(cl_program program);
-Program loadSource(cl_context context, const string& source);
+Program loadSource(cl_context context, string_view source);
 bool hasAmdBcastBuiltins(cl_context context, cl_device_id deviceId);
 cl_kernel loadKernel(cl_program program, const char *name);
 void saveBinaryBytes(const string& bytes, string_view fileName);

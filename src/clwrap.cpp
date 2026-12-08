@@ -404,8 +404,8 @@ void release(cl_kernel k)        { releaseCheck(clReleaseKernel(k), "clReleaseKe
 void release(cl_event event)     { releaseCheck(clReleaseEvent(event), "clReleaseEvent"); }
 void release(cl_graph graph)     { releaseCheck(clReleaseGraph(graph), "clReleaseGraph"); }
 
-Program loadSource(cl_context context, const string &source) {
-  const char *ptr = source.c_str();
+Program loadSource(cl_context context, string_view source) {
+  const char *ptr = source.data();
   size_t const size = source.size();
   int err = 0;
   cl_program program = clCreateProgramWithSource(context, 1, &ptr, &size, &err);

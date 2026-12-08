@@ -20,6 +20,7 @@
 #include <fstream>
 #include <sstream>
 #include <shared_mutex>
+#include <span>
 #include <string_view>
 #include <unordered_map>
 #include <map>
@@ -267,28 +268,119 @@ static bool runtimeSavesTemps() {
 // Where -v 10 saves each kernel's assembly (AMD) or PTX (CUDA), rather than in the working directory
 static const char KERNEL_DUMP_DIR[] = "kernel-dump";
 
+struct TransparentStringHash {
+  using is_transparent = void;
+  size_t operator()(string_view s) const noexcept { return std::hash<string_view>{}(s); }
+};
+
+struct TransparentStringEq {
+  using is_transparent = void;
+  bool operator()(string_view a, string_view b) const noexcept { return a == b; }
+};
+
 // The MULTIPLY_DELTA blocks of a PRP kernel file (each from a line "#if MULTIPLY_DELTA" to the next "#endif", no other directive
-// inside) are compiled only into P-1 kernels (pm1tailmul.cl defines MULTIPLY_DELTA).  The text without them goes into contextHash, so
-// that adding or changing them leaves the cached PRP kernels valid; `removed` collects them, for the pm1 kernels' keys.
-static string withoutDeltaBlocks(const string& src, const string& fileName, string& removed) {
-  string out;
+// inside) are compiled only into P-1 kernels (pm1tailmul.cl defines MULTIPLY_DELTA).  Non-delta lines stream straight into SHA3
+// without copying the file; `removed` collects the delta blocks for the pm1 kernels' keys.
+static void hashWithoutDeltaBlocks(SHA3& hasher, string_view src, string_view fileName, string& removed) {
+  if (src.find("MULTIPLY_DELTA") == string_view::npos) {
+    hasher.update(src);
+    return;
+  }
   bool inBlock = false;
   for (size_t pos = 0; pos < src.size();) {
     size_t const nl = src.find('\n', pos);
-    size_t const end = nl == string::npos ? src.size() : nl + 1;
-    string_view const line{src.data() + pos, end - pos};
+    size_t const end = nl == string_view::npos ? src.size() : nl + 1;
+    string_view const line = src.substr(pos, end - pos);
     size_t const first = line.find_first_not_of(" \t");
     bool const directive = first != string_view::npos && line[first] == '#';
     bool const opens = !inBlock && directive && line.substr(first).starts_with("#if MULTIPLY_DELTA");
-    if (inBlock && directive && !line.substr(first).starts_with("#endif")) {
-      throw std::runtime_error(fileName + ": a MULTIPLY_DELTA block may not contain another directive: " + string(line));
+    if (inBlock && directive && !line.substr(first).starts_with("#endif")) [[unlikely]] {
+      throw std::runtime_error(string(fileName) + ": a MULTIPLY_DELTA block may not contain another directive: " + string(line));
     }
-    (opens || inBlock ? removed : out) += line;
+    if (opens || inBlock) {
+      removed.append(line);
+    } else {
+      hasher.update(line);
+    }
     if (opens) { inBlock = true; } else if (inBlock && directive) { inBlock = false; }
     pos = end;
   }
-  if (inBlock) { throw std::runtime_error(fileName + ": unterminated MULTIPLY_DELTA block"); }
-  return out;
+  if (inBlock) [[unlikely]] {
+    throw std::runtime_error(string(fileName) + ": unterminated MULTIPLY_DELTA block");
+  }
+}
+
+struct BundleInfo {
+  vector<const char*> names;
+  vector<const char*> files;
+  array<u64, 4> sourceHash{};
+  std::unordered_map<string, u64, TransparentStringHash, TransparentStringEq> ownHash;
+};
+
+static BundleInfo buildBundleInfo(bool gcdBundle) {
+  BundleInfo info;
+  const auto& mainNames = getClFileNames();
+  const auto& mainFiles = getClFiles();
+  assert(mainNames.size() == mainFiles.size() && !mainNames.empty());
+
+  if (gcdBundle) {
+    const auto& gcdNames = getGcdClFileNames();
+    const auto& gcdFiles = getGcdClFiles();
+    assert(gcdNames.size() == gcdFiles.size());
+#ifdef CUDA_BACKEND
+    // The GCD bundle starts with the main bundle's first file (opencl_compat.cuh) on CUDA only.
+    info.names.reserve(1 + gcdNames.size());
+    info.files.reserve(1 + gcdFiles.size());
+    info.names.push_back(mainNames[0]);
+    info.files.push_back(mainFiles[0]);
+#else
+    info.names.reserve(gcdNames.size());
+    info.files.reserve(gcdFiles.size());
+#endif
+    info.names.insert(info.names.end(), gcdNames.begin(), gcdNames.end());
+    info.files.insert(info.files.end(), gcdFiles.begin(), gcdFiles.end());
+  } else {
+#ifdef CUDA_BACKEND
+    info.names = mainNames;
+    info.files = mainFiles;
+#else
+    // Skip first file (opencl_compat.cuh) on OpenCL and Metal builds.
+    info.names.assign(mainNames.begin() + 1, mainNames.end());
+    info.files.assign(mainFiles.begin() + 1, mainFiles.end());
+#endif
+  }
+
+  SHA3 hasher;
+  string deltaBlocks;
+  size_t const n = info.names.size();
+  for (size_t i = 0; i < n; ++i) {
+    string_view const name{info.names[i]};
+    string_view const src{info.files[i]};
+
+    // Keep pm1*.cl out of the shared bundle hash so P-1 edits do not invalidate cached PRP kernels.
+    if (name.starts_with("pm1")) {
+      info.ownHash.emplace(string(name), SHA3::hash(src)[0]);
+      continue;
+    }
+    hasher.update(name);
+    hashWithoutDeltaBlocks(hasher, src, name, deltaBlocks);
+  }
+  if (!deltaBlocks.empty()) {
+    for (auto& [name, h] : info.ownHash) {
+      h = SHA3::hash(h, deltaBlocks)[0];
+    }
+  }
+  info.sourceHash = std::move(hasher).finish();
+  return info;
+}
+
+static const BundleInfo& getBundleInfo(bool gcdBundle) {
+  if (gcdBundle) {
+    static const BundleInfo gcdInfo = buildBundleInfo(true);
+    return gcdInfo;
+  }
+  static const BundleInfo mainInfo = buildBundleInfo(false);
+  return mainInfo;
 }
 
 KernelCompiler::~KernelCompiler() {
@@ -308,6 +400,7 @@ KernelCompiler::KernelCompiler(const Args& args, const Context* context, const s
   saveTemps{runtimeSavesTemps()},
   // main() re-execs with the compiler options set (Linux, AMD); otherwise the user may have set them (e.g. on Windows)
   asmDump{args.verbose >= 10 && (getenv("PRPLL_ASM_REEXEC") || saveTemps)},
+  gcdBundle{gcdBundle},
   deviceId{context->deviceId()}
 {
   // Every GPU driver we run on accepts -cl-std=CL2.0.  Some OpenCL 3.0 implementations (POCL; likely Mesa rusticl)
@@ -372,43 +465,13 @@ KernelCompiler::KernelCompiler(const Args& args, const Context* context, const s
   string const hw = getDriverVersion(deviceId) + ':' + getDeviceName(deviceId);
   if (args.verbose) { log("OpenCL: %s, args %s\n", hw.c_str(), baseArgs.c_str()); }
 
+  const BundleInfo& bundle = getBundleInfo(gcdBundle);
   SHA3 hasher;
   hasher.update(hw);
   hasher.update(baseArgs);
-
-  // The GCD bundle starts with the main bundle's first file, the CUDA compatibility header (build() skips it on OpenCL)
-  vector<const char*> clNames = getClFileNames(), clFiles = getClFiles();
-  if (gcdBundle) {
-    clNames.resize(1);
-    clFiles.resize(1);
-    clNames.insert(clNames.end(), getGcdClFileNames().begin(), getGcdClFileNames().end());
-    clFiles.insert(clFiles.end(), getGcdClFiles().begin(), getGcdClFiles().end());
-  }
-  assert(clNames.size() == clFiles.size());
-  clSourceNames = clNames;
-  int const n = int(clNames.size());
-  string deltaBlocks;    // see withoutDeltaBlocks
-  for (int i = 0; i < n; ++i) {
-    string const src{clFiles[i]};
-    files.emplace_back(clNames[i], src);
-    clSources.push_back(loadSource(context->get(), src));
-
-    // The P-1 kernel files (pm1*.cl) are not in the hash of the context, so that adding or changing them leaves the cached PRP
-    // kernels valid:  their text goes into the key of their own kernels instead (see loadAux).  The P-1 kernels use two ways to stay
-    // out of PRP's keys:  stage 2's pm1stage2.cl is in the main bundle under this name rule, since it needs the transform's defines
-    // and base.cl / math.cl;  the GCD kernels (src/cl/gcd, self-contained, no transform defines) are a bundle of their own (gcdBundle).
-    if (string_view(clNames[i]).starts_with("pm1")) {
-      ownHash[clNames[i]] = SHA3::hash(src)[0];
-      continue;
-    }
-    hasher.update(clNames[i]);
-    hasher.update(withoutDeltaBlocks(src, clNames[i], deltaBlocks));
-  }
-  if (!deltaBlocks.empty()) {
-    for (auto& [name, h] : ownHash) { h = SHA3::hash(h, deltaBlocks)[0]; }
-  }
+  // Explicit dynamic-extent span matches Hash::update(std::span<T>) in Hash.h.
+  hasher.update(std::span<const u64>{bundle.sourceHash});
   contextHash = std::move(hasher).finish()[0];
-  // log("OpenCL %d files, hash %016" PRIx64 "\n", n, contextHash);
 }
 
 #ifndef CUDA_BACKEND
@@ -516,22 +579,40 @@ static bool isImportantKernel(const string& kernelName, const string& args) {
       && args.find("-DMUL3=1") == string::npos && args.find("-DLL=1") == string::npos;
 }
 
+void KernelCompiler::ensureSourcesLoaded() const {
+  std::call_once(clSourcesOnce, [this] {
+    const BundleInfo& bundle = getBundleInfo(gcdBundle);
+    vector<Program> loaded;
+    loaded.reserve(bundle.files.size());
+    for (const char* src : bundle.files) {
+      loaded.push_back(loadSource(context, src));
+    }
+    clSources = std::move(loaded);
+  });
+}
+
 Program KernelCompiler::build(const string& fileName, const string& extraArgs) const {
-  Program p1 = loadSource(context, "#include \""s + fileName + "\"\n");
+  ensureSourcesLoaded();
+  const BundleInfo& bundle = getBundleInfo(gcdBundle);
+
+  string includeSrc;
+  includeSrc.reserve(11 + fileName.size());
+  includeSrc.append("#include \"");
+  includeSrc.append(fileName);
+  includeSrc.append("\"\n");
+  Program p1 = loadSource(context, includeSrc);
   assert(p1);
 
-  string args = baseArgs + ' ' + extraArgs;
+  string args;
+  args.reserve(baseArgs.size() + 1 + extraArgs.size());
+  args.append(baseArgs);
+  args.push_back(' ');
+  args.append(extraArgs);
 
-#ifdef CUDA_BACKEND
+  // buildBundleInfo() already includes opencl_compat.cuh only on CUDA_BACKEND.
   int err = clCompileProgram(p1.get(), 1, &deviceId, args.c_str(),
-                             u32(clSources.size()), (const cl_program*) (clSources.data()), clSourceNames.data(),
-                             nullptr, nullptr);
-#else
-  // Skip first file (opencl_compat.cuh) if this is a standard openCL application rather than a CUDA translation
-  int err = clCompileProgram(p1.get(), 1, &deviceId, args.c_str(),
-                             u32(clSources.size())-1, (const cl_program*) (clSources.data()+1), clSourceNames.data()+1,
-                             nullptr, nullptr);
-#endif
+                             u32(clSources.size()), reinterpret_cast<const cl_program*>(clSources.data()),
+                             bundle.names.data(), nullptr, nullptr);
   if (string const mes = getBuildLog(p1.get(), deviceId); !mes.empty()) { log("%s\n", mes.c_str()); }
   if (err != CL_SUCCESS) {
     log("Compiling '%s' error %s (args %s)\n", fileName.c_str(), errMes(err).c_str(), args.c_str());
@@ -707,9 +788,10 @@ KernelHolder KernelCompiler::loadAux(const string& fileName, const string& kerne
 
   Program program;
   string cacheFile;
-  auto const own = ownHash.find(fileName);
-  u64 const key = own == ownHash.end() ? SHA3::hash(contextHash, fileName, kernelName, compileArgs)[0]
-                                       : SHA3::hash(contextHash, own->second, fileName, kernelName, compileArgs)[0];
+  const BundleInfo& bundle = getBundleInfo(gcdBundle);
+  auto const own = bundle.ownHash.find(fileName);
+  u64 const key = own == bundle.ownHash.end() ? SHA3::hash(contextHash, fileName, kernelName, compileArgs)[0]
+                                              : SHA3::hash(contextHash, own->second, fileName, kernelName, compileArgs)[0];
 
   auto storeMemCache = [&](string&& bytes) {
     if (bytes.empty()) [[unlikely]] { return; }
