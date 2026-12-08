@@ -215,11 +215,15 @@ double pSecondStage(double alpha, double beta) {
 constexpr double STAGE1_PER_BIT = 1.006;
 constexpr u32 STAGE1_CHECKS = 20;          // Gpu::pm1Stage1:  Gerbicz L = sqrt(bits / 20), about 2 / L more
 
-// One stage 2 multiplication (tailMulDelta, the fused A_k - B_n) against one PRP iteration on the same FFT, XTX at p = 30M
-// (stage2-design.md, "Fused"): 3161 1M 191.2 / 171 us, 323161 1M 257.4 / 225, FP64 1664K 344.1 / 313:  1.12, 1.14, 1.10.  At 41M:  3161
-// 1:1K:2:256 191.4 us/mul against stage 1's 174.4 us/iteration (1.10);  M61 3:256:14:256 225.4 us/mul against stage 1's ~185 (1.22).
-// (The subLow path these replaced cost 1.3-1.5.)
+// One stage 2 multiplication (tailMulDelta, the fused A_k - B_n) against one PRP iteration on the same FFT.  The ratio depends on the FFT
+// type much more than on the FFT size or the GPU, and grows a little with the size (the table operand stops fitting in cache).  Measured
+// at 7M to 12M words (stage 2 multiplications timed on their own against PRP iterations on the same exponent), the mean ratio of each of 6 GPUs (RX 7900 XTX, RTX 5090, L40S, RTX PRO 4000 Blackwell, RTX 3090, A100) and the lowest of them:
+//   FP64 1.19 (XTX; the others 1.22 to 1.59), M31+M61 1.27 (XTX; 1.30 to 1.54), FP32+M61 1.34 (3090; 1.37 to 1.55), and on the XTX alone
+//   M61 1.33, FP32+M31+M61 1.31, FP64+M31 1.18.  An FFT type that has not been measured has STAGE2_PER_MUL, the old figure (XTX at p = 30M
+// to 41M, 1.10 to 1.22).  Taking the lowest of the GPUs leans the bounds to P-1 (a cheaper stage 2 means a larger B2).
 constexpr double STAGE2_PER_MUL = 1.15;
+
+double perMul(const Stage1Model& model) { return model.stage2PerMul > 0 ? model.stage2PerMul : STAGE2_PER_MUL; }
 
 // Stage2.cpp, in stage 2 multiplications (the accumulator multiplication by A_k - B_n is 1), XTX at p = 41M on 1:1K:2:256 (180 us per
 // multiplication; stage2-design.md "Stage 2 v2"):
@@ -483,7 +487,7 @@ Bounds evaluateBounds(u64 exponent, double tfBits, double testsSaved, u64 B1, u6
   FactorProb const prob = factorProbability(double(exponent), tfBits, double(B1), double(B2));
   double cost = stage1Cost(double(B1), model) + gcdCost(double(exponent));
   // Stage 2 runs only when stage 1 found no factor
-  if (s2.D) { cost += (1 - prob.stage1) * (s2.cost * STAGE2_PER_MUL + gcdCost(double(exponent))); }
+  if (s2.D) { cost += (1 - prob.stage1) * (s2.cost * perMul(model) + gcdCost(double(exponent))); }
   // Inside a PRP test a factor stops the PRP only after its first 1.44 * B1 iterations
   double const done = model.maxBufs ? double(B1) / std::numbers::ln2 : 0;
   double const savings = prob.total() * (testsSaved * double(exponent) - done) - cost;
@@ -536,6 +540,18 @@ Bounds bestB2(u64 exponent, double tfBits, double testsSaved, u64 B1, u64 maxN, 
 }
 
 } // namespace
+
+double stage2PerMul(u32 fftType) {
+  switch (fftType) {
+    case 0:   return 1.19;     // FP64
+    case 1:   return 1.27;     // M31+M61
+    case 2:   return 1.34;     // FP32+M61
+    case 3:   return 1.33;     // M61
+    case 4:   return 1.31;     // FP32+M31+M61
+    case 51:  return 1.18;     // FP64+M31
+    default:  return STAGE2_PER_MUL;
+  }
+}
 
 Bounds chooseB2(u64 exponent, double tfBits, double testsSaved, u64 B1, u64 maxN, const Stage1Model& model) {
   Bounds const b = bestB2(exponent, tfBits, testsSaved, std::max(B1, MIN_B1), maxN, model);

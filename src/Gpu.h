@@ -443,6 +443,7 @@ public:
   vector<u32> readData();
 
   u32 getFFTSize() { return N; }
+  u32 getFFTType() const { return fft.shape.fft_type; }
 
   // return A^h * B
   Words expMul(const Words& A, u64 h, const Words& B, bool doSquareB);
