@@ -1075,7 +1075,9 @@ namespace {
     }
   #ifdef JOB_OBJECT_CPU_RATE_CONTROL_MIN_MAX_RATE
     else if (info.ControlFlags & JOB_OBJECT_CPU_RATE_CONTROL_MIN_MAX_RATE) {
-      rate = info.MaxRate;
+      // The Windows SDK overlays {WORD MinRate; WORD MaxRate;} on CpuRate, but MinGW's winnt.h
+      // declares only CpuRate/Weight in that union, so read MaxRate as the high WORD of CpuRate.
+      rate = HIWORD(info.CpuRate);
     }
   #endif
 
@@ -1134,7 +1136,9 @@ namespace {
     #endif
   }
   
-  CompileSlotConfig resolveCompileSlots() {
+  // Used only by the CUDA and Metal backends (KernelCompiler::load); OpenCL builds leave it unused.
+
+  [[maybe_unused]] CompileSlotConfig resolveCompileSlots() {
     unsigned const detected = detectAvailableCpus();
     if (const char* env = std::getenv("PRPLL_COMPILE_SLOTS"); env && *env) {
       std::string_view const sv(env);

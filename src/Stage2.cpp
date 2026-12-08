@@ -63,7 +63,7 @@ constexpr u32 EXTRA_BUFS = 3;             // big buffers besides the table:  A a
 constexpr u32 WORD_BUFS = 2;              // residue (word) buffers besides the Gpu's own:  acc and a scratch (C and the dup acc are in
                                           // the Gpu's bufData and bufCheck, which stage 2 does not otherwise use)
 constexpr size_t RESERVE_BYTES = Stage2::RESERVE_BYTES;     // kept back when the free memory is not known, and under a -maxAlloc cap
-constexpr size_t HEADROOM_BYTES = Stage2::HEADROOM_BYTES;   // kept back from the free memory
+[[maybe_unused]] constexpr size_t HEADROOM_BYTES = Stage2::HEADROOM_BYTES;   // kept back from the free memory
 // Buffers are counted at their size rounded up to this (GPU memory pages).  XTX, ROCm:  tables of 15 MiB buffers stopped holding their
 // values a little beyond what 16 MiB each would fill, and 41.25 MiB ones held up to 22.2 GiB:  consistent with 2 MiB pages, but also
 // with a fixed overhead of about 1 GiB beyond the headroom; not settled (stage2-design.md "Stage 2 v2")
