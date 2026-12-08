@@ -38,7 +38,7 @@ static void KeccakF1600Step(SHA3Context *p){
   u64 B0, B1, B2, B3, B4;
   u64 C0, C1, C2, C3, C4;
   u64 D0, D1, D2, D3, D4;
-  static constexpr std::array<u64, 24> RC = {
+  static constexpr u64 RC[24] = {
     0x0000000000000001ULL,  0x0000000000008082ULL,
     0x800000000000808aULL,  0x8000000080008000ULL,
     0x000000000000808bULL,  0x0000000080000001ULL,
