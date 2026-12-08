@@ -15,6 +15,7 @@
 #include "GpuCommon.h"
 #include "Gpu.h"
 #include "tune.h"
+#include "KernelCompiler.h"
 #ifdef PRPLL_PM1_FAULTS
 #include "Stage2.h"
 #endif
@@ -228,7 +229,8 @@ int main(int argc, char **argv) {
     }
 
     if (args.maxAlloc) { AllocTrac::setMaxAlloc(args.maxAlloc); }
-
+    KernelCompiler::setParallel(args.parallel);
+    
     Context context(getDevice(args.device));
 
     // Without -maxAlloc, the GPU memory prpll may allocate is what is free on the device now less 1 GB (90% of its RAM where the free

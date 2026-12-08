@@ -71,6 +71,8 @@ public:
   void declare(const string& kernelName, const string& args);
 
   [[nodiscard]] std::future<KernelHolder> load(const string& fileName, const string& kernelName, const string& args) const;
+
+  static void setParallel(unsigned n);
 private:
   void ensureSourcesLoaded() const;
 };

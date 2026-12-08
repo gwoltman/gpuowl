@@ -77,6 +77,7 @@ public:
   bool safeMath = true;
   bool clean = true;
   int verbose = 0;
+  u32 parallel = 0;  // -parallel <N>: max parallel kernel compiles (0 = auto, capped at detected CPUs)
   bool useCache = false;
   bool progress = false;       // -progress:  write progress-<N>.txt at each log (initProgress)
   bool profile = false;

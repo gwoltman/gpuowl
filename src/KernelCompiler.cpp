@@ -7,9 +7,11 @@
 #include "Signal.h"
 
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cassert>
 #include <cctype>
+#include <chrono>
 #include <cinttypes>
 #include <cstdint>
 #include <cstdlib>
@@ -43,6 +45,12 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#endif
+
+#if defined(__linux__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 #endif
 
 using namespace std;
@@ -915,7 +923,9 @@ void KernelCompiler::declare(const string& kernelName, const string& args) { dec
 
 namespace {
   constexpr unsigned DEFAULT_MAX_COMPILE_SLOTS = 8;
-  constexpr unsigned MAX_COMPILE_SLOTS = 32;
+  constexpr unsigned MAX_COMPILE_SLOTS = 64;
+  
+  unsigned gRequestedCompileSlots = 0;  // 0 = auto; set by KernelCompiler::setParallel() before first load()
   
   #ifdef __linux__
   bool hasExactToken(std::string_view list, std::string_view target, char sep) {
@@ -1092,12 +1102,6 @@ namespace {
   }
   #endif
   
-  struct CompileSlotConfig {
-    unsigned slots;
-    unsigned detectedCpus;
-    bool fromEnv;
-  };
-  
   unsigned detectAvailableCpus() {
     #ifdef _WIN32
       unsigned const totalCpus = readWindowsTotalCpus();
@@ -1138,21 +1142,106 @@ namespace {
   
   // Used only by the CUDA and Metal backends (KernelCompiler::load); OpenCL builds leave it unused.
 
+  struct CompileSlotConfig {
+    unsigned slots;
+    unsigned detectedCpus;
+    unsigned requested;
+  };
+  
   [[maybe_unused]] CompileSlotConfig resolveCompileSlots() {
     unsigned const detected = detectAvailableCpus();
-    if (const char* env = std::getenv("PRPLL_COMPILE_SLOTS"); env && *env) {
-      std::string_view const sv(env);
-      unsigned requested = 0;
-      auto const [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), requested);
-      if (ec == std::errc{} && ptr == sv.data() + sv.size() && requested > 0) {
-        return {std::clamp(requested, 1u, MAX_COMPILE_SLOTS), detected, true};
-      }
+    unsigned const maxAllowed = std::min(detected, MAX_COMPILE_SLOTS);
+    unsigned const requested = gRequestedCompileSlots;
+
+    if (requested > 0) {
+      return {std::clamp(requested, 1u, maxAllowed), detected, requested};
     }
-    return {std::clamp(detected, 1u, DEFAULT_MAX_COMPILE_SLOTS), detected, false};
+    return {std::clamp(detected, 1u, std::min(DEFAULT_MAX_COMPILE_SLOTS, maxAllowed)), detected, 0u};
   }
+
+  class CrossProcessCompileSlot {
+    #ifdef _WIN32
+      HANDLE handle = INVALID_HANDLE_VALUE;
+    #elif defined(__linux__) || defined(__APPLE__)
+      int fd = -1;
+    #endif
+    
+    public:
+    CrossProcessCompileSlot() = default;
+    CrossProcessCompileSlot(const CrossProcessCompileSlot&) = delete;
+    CrossProcessCompileSlot& operator=(const CrossProcessCompileSlot&) = delete;
+    CrossProcessCompileSlot& operator=(CrossProcessCompileSlot&&) = delete;
+  
+    CrossProcessCompileSlot(CrossProcessCompileSlot&& other) noexcept
+    #ifdef _WIN32
+      : handle(std::exchange(other.handle, INVALID_HANDLE_VALUE)) {}
+    #elif defined(__linux__) || defined(__APPLE__)
+      : fd(std::exchange(other.fd, -1)) {}
+    #else
+    {}
+    #endif
+    
+      ~CrossProcessCompileSlot() {
+    #ifdef _WIN32
+        if (handle != INVALID_HANDLE_VALUE) { CloseHandle(handle); }
+    #elif defined(__linux__) || defined(__APPLE__)
+        if (fd >= 0) { ::close(fd); }
+    #endif
+      }
+    
+      static CrossProcessCompileSlot acquire(unsigned maxSlots) {
+        CrossProcessCompileSlot guard;
+        if (maxSlots == 0) { return guard; }
+    
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        fs::path const dir = fs::temp_directory_path(ec) / "prpll-compile-slots";
+        if (ec) { return guard; }  // Fail open if temp dir is unavailable
+        fs::create_directories(dir, ec);
+        if (ec) { return guard; }
+    
+        static std::atomic<unsigned> nextStart{0};
+        unsigned const start = nextStart.fetch_add(1, std::memory_order_relaxed) % maxSlots;
+    
+        while (true) {
+          checkStopRequested();
+          for (unsigned i = 0; i < maxSlots; ++i) {
+            unsigned const slot = (start + i) % maxSlots;
+            fs::path const path = dir / ("slot-" + std::to_string(slot));
+    
+    #ifdef _WIN32
+            HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                   OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h == INVALID_HANDLE_VALUE) { continue; }
+            OVERLAPPED ov{};
+            if (LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov)) {
+              guard.handle = h;
+              return guard;
+            }
+            CloseHandle(h);
+    #elif defined(__linux__) || defined(__APPLE__)
+            int const f = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0666);
+            if (f < 0) { continue; }
+            if (::flock(f, LOCK_EX | LOCK_NB) == 0) {
+              guard.fd = f;
+              return guard;
+            }
+            ::close(f);
+    #else
+            return guard;
+    #endif
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+      }
+    };
   
 }  // namespace
 
+void KernelCompiler::setParallel(unsigned n) {
+  gRequestedCompileSlots = n;
+}
 std::future<KernelHolder> KernelCompiler::load(const string& fileName, const string& kernelName, const string& args) const {
 #if defined(CUDA_BACKEND) || defined(METAL_BACKEND)
   // NVRTC compiles independently per thread, so the ~36 kernels of a Gpu
@@ -1169,8 +1258,13 @@ std::future<KernelHolder> KernelCompiler::load(const string& fileName, const str
   if (verbose) {
     static std::once_flag loggedSlots;
     std::call_once(loggedSlots, [] {
-      log("KernelCompiler: using %u parallel compile slots (%s, detected %u CPUs)\n",
-          cfg.slots, cfg.fromEnv ? "PRPLL_COMPILE_SLOTS" : "auto", cfg.detectedCpus);
+      if (cfg.requested > 0 && cfg.requested > cfg.slots) {
+        log("KernelCompiler: using %u parallel compile slots (-parallel %u clamped to detected %u CPUs)\n",
+            cfg.slots, cfg.requested, cfg.detectedCpus);
+      } else {
+        log("KernelCompiler: using %u parallel compile slots (%s, detected %u CPUs)\n",
+            cfg.slots, cfg.requested > 0 ? "-parallel" : "auto", cfg.detectedCpus);
+      }
     });
   }
   checkStopRequested();
@@ -1178,10 +1272,8 @@ std::future<KernelHolder> KernelCompiler::load(const string& fileName, const str
   return async(std::launch::async, [this, fileName, kernelName, args, link] {
     checkStopRequested();
     slots.acquire();
-    struct Release { 
-      std::counting_semaphore<MAX_COMPILE_SLOTS>& s; 
-      ~Release() { s.release(); } 
-    } release{slots};
+    struct Release { std::counting_semaphore<MAX_COMPILE_SLOTS>& s; ~Release() { s.release(); } } release{slots};
+    auto const crossProcessSlot = CrossProcessCompileSlot::acquire(cfg.slots);
     checkStopRequested();
     LogLinkScope const logScope{link};
     return loadAux(fileName, kernelName, args);

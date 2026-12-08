@@ -1719,7 +1719,7 @@ void Gpu::preloadPrp(PrpPreload mode) {
   bool const useGF31 = fft.NTT_GF31;
   bool const useGF61 = fft.NTT_GF61;
 
-  bool const needROE   = useFP && (mode != PrpPreload::Verify);
+  bool const needROE   = (mode != PrpPreload::Verify);
   bool const needCheck = (mode != PrpPreload::Tune);    // Run and Verify
   bool const needProof = (mode == PrpPreload::Verify);
 
@@ -4020,6 +4020,7 @@ Words addMod(const Words& a, const Words& b, u64 E) {
 // last one (or to s_0), and, as the PRP test's check, stops after 3 failures in a row or the same wrong residue twice.
 // If the first check can't run (e.g. the GCD kernels don't build on this GPU) the test goes on unchecked, with a warning.
 LLResult Gpu::isPrimeLL([[maybe_unused]] const Task& task, Gcd* gcd) {
+  preloadPrp(PrpPreload::Tune);
   assert(E == task.exponent);
   wantROE = 0;
 
