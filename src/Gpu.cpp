@@ -1538,6 +1538,16 @@ Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, boo
   // log2(N)/2 - 0.1; a model of the carry scheme (tools/fused_carry_model.py) is back to long carry's magnitudes by log2(N)/2 + 0.5.
   useLongCarry = useLongCarry || (bitsPerWord < std::max(10.0, 0.5 * log2(double(N)) + 0.5));
 
+#ifdef METAL_BACKEND
+  // carryFused hands carries from one threadgroup to the next, which needs a device-scope fence (atomic_thread_fence:
+  // MSL 3.2, macOS 15 on Apple silicon).  Without one the kernels are built with empty fences (metal_preprocess.cpp),
+  // so use long carry, whose separate kernels are ordered by Metal itself.
+  if (!useLongCarry && !metalHasDeviceFence(shared.context->deviceId())) {
+    log("Metal: no device-scope fence on this GPU/macOS (needs MSL 3.2, macOS 15 on Apple silicon); using long carry\n");
+    useLongCarry = true;
+  }
+#endif
+
   if (useLongCarry) { log("Using long carry!\n"); }
 
   if (fft.FFT_FP64 || fft.FFT_FP32) {
