@@ -1670,6 +1670,8 @@ bool clIsGraphSupported(cl_device_id dev) {
 
 int clGraphBeginRecording(cl_command_queue q) {
   ensureContextCurrent();
+  // THREAD_LOCAL is required so background KernelCompiler::load() threads can call
+  // cuModuleLoadData() concurrently without triggering CUDA_ERROR_STREAM_CAPTURE_ISOLATION.
   CUresult r = cuStreamBeginCapture(q->stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
   return clResult("clGraphBeginRecording", r);
 }

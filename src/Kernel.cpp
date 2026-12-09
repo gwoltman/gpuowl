@@ -22,40 +22,38 @@ Kernel::Kernel(string_view name, KernelCompiler* compiler, TimeInfo* timeInfo, Q
 
 Kernel::~Kernel() = default;
 
-void Kernel::startLoad(KernelCompiler* compiler) {
-  assert(!kernel);
-  assert(!pendingKernel.valid());
-  pendingKernel = compiler->load(fileName, nameInFile, defines);
-  deviceId = compiler->deviceId;
+void Kernel::startLoad(KernelCompiler* c) {
+  if (kernel || pendingKernel.valid()) { return; }
+  pendingKernel = c->load(fileName, nameInFile, defines);
+  deviceId = c->deviceId;
 }
 
 void Kernel::finishLoad() {
-  pendingKernel.wait();
+  if (kernel) { return; }
+  if (!pendingKernel.valid()) { startLoad(compiler); }
   kernel = pendingKernel.get();
-  assert(kernel);
+  if (!kernel) [[unlikely]] { throw std::runtime_error("OpenCL kernel "s + name + " not found"); }
   groupSize = getWorkGroupSize(kernel.get(), deviceId, name.c_str());
   assert(groupSize);
   assert(workSizeX % groupSize == 0);
   // The compiler may have produced code that cannot run as many threads as reqd_work_group_size asks for
   // (e.g. too many registers).  Say so here rather than fail with INVALID_WORK_GROUP_SIZE at the first launch.
-  if (int maxSize = getKernelMaxWorkGroupSize(kernel.get(), deviceId, name.c_str()); maxSize > 0 && u32(maxSize) < groupSize) {
+  if (int maxSize = getKernelMaxWorkGroupSize(kernel.get(), deviceId, name.c_str()); maxSize > 0 && u32(maxSize) < groupSize) [[unlikely]] {
     log("%s needs a workgroup of %u but the compiled kernel supports at most %d%s\n", name.c_str(), groupSize, maxSize,
         name.starts_with("kCarryFused") ? "; try a lower -use WMUL" : "");
     throw std::runtime_error("workgroup size too large for kernel "s + name);
   }
 
   for (auto [pos, arg] : pendingArgs) { setArgs(pos, arg); }
+  pendingArgs.clear();
+  pendingArgs.shrink_to_fit();
 }
 
 void Kernel::setKernelsToExecute(size_t nX, size_t nY) {  // The rare two-dimensional kernel execution
   if (nX == 0) return;  // Use the default work size set at object creation.
 
   // Make sure kernel is loaded so that we have the groupSize
-  if (!kernel) {
-    startLoad(compiler);
-    finishLoad();
-  }
-  if (!kernel) { throw std::runtime_error("OpenCL kernel "s + name + " not found"); }
+  if (!kernel) [[unlikely]] { finishLoad(); }
 
   // For 2D kernels, we only support groupSizeY of 1.  Setting workSizeY to more than one indicates a 2D kernel execution.
   workSizeX = nX * groupSize;

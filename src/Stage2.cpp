@@ -63,7 +63,7 @@ constexpr u32 EXTRA_BUFS = 3;             // big buffers besides the table:  A a
 constexpr u32 WORD_BUFS = 2;              // residue (word) buffers besides the Gpu's own:  acc and a scratch (C and the dup acc are in
                                           // the Gpu's bufData and bufCheck, which stage 2 does not otherwise use)
 constexpr size_t RESERVE_BYTES = Stage2::RESERVE_BYTES;     // kept back when the free memory is not known, and under a -maxAlloc cap
-constexpr size_t HEADROOM_BYTES = Stage2::HEADROOM_BYTES;   // kept back from the free memory
+[[maybe_unused]] constexpr size_t HEADROOM_BYTES = Stage2::HEADROOM_BYTES;   // kept back from the free memory
 // Buffers are counted at their size rounded up to this (GPU memory pages).  XTX, ROCm:  tables of 15 MiB buffers stopped holding their
 // values a little beyond what 16 MiB each would fill, and 41.25 MiB ones held up to 22.2 GiB:  consistent with 2 MiB pages, but also
 // with a fixed overhead of about 1 GiB beyond the headroom; not settled (stage2-design.md "Stage 2 v2")
@@ -595,6 +595,7 @@ Stage2::MulTime Stage2::timeMul(GpuCommon shared, u64 E, const FFTConfig& fft, c
   plan.M = pm1::stage2MaxM(plan.D, TABLE);
   for (u32 n = 1; plan.ns.size() < TABLE; n += 2) { if (std::gcd(n, plan.D) == 1) { plan.ns.push_back(n); } }
   Stage2Run s2{g, plan, x};
+  g.preloadStage2();
   // The memory test first, as in stage 2:  it fills the parts of the buffers that no transform writes, which the table check's sums
   // cover (fresh buffers can hold anything there:  XTX, 6431 timed after other FFTs, "table entry 0 differs between two transforms")
   if (s2.memoryTest() != TABLE || s2.buildTable() != TABLE) { return {std::numeric_limits<double>::infinity()}; }
@@ -975,6 +976,7 @@ Stage2Result Stage2::runOn(GpuCommon shared, u64 E, u64 B1, u64 B2, const vector
     log("EE stage 2: table buffer %u of %u is not usable: planning again with at most %" PRIu64 " table buffers\n", bad, nT, n);
     throw TableTooLarge{n};
   };
+  g.preloadStage2();
   if (u32 const bad = s2.memoryTest(); bad < nT) { shrink(bad); }
 
   P2State state = resume ? saved : P2State{.exponent = E, .k = plan.kBegin, .B1 = B1, .B2 = B2, .D = D, .M = M,

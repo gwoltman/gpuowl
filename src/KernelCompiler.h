@@ -11,6 +11,7 @@
 #include <future>
 #include <map>
 #include <set>
+#include <mutex>
 
 class Args;
 class Context;
@@ -33,13 +34,11 @@ class KernelCompiler {
                         // AMD_OCL_LINK_OPTIONS_APPEND has -save-temps, set by -v 10 or by the user): they are deleted after each compile.
   const bool asmDump;   // -v 10 or -v 11: pick up the compiler's assembly (AMD OpenCL). -v 10 reports only
                         // the "important" kernels (see isImportantKernel in KernelCompiler.cpp); -v 11 reports all of them.
-
-  std::vector<Program> clSources;
-  std::vector<const char*> clSourceNames;   // the names of clSources
-  std::vector<std::pair<std::string, std::string>> files;
+  bool gcdBundle;
+  mutable std::once_flag clSourcesOnce;
+  mutable std::vector<Program> clSources;
 
   u64 contextHash{};
-  std::map<std::string, u64> ownHash;   // the hash of each pm1*.cl file, which is not in contextHash
 
   // -v 10 assembly dump: some kernelNames (e.g. "carryFused", "carry") are compiled several times
   // under this same name with different defines (plain/-DROE=1/-DMUL3=1/...). The args of every
@@ -72,4 +71,8 @@ public:
   void declare(const string& kernelName, const string& args);
 
   [[nodiscard]] std::future<KernelHolder> load(const string& fileName, const string& kernelName, const string& args) const;
+
+  static void setParallel(unsigned n);
+private:
+  void ensureSourcesLoaded() const;
 };

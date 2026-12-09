@@ -772,8 +772,11 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
   initializer_list<string> const hostOnlyKeys = {"GRAPHS", "GRAPH_BATCH", "L1CUDA", "L2PERSIST", "L2PERSISTPCT", "SLEEP_WAIT",
                                                  "SMEM_SPILL", "PM1_JACOBI", "CERT_GEC", "LL_JACOBI", "TUNE_EXP", "BIGLIT",
                                                  "NONTEMPORAL", "PRPPM1", "PRPPM1_B1", "PRPPM1_B2"};
+  // MULTI_Q is applied per kernel (multiQDefine) to fftmiddlein.cl / fftmiddleout.cl,
+  // like register limits, so toggling it keeps all other kernels cache-hot.
   std::erase_if(config, [&](const auto& kv) {
-    return Args::isRegisterKey(kv.first) || Args::isRadixKey(kv.first) || isInList(kv.first, hostOnlyKeys);
+    return Args::isRegisterKey(kv.first) || Args::isRadixKey(kv.first) ||
+           kv.first == "MULTI_Q" || isInList(kv.first, hostOnlyKeys);
   });
   string defines = toDefine(config);
   if (doLog) { log("config: %s\n", defines.c_str()); }
@@ -1270,8 +1273,13 @@ string Gpu::amdRegisterOption([[maybe_unused]] enum WHICH_KERNEL which_kernel, i
   return (in_place && is_middle && vega) ? string("-DAMD_WAVES_PER_EU=2 ") : string("");
 }
 
-// Kernels are compiled one at a time, but OpenCL source files contain multiple kernels.  This routine set the #defines necessary so that only one kernel is compiled.
-// While not strictly necessary, startup speed will be a bit faster if we do less compilations.
+string Gpu::multiQDefine() const {
+  return multi_q ? " -DMULTI_Q=1" : "";
+}
+
+// Each kernel is compiled independently (in parallel on CUDA/Metal, serially on OpenCL), while the .cl source files
+// contain multiple kernels and transform variants.  This routine sets the per-kernel #defines so each compilation builds
+// only the variant it needs, reducing startup compile time, binary size, and parallel compiler memory usage.
 string Gpu::kernelDefines(enum WHICH_KERNEL_TYPE which_kernel) {
   string defines;
   // Determine the kernel specific #defines
@@ -1329,7 +1337,7 @@ Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, boo
 
 // MSPLIT:  the split middle kernels (the 64-bit type's) run MS = sqrt(MIDDLE) threads per point (see clDefines)
 #define MSPLIT_K (msplit ? (fft.shape.middle == 16 ? 4 : 3) : 1)
-  K(kfftMidIn,             "fftmiddlein.cl",  "fftMiddleIn",  hN / (BIG_H / SMALL_H) * (fft.FFT_FP64 ? MSPLIT_K : 1), kernelDefines(KFP) + numRegisters(MIDIN)),
+  K(kfftMidIn,             "fftmiddlein.cl",  "fftMiddleIn",  hN / (BIG_H / SMALL_H) * (fft.FFT_FP64 ? MSPLIT_K : 1), kernelDefines(KFP) + numRegisters(MIDIN) + multiQDefine()),
 // With PFA every row frequency has its own pair of self-paired tail lines, see tailSquareZero
 #define PFA_ROWS (fft.isPfa() ? fft.shape.pfaRadix() : 1u)
 // The FP side of a PFA hybrid pairs the tail rows k3 and R - k3 (see base.cl): tailSquareZero does 2 + (R - 1) / 2 workgroups, the
@@ -1368,10 +1376,10 @@ Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, boo
                                                !tail_single_wide ? hN / nH :                                           // Double-wide tailMul with one kernel
                                                !tail_single_kernel ? hN / nH / 2 - SMALL_H / nH * PFA_ROWS :                      // Single-wide tailMul with two kernels
                                                hN / nH / 2, kernelDefines(KFP) + "-DMUL_LOW=1"),                       // Single-wide tailMul with one kernel
-  K(kfftMidOut,            "fftmiddleout.cl", "fftMiddleOut", hN / (BIG_H / SMALL_H) * (fft.FFT_FP64 ? MSPLIT_K : 1), kernelDefines(KFP) + numRegisters(MIDOUT)),
+  K(kfftMidOut,            "fftmiddleout.cl", "fftMiddleOut", hN / (BIG_H / SMALL_H) * (fft.FFT_FP64 ? MSPLIT_K : 1), kernelDefines(KFP) + numRegisters(MIDOUT) + multiQDefine()),
   K(kfftW,                 "fftw.cl", "fftW", hN / nW, kernelDefines(KFP)),
 
-  K(kfftMidInGF31,         "fftmiddlein.cl",  "fftMiddleInGF31",  hN / (BIG_H / SMALL_H), kernelDefines(K31) + numRegisters(MIDIN31)),
+  K(kfftMidInGF31,         "fftmiddlein.cl",  "fftMiddleInGF31",  hN / (BIG_H / SMALL_H), kernelDefines(K31) + numRegisters(MIDIN31) + multiQDefine()),
   K(kfftHinGF31,           "ffthin.cl",  "fftHinGF31",  hN / nH, kernelDefines(K31)),
   K(ktailSquareZeroGF31,   "tailsquare.cl", "tailSquareZeroGF31", SMALL_H / nH * 2 * PFA_ROWS, kernelDefines(K31)),
   K(ktailSquareGF31,       "tailsquare.cl", "tailSquareGF31",
@@ -1397,10 +1405,10 @@ Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, boo
                                                !tail_single_wide ? hN / nH :                                           // Double-wide tailMul with one kernel
                                                !tail_single_kernel ? hN / nH / 2 - SMALL_H / nH * PFA_ROWS :                      // Single-wide tailMul with two kernels
                                                hN / nH / 2, kernelDefines(K31) + "-DMUL_LOW=1"),                       // Single-wide tailMul with one kernel
-  K(kfftMidOutGF31,        "fftmiddleout.cl", "fftMiddleOutGF31", hN / (BIG_H / SMALL_H), kernelDefines(K31) + numRegisters(MIDOUT31)),
+  K(kfftMidOutGF31,        "fftmiddleout.cl", "fftMiddleOutGF31", hN / (BIG_H / SMALL_H), kernelDefines(K31) + numRegisters(MIDOUT31) + multiQDefine()),
   K(kfftWGF31,             "fftw.cl", "fftWGF31", hN / nW, kernelDefines(K31)),
 
-  K(kfftMidInGF61,         "fftmiddlein.cl",  "fftMiddleInGF61",  hN / (BIG_H / SMALL_H) * MSPLIT_K, kernelDefines(K61) + numRegisters(MIDIN61)),
+  K(kfftMidInGF61,         "fftmiddlein.cl",  "fftMiddleInGF61",  hN / (BIG_H / SMALL_H) * MSPLIT_K, kernelDefines(K61) + numRegisters(MIDIN61) + multiQDefine()),
   K(kfftHinGF61,           "ffthin.cl",  "fftHinGF61",  hN / nH, kernelDefines(K61)),
   K(ktailSquareZeroGF61,   "tailsquare.cl", "tailSquareZeroGF61", SMALL_H / nH * 2 * PFA_ROWS, kernelDefines(K61)),
   K(ktailSquareGF61,       "tailsquare.cl", "tailSquareGF61",
@@ -1426,7 +1434,7 @@ Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, boo
                                                !tail_single_wide ? hN / nH :                                           // Double-wide tailMul with one kernel
                                                !tail_single_kernel ? hN / nH / 2 - SMALL_H / nH * PFA_ROWS :                      // Single-wide tailMul with two kernels
                                                hN / nH / 2, kernelDefines(K61) + "-DMUL_LOW=1"),                       // Single-wide tailMul with one kernel
-  K(kfftMidOutGF61,        "fftmiddleout.cl", "fftMiddleOutGF61", hN / (BIG_H / SMALL_H) * MSPLIT_K, kernelDefines(K61) + numRegisters(MIDOUT61)),
+  K(kfftMidOutGF61,        "fftmiddleout.cl", "fftMiddleOutGF61", hN / (BIG_H / SMALL_H) * MSPLIT_K, kernelDefines(K61) + numRegisters(MIDOUT61) + multiQDefine()),
   K(kfftWGF61,             "fftw.cl", "fftWGF61", hN / nW, kernelDefines(K61)),
 
   K(kfftP,                 "fftp.cl", "fftP", hN / nW, kernelDefines(KALL)),
@@ -1668,6 +1676,110 @@ Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, boo
 
   // Process the queue.  I don't know if this is really needed.
   queue.finish();
+}
+
+void Gpu::preloadStage2() {
+#if defined(CUDA_BACKEND) || defined(METAL_BACKEND)
+  if (args.parallel == 1) { return; }  // disabled (serial by default)
+  bool const useFP   = fft.FFT_FP64 || fft.FFT_FP32;
+  bool const useGF31 = fft.NTT_GF31;
+  bool const useGF61 = fft.NTT_GF61;
+
+  // Start sum64 first so Stage2Run::memoryTest() can begin on GPU in ~150ms,
+  // followed by the slowest compiles (LPT) across the remaining 7 slots.
+  sum64.startLoad();
+  kCarryFusedROE.startLoad();
+  kCarryFused.startLoad();
+  kfftP.startLoad();
+
+  auto preloadFamily = [](Kernel& delta, Kernel& mulLow, Kernel& sq,
+                          Kernel& w, Kernel& hin, Kernel& midIn, Kernel& midOut) {
+    delta.startLoad();
+    mulLow.startLoad();
+    sq.startLoad();
+    w.startLoad();
+    hin.startLoad();
+    midIn.startLoad();
+    midOut.startLoad();
+  };
+
+  if (useGF61) {
+    preloadFamily(ktailMulDeltaGF61, ktailMulLowGF61, ktailSquareGF61,
+                  kfftWGF61, kfftHinGF61, kfftMidInGF61, kfftMidOutGF61);
+  }
+  if (useGF31) {
+    preloadFamily(ktailMulDeltaGF31, ktailMulLowGF31, ktailSquareGF31,
+                  kfftWGF31, kfftHinGF31, kfftMidInGF31, kfftMidOutGF31);
+  }
+  if (useFP) {
+    preloadFamily(ktailMulDelta, ktailMulLow, ktailSquare,
+                  kfftW, kfftHin, kfftMidIn, kfftMidOut);
+  }
+
+  kCarryAROE.startLoad();
+  kCarryA.startLoad();
+  carryB.startLoad();
+  transpIn.startLoad();
+  transpOut.startLoad();
+#endif
+}
+
+void Gpu::preloadPrp(PrpPreload mode) {
+#if defined(CUDA_BACKEND) || defined(METAL_BACKEND)
+  if (args.parallel == 1) { return; }  // disabled (serial by default)
+  bool const useFP   = fft.FFT_FP64 || fft.FFT_FP32;
+  bool const useGF31 = fft.NTT_GF31;
+  bool const useGF61 = fft.NTT_GF61;
+
+  bool const needROE   = (mode != PrpPreload::Verify);
+  bool const needCheck = (mode != PrpPreload::Tune);    // Run and Verify
+  bool const needProof = (mode == PrpPreload::Verify);
+
+  kCarryFused.startLoad();
+  if (needROE) { kCarryFusedROE.startLoad(); }
+  kfftP.startLoad();
+
+  auto preloadFamily = [&](Kernel& sq, Kernel& mul, Kernel& mulLow,
+                            Kernel& w, Kernel& hin, Kernel& midIn, Kernel& midOut) {
+    sq.startLoad();
+    if (needCheck) { mul.startLoad(); }
+    if (needProof) {
+      mulLow.startLoad();
+      hin.startLoad();
+    }
+    w.startLoad();
+    midIn.startLoad();
+    midOut.startLoad();
+  };
+
+  if (useGF61) {
+    preloadFamily(ktailSquareGF61, ktailMulGF61, ktailMulLowGF61,
+                  kfftWGF61, kfftHinGF61, kfftMidInGF61, kfftMidOutGF61);
+  }
+  if (useGF31) {
+    preloadFamily(ktailSquareGF31, ktailMulGF31, ktailMulLowGF31,
+                  kfftWGF31, kfftHinGF31, kfftMidInGF31, kfftMidOutGF31);
+  }
+  if (useFP) {
+    preloadFamily(ktailSquare, ktailMul, ktailMulLow,
+                  kfftW, kfftHin, kfftMidIn, kfftMidOut);
+  }
+
+  kCarryA.startLoad();
+  if (needROE) { kCarryAROE.startLoad(); }
+  if (mode == PrpPreload::Run) { 
+    kCarryM.startLoad();
+    if (needROE) { kCarryMROE.startLoad(); }
+  }
+  carryB.startLoad();
+  transpIn.startLoad();
+  transpOut.startLoad();
+  if (needCheck) {
+    carryNorm.startLoad();
+    kernIsEqual.startLoad();
+    readResidue.startLoad();
+  }
+#endif
 }
 
 // Optionallly split some of the MiddleIn/Tail/MiddleOut kernels off of executing on the main queue to run on an auxiliary queue.
@@ -3315,6 +3427,7 @@ tuple<bool, u64, RoeInfo, RoeInfo> Gpu::measureROE(bool  /*quick*/) {
 }
 
 double Gpu::timePRP(int quick) {        // Quick varies from 1 (slowest, longest) to 10 (quickest, shortest)
+  preloadPrp(PrpPreload::Tune);
   u32 blockSize{}, iters{}, warmup{};
   u32 const graphBatch = std::clamp(args.value("GRAPH_BATCH", 1), 1, 256);
 
@@ -3456,6 +3569,7 @@ u64 nextPrpFault(u64 k) {
 #endif
 
 PRPResult Gpu::isPrimePRP([[maybe_unused]] const Task& task, const Pm1Report& pm1Report) {
+  preloadPrp(PrpPreload::Run);
   assert(E == task.exponent);
   auto pm1FactorResult = [] { PRPResult r{}; r.pm1Factor = true; return r; };
 
@@ -3918,6 +4032,7 @@ Words addMod(const Words& a, const Words& b, u64 E) {
 // last one (or to s_0), and, as the PRP test's check, stops after 3 failures in a row or the same wrong residue twice.
 // If the first check can't run (e.g. the GCD kernels don't build on this GPU) the test goes on unchecked, with a warning.
 LLResult Gpu::isPrimeLL([[maybe_unused]] const Task& task, Gcd* gcd) {
+  preloadPrp(PrpPreload::Tune);
   assert(E == task.exponent);
   wantROE = 0;
 

@@ -501,6 +501,7 @@ P-1 inside PRP tests: a PRP line whose tests-saved field is above 0
 -noclean           : do not delete data after the test is complete.
 -cache             : use binary kernel cache; useful with repeated use of
                      -roeTune and -tune
+-parallel <N|auto>      : number of parallel kernel compiles on CUDA/Metal (default: 1, disabled; auto = 8, capped at 32)
 -roe               : measure the Round-Off Error (Z) for more iterations (slow)
 -time              : collect and print a per-kernel GPU timing profile
 -log <N>           : log progress and checkpoint every <N> iterations (positive multiple of 1000; default 20000)
@@ -875,6 +876,22 @@ void Args::parse(const string& line) {
       useCache = true;
     } else if (key == "-progress") {
       progress = true;
+    } else if (key == "-parallel") {
+      if (s.empty()) {
+        log("-parallel expects a positive integer or 'auto'\n");
+        throw "args";
+      }
+      if (s == "auto") {
+        parallel = 8;
+      } else {
+        unsigned n = 0;
+        auto const [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), n);
+        if (ec != std::errc{} || ptr != s.data() + s.size() || n == 0) {
+          log("Invalid -parallel '%s' (must be a positive integer or 'auto')\n", s.c_str());
+          throw "args";
+        }
+        parallel = n;
+      }
     } else if (key == "-noclean") {
       clean = false;
     } else if (key == "-proof") {

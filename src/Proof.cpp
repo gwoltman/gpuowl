@@ -86,7 +86,7 @@ for (u32 i = 0; i < power; ++i) { middles.push_back(fi.readBytesLE(nBytes)); }
 bool Proof::verify(Gpu *gpu, const vector<u64>& hashes) const {
   // log("B         %016" PRIx64 "\n", res64(B));
   // for (u32 i = 0; i < middles.size(); ++i) { log("Middle[%u] %016" PRIx64 "\n", i, res64(middles[i])); }
-
+  gpu->preloadPrp(Gpu::PrpPreload::Verify);
   u32 const power = u32(middles.size());
   assert(power > 0);
 

@@ -125,6 +125,9 @@ public:
   u64 backAfterK = 0;      // PRP on a retry FFT (Task::execute):  stop with PrpPastFailPoint at the first passed check at or after it
   u32 nErrorsBefore = 0;   // PRP:  the Gerbicz errors on the FFTs before this one (the savefile may hold fewer)
   Args args;     // This Gpu's own copy: the shared args plus the FFT's tune.txt settings (see withFftUses)
+  void preloadStage2();
+  enum class PrpPreload { Tune, Run, Verify };
+  void preloadPrp(PrpPreload mode = PrpPreload::Tune);
 
 private:
   std::unique_ptr<Saver<PRPState>> saver;
@@ -150,6 +153,7 @@ private:
   vector<Queue> zeroQueues;
   Queue copyQueue;        // Reads the check buffer at a log while the squarings go on (see startStageRead)
   Queue* zeroQueueFor(const Queue* q);
+  u32 multi_q = 0;        // MULTI_Q as adjusted for this FFT and device; declared before compiler (set by clDefines, read by Kernel inits)
   KernelCompiler compiler;
 
   /* Kernels for FFT_FP64 or FFT_FP32 */
@@ -232,7 +236,6 @@ private:
   u32 wmul;                             // Number of workgroups carryFused kernel should process ("width multiplier").
   u32 pad_size;                         // Pad size in bytes as specified on the command line or config.txt.  Maximum value is 512.
                                         // With INPLACE=3 the ROWPAD, BLKPAD and MIDPAD packed by IP3_PADS instead.
-  u32 multi_q;                          // MULTI_Q, L2_STRIPING and GRAPHS as adjusted for this FFT and device (see clDefines)
   u32 l2_striping;
   bool graphs;
   bool zero_q;          // TAIL_KERNELS 11 or 13: the tail*Zero kernels run in their own queue(s), see replay_one
@@ -468,6 +471,7 @@ private:
   string amdRegisterOption(enum WHICH_KERNEL which_kernel, int override_regs);
   enum WHICH_KERNEL_TYPE {KFP=0, K31=1, K61=2, KALL=3};
   string kernelDefines(enum WHICH_KERNEL_TYPE which_kernel);
+  string multiQDefine() const;
 };
 
 // Compute the size of an FFT/NTT data buffer depending on the FFT/NTT float/prime.  Size is returned in units of sizeof(double).

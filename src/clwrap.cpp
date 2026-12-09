@@ -404,8 +404,8 @@ void release(cl_kernel k)        { releaseCheck(clReleaseKernel(k), "clReleaseKe
 void release(cl_event event)     { releaseCheck(clReleaseEvent(event), "clReleaseEvent"); }
 void release(cl_graph graph)     { releaseCheck(clReleaseGraph(graph), "clReleaseGraph"); }
 
-Program loadSource(cl_context context, const string &source) {
-  const char *ptr = source.c_str();
+Program loadSource(cl_context context, string_view source) {
+  const char *ptr = source.data();
   size_t const size = source.size();
   int err = 0;
   cl_program program = clCreateProgramWithSource(context, 1, &ptr, &size, &err);
@@ -463,24 +463,29 @@ string getBuildLog(cl_program program, cl_device_id deviceId) {
   return {};
 }
 
-Program loadBinary(cl_context context, cl_device_id id, string_view fileName) {
+Program loadBinary(cl_context context, cl_device_id id, string_view fileName, string* outBytes) {
   File f = File::openRead(fileName);
-  if (!f) { return {}; }
-  return loadBinaryBytes(context, id, f.readAll(), fileName);
+  if (!f) [[unlikely]] { return {}; }
+  string bytes = f.readAll();
+  Program prog = loadBinaryBytes(context, id, bytes, fileName);
+  if (prog && outBytes) { *outBytes = std::move(bytes); }
+  return prog;
 }
 
-Program loadBinaryBytes(cl_context context, cl_device_id id, const string& bytes, string_view fileName) {
-  size_t const size = bytes.size();
-  const auto *ptr = reinterpret_cast<const unsigned char *>(bytes.c_str());
+Program loadBinaryBytes(cl_context context, cl_device_id id, string_view bytes, string_view fileName) {
+  if (bytes.empty()) [[unlikely]] { return {}; }
+  auto const raw = std::as_bytes(std::span<const char>{bytes});
+  size_t const size = raw.size();
+  auto const *ptr = reinterpret_cast<const unsigned char *>(raw.data());
   int err = 0;
   cl_program program = clCreateProgramWithBinary(context, 1, &id, &size, &ptr, nullptr, &err);
-  if (err) {
-    log("Load binary %s : %s\n", string(fileName).c_str(), errMes(err).c_str());
+  if (err != CL_SUCCESS) [[unlikely]] {
+    log("Load binary %.*s : %s\n", int(fileName.size()), fileName.data(), errMes(err).c_str());
     return {};
   }
   Program holder{program};
-  if ((err = clBuildProgram(program, 1, &id, nullptr, nullptr, nullptr))) {
-    log("Build binary %s : %s\n", string(fileName).c_str(), errMes(err).c_str());
+  if ((err = clBuildProgram(program, 1, &id, nullptr, nullptr, nullptr)) != CL_SUCCESS) [[unlikely]] {
+    log("Build binary %.*s : %s\n", int(fileName.size()), fileName.data(), errMes(err).c_str());
     return {};
   }
   return holder;
@@ -489,26 +494,47 @@ Program loadBinaryBytes(cl_context context, cl_device_id id, const string& bytes
 string getBinary(cl_program program) {
   size_t size = 0;
   CHECK1(clGetProgramInfo(program, CL_PROGRAM_BINARY_SIZES, sizeof(size), &size, nullptr));
-  auto buf = make_unique<char[]>(size + 1);
-  char  const*ptr = buf.get();
-  CHECK1(clGetProgramInfo(program, CL_PROGRAM_BINARIES, sizeof(&buf), &ptr, nullptr));
-  return {buf.get(), size};
+  if (size == 0) [[unlikely]] { return {}; }
+  string buf(size, '\0');
+  char *ptr = buf.data();
+  CHECK1(clGetProgramInfo(program, CL_PROGRAM_BINARIES, sizeof(ptr), &ptr, nullptr));
+  return buf;
 }
 
-void saveBinary(cl_program program, string_view fileName) {
+void saveBinaryBytes(const string& bytes, string_view fileName) {
+  if (bytes.empty()) [[unlikely]] { return; }
   // Write under a unique name in the same directory, then rename into place: another process (or worker)
   // loading this kernel must never see a half-written binary, which some drivers crash on instead of rejecting.
-  u64 const salt = random_device{}() ^ chrono::steady_clock::now().time_since_epoch().count();
-  fs::path const tmp = string(fileName) + '-' + to_string(salt) + ".tmp";
-  File::openWrite(tmp).write(getBinary(program));
+  u64 const salt = random_device{}() ^ static_cast<u64>(chrono::steady_clock::now().time_since_epoch().count());
+  char saltBuf[32];
+  auto const [saltEnd, saltEc] = std::to_chars(saltBuf, saltBuf + sizeof(saltBuf), salt);
+  string_view const saltSv(saltBuf, saltEc == std::errc{} ? static_cast<size_t>(saltEnd - saltBuf) : 0);
+
+  string tmpName;
+  tmpName.reserve(fileName.size() + 1 + saltSv.size() + 4);
+  tmpName.append(fileName);
+  tmpName.push_back('-');
+  tmpName.append(saltSv);
+  tmpName.append(".tmp");
+
+  fs::path const tmp{std::move(tmpName)};
+  if (fs::path const parent = tmp.parent_path(); !parent.empty()) {
+    error_code ec;
+    fs::create_directories(parent, ec);
+  }
+  File::openWrite(tmp).write(bytes);
   try {
     fancyRename(tmp, fileName);
   } catch (const fs::filesystem_error& e) {
     // e.g. on Windows the target is open in another process; the cache is only an optimization.
-    log("Can't save binary %s : %s\n", string(fileName).c_str(), e.what());
+    log("Can't save binary %.*s : %s\n", int(fileName.size()), fileName.data(), e.what());
     error_code ec;
     fs::remove(tmp, ec);
   }
+}
+
+void saveBinary(cl_program program, string_view fileName) {
+  saveBinaryBytes(getBinary(program), fileName);
 }
 
 cl_kernel loadKernel(cl_program program, const char *name) {
