@@ -937,9 +937,8 @@ GF31 OVERLOAD CALOAD(TrigGF31 mem) {
 #define FFTSTORE   STORE
 #endif
 
-// Routine for loading read-only FFT data that is read once per use while other data is re-used (P-1 stage 2's table operand), and
-// routine for loading carryShuttle data.  CarryFused writes the carryShuttle once, and reads it once.  The data is never used again.
-// If possible, data should not be written to L1 cache and not written to memory after it is read.  Both use the CSLOAD digit of LOADS.
+// Routine for loading read-only FFT data that is read once per use (tailMul multipliers and P-1 stage 2's table operands).
+// For now, this is not -tune'd.  These loads ought to behave identically to use once carry shuttle loads, thus the use of CSLOAD_TYPE below.
 
 #if CSLOAD_TYPE == 1
 #define FFT_RO_LOAD    NTLOAD
@@ -954,7 +953,23 @@ GF31 OVERLOAD CALOAD(TrigGF31 mem) {
 #else
 #define FFT_RO_LOAD    LOAD
 #endif
-#define CSLOAD    FFT_RO_LOAD     // carryfused.cl may redefine CSLOAD (atomic loads); FFT_RO_LOAD stays as above
+
+// Routines for loading and storing carryShuttle data.  CarryFused writes the carryShuttle once, and reads it once.  The data is never used again.
+// If possible, data should not be written to L1 cache and not written to memory after it is read.
+
+#if CSLOAD_TYPE == 1
+#define CSLOAD    NTLOAD
+#elif CSLOAD_TYPE == 2
+#define CSLOAD    L2LOAD
+#elif CSLOAD_TYPE == 3
+#define CSLOAD    EFLOAD
+#elif CSLOAD_TYPE == 4
+#define CSLOAD    LULOAD
+#elif CSLOAD_TYPE == 5
+#define CSLOAD    NCLOAD
+#else
+#define CSLOAD    LOAD
+#endif
 
 #if CSSTORE_TYPE == 1
 #define CSSTORE   NTSTORE
