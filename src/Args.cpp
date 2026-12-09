@@ -501,7 +501,7 @@ P-1 inside PRP tests: a PRP line whose tests-saved field is above 0
 -noclean           : do not delete data after the test is complete.
 -cache             : use binary kernel cache; useful with repeated use of
                      -roeTune and -tune
--parallel <N|auto>      : number of parallel kernel compiles on CUDA/Metal (default: 1, disabled; auto = up to 8, capped at detected CPUs)
+-parallel <N|auto>      : number of parallel kernel compiles on CUDA/Metal (default: 1, disabled; auto = 8, capped at 32)
 -roe               : measure the Round-Off Error (Z) for more iterations (slow)
 -time              : collect and print a per-kernel GPU timing profile
 -log <N>           : log progress and checkpoint every <N> iterations (positive multiple of 1000; default 20000)

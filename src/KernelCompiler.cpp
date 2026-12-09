@@ -923,7 +923,7 @@ void KernelCompiler::declare(const string& kernelName, const string& args) { dec
 
 namespace {
   constexpr unsigned DEFAULT_MAX_COMPILE_SLOTS = 8;
-  constexpr unsigned MAX_COMPILE_SLOTS = 64;
+  constexpr unsigned MAX_COMPILE_SLOTS = 32; // max 32 slots to avoid overwhelming the system
   
   unsigned gRequestedCompileSlots = 1;  // 0 = auto; default 1 = disabled (serial), set by KernelCompiler::setParallel() before first load()
   
