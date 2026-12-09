@@ -254,6 +254,15 @@ static void testInline() {
   check(!(chooseBounds(206448349, 79, 1.02, 300, Stage1Model{inlineBuffers(INLINE_MIN_L) - 1, 1e6}).savings > 0),
         "inline without buffers: no saving");
 
+  // The stage 2 cost by FFT type:  a cheaper stage 2 deepens B2, and the default (0) is the figure of an FFT type that has not been measured
+  {
+    Bounds const dflt = chooseBounds(150000000, 76, 1.0, 150);
+    check(chooseBounds(150000000, 76, 1.0, 150, Stage1Model{.stage2PerMul = stage2PerMul(1000)}).B2 == dflt.B2, "an unmeasured FFT type has the default ratio");
+    check(chooseBounds(150000000, 76, 1.0, 150, Stage1Model{.stage2PerMul = 1.0}).B2 > dflt.B2, "a cheaper stage 2 gives a larger B2");
+    check(chooseBounds(150000000, 76, 1.0, 150, Stage1Model{.stage2PerMul = 1.6}).B2 < dflt.B2, "a dearer stage 2 gives a smaller B2");
+    for (u32 t : {0u, 1u, 2u, 3u, 4u, 51u}) { check(stage2PerMul(t) > 1.0 && stage2PerMul(t) < 1.6, "the stage 2 ratio of every measured FFT type is plausible"); }
+  }
+
   // Cheaper stage 1:  a larger B1 (and chance) than the stand-alone bounds, at the same tests saved and stage 2 memory
   struct C { u64 p; double tf, ts; u64 maxR, bufs; } cs[] = {{206448349, 79, 1.02, 300, 400}, {206448349, 79, 2, 300, 400},
                                                             {110000017, 77, 1.02, 480, 600}, {41000017, 74, 1.02, 1300, 2000},

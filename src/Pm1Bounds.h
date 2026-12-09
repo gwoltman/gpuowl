@@ -33,8 +33,14 @@ InlineStage1 inlineStage1(double bits, double iters, double checkStep, u64 maxBu
 
 // How stage 1 is run, for its cost in the bounds:  on its own (maxBufs = 0), or inside a PRP test with room for maxBufs residue buffers
 // and that test's verified-check interval checkStep.  Inside a PRP test, a factor also comes after the PRP has done the iterations of
-// stage 1, so those are not saved.
-struct Stage1Model { u64 maxBufs{}; double checkStep{}; };
+// stage 1, so those are not saved.  stage2PerMul is the cost of one stage 2 multiplication in PRP iterations of the FFT that runs it
+// (stage2PerMul(fftType)):  0 for the default, which is for an FFT type that has not been measured.
+struct Stage1Model { u64 maxBufs{}; double checkStep{}; double stage2PerMul{}; };
+
+// The cost of one stage 2 multiplication (tailMulDelta) in PRP iterations on the same FFT, by FFT type (FFTConfig's fft_type).  It varies
+// with the type, 1.2 to 1.3, more than with the FFT size or the GPU:  the lowest of the GPUs measured, so that a GPU on which stage 2
+// is cheaper than that gets deeper bounds than it needs rather than the other way round, and the bounds lean to a factor.
+double stage2PerMul(u32 fftType);
 
 // Costs, in PRP iterations of the exponent:  stage 1 (on its own, one iteration per bit of its exponent, plus the Gerbicz check;  inside
 // a PRP test, inlineStage1) and one GCD

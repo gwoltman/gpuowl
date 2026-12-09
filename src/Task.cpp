@@ -251,10 +251,11 @@ bool pfactorBounds(Task& task, GpuCommon shared, const Gpu& gpu) {
   }
   u64 const maxR = Stage2::tableCapacity(shared, gpu, E);
   bool const haveB1 = !saved.data.empty() && saved.B1;
-  pm1::Bounds const b = haveB1 ? pm1::chooseB2(E, task.tfBits, task.testsSaved, saved.B1, maxR)
-                               : pm1::chooseBounds(E, task.tfBits, task.testsSaved, maxR);
+  pm1::Stage1Model const model{.stage2PerMul = pm1::stage2PerMul(gpu.getFFTType())};
+  pm1::Bounds const b = haveB1 ? pm1::chooseB2(E, task.tfBits, task.testsSaved, saved.B1, maxR, model)
+                               : pm1::chooseBounds(E, task.tfBits, task.testsSaved, maxR, model);
   constexpr u64 maxTable = 1u << 16;      // "stage 2's largest table":  as many entries as P-1 bounds can use
-  if (!haveB1 && b.savings <= 0 && (maxR >= maxTable || pm1::chooseBounds(E, task.tfBits, task.testsSaved, maxTable).savings <= 0)) {
+  if (!haveB1 && b.savings <= 0 && (maxR >= maxTable || pm1::chooseBounds(E, task.tfBits, task.testsSaved, maxTable, model).savings <= 0)) {
     log("P-1 is not worth its cost for %" PRIu64 " (no factor below 2^%g, %g tests saved): nothing to do\n", E, task.tfBits,
         task.testsSaved);
     return false;
@@ -351,7 +352,7 @@ void prpPm1Bounds(Task& task, GpuCommon shared, const Gpu& gpu) {
     return;
   }
   u64 const maxR = Stage2::tableCapacity(shared, gpu, E);
-  pm1::Stage1Model const model{.maxBufs = mem.maxBufs, .checkStep = double(Pm1Prp::checkStep(gpu))};
+  pm1::Stage1Model const model{.maxBufs = mem.maxBufs, .checkStep = double(Pm1Prp::checkStep(gpu)), .stage2PerMul = pm1::stage2PerMul(gpu.getFFTType())};
   double const ts = args.pm1TestsSaved;
   pm1::Bounds const b = pm1::chooseBounds(E, task.tfBits, ts, maxR, model);
   if (b.savings <= 0) {
