@@ -15,11 +15,14 @@
 #include "base.cl"
 #include "math.cl"
 
+// b is read once per multiplication, while a (A_k) and the accumulator are reused for a whole block of items, so it is loaded with FFT_RO_LOAD
+// (base.cl) and does not evict them from the cache.
+
 // p -= b's part of the type of p, read as read() reads (middle.cl).  Without a lane argument the lane is get_local_id(0).
 #if FFT_FP64
 void OVERLOAD readSubLow(u32 WG_SZ, u32 N, T2 *u, CP(T2) b, u32 base, u32 lane) {
   b += base + lane;
-  for (u32 i = 0; i < N; ++i) { u[i] = u[i] - FFTLOAD(&b[i * WG_SZ]); }
+  for (u32 i = 0; i < N; ++i) { u[i] = u[i] - FFT_RO_LOAD(&b[i * WG_SZ]); }
 }
 void OVERLOAD readSubLow(u32 WG_SZ, u32 N, T2 *u, CP(T2) b, u32 base) { readSubLow(WG_SZ, N, u, b, base, get_local_id(0)); }
 #endif
@@ -27,7 +30,7 @@ void OVERLOAD readSubLow(u32 WG_SZ, u32 N, T2 *u, CP(T2) b, u32 base) { readSubL
 #if FFT_FP32
 void OVERLOAD readSubLow(u32 WG_SZ, u32 N, F2 *u, CP(T2) b, u32 base, u32 lane) {
   CP(F2) b32 = (CP(F2)) b + base + lane;
-  for (u32 i = 0; i < N; ++i) { u[i] = u[i] - FFTLOAD(&b32[i * WG_SZ]); }
+  for (u32 i = 0; i < N; ++i) { u[i] = u[i] - FFT_RO_LOAD(&b32[i * WG_SZ]); }
 }
 void OVERLOAD readSubLow(u32 WG_SZ, u32 N, F2 *u, CP(T2) b, u32 base) { readSubLow(WG_SZ, N, u, b, base, get_local_id(0)); }
 #endif
@@ -35,7 +38,7 @@ void OVERLOAD readSubLow(u32 WG_SZ, u32 N, F2 *u, CP(T2) b, u32 base) { readSubL
 #if NTT_GF31
 void OVERLOAD readSubLow(u32 WG_SZ, u32 N, GF31 *u, CP(T2) b, u32 base, u32 lane) {
   CP(GF31) b31 = (CP(GF31)) (b + DISTGF31) + base + lane;
-  for (u32 i = 0; i < N; ++i) { u[i] = sub(u[i], FFTLOAD(&b31[i * WG_SZ])); }
+  for (u32 i = 0; i < N; ++i) { u[i] = sub(u[i], FFT_RO_LOAD(&b31[i * WG_SZ])); }
 }
 void OVERLOAD readSubLow(u32 WG_SZ, u32 N, GF31 *u, CP(T2) b, u32 base) { readSubLow(WG_SZ, N, u, b, base, get_local_id(0)); }
 #endif
@@ -43,7 +46,7 @@ void OVERLOAD readSubLow(u32 WG_SZ, u32 N, GF31 *u, CP(T2) b, u32 base) { readSu
 #if NTT_GF61
 void OVERLOAD readSubLow(u32 WG_SZ, u32 N, GF61 *u, CP(T2) b, u32 base, u32 lane) {
   CP(GF61) b61 = (CP(GF61)) (b + DISTGF61) + base + lane;
-  for (u32 i = 0; i < N; ++i) { u[i] = sub(u[i], FFTLOAD(&b61[i * WG_SZ])); }
+  for (u32 i = 0; i < N; ++i) { u[i] = sub(u[i], FFT_RO_LOAD(&b61[i * WG_SZ])); }
 }
 void OVERLOAD readSubLow(u32 WG_SZ, u32 N, GF61 *u, CP(T2) b, u32 base) { readSubLow(WG_SZ, N, u, b, base, get_local_id(0)); }
 #endif
