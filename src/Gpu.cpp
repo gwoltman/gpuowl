@@ -1680,6 +1680,7 @@ Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, boo
 
 void Gpu::preloadStage2() {
 #if defined(CUDA_BACKEND) || defined(METAL_BACKEND)
+  if (args.parallel == 1) { return; }  // disabled (serial by default)
   bool const useFP   = fft.FFT_FP64 || fft.FFT_FP32;
   bool const useGF31 = fft.NTT_GF31;
   bool const useGF61 = fft.NTT_GF61;
@@ -1725,6 +1726,7 @@ void Gpu::preloadStage2() {
 
 void Gpu::preloadPrp(PrpPreload mode) {
 #if defined(CUDA_BACKEND) || defined(METAL_BACKEND)
+  if (args.parallel == 1) { return; }  // disabled (serial by default)
   bool const useFP   = fft.FFT_FP64 || fft.FFT_FP32;
   bool const useGF31 = fft.NTT_GF31;
   bool const useGF61 = fft.NTT_GF61;

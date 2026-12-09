@@ -925,7 +925,7 @@ namespace {
   constexpr unsigned DEFAULT_MAX_COMPILE_SLOTS = 8;
   constexpr unsigned MAX_COMPILE_SLOTS = 64;
   
-  unsigned gRequestedCompileSlots = 0;  // 0 = auto; set by KernelCompiler::setParallel() before first load()
+  unsigned gRequestedCompileSlots = 1;  // 0 = auto; default 1 = disabled (serial), set by KernelCompiler::setParallel() before first load()
   
   #ifdef __linux__
   bool hasExactToken(std::string_view list, std::string_view target, char sep) {
