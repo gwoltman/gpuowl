@@ -73,7 +73,8 @@ public:
   // writes the accumulator savefile; when stage 1 is complete, its GCD and result.  RELOAD:  the accumulator check failed.
   // FACTOR:  the result line is written and the PRP must stop.
   Outcome verified(u64 k, u64 prp64);
-  // After the PRP savefile of that check is queued:  stage 2 when it is due (it may throw "stop requested").
+  // After the PRP savefile of that check is queued:  stage 2 when it is due (it may throw "stop requested").  Stage 2 runs on the PRP
+  // test's Gpu and overwrites its state:  RELOAD after it (whether it ran, declined or failed), unless it found a factor.
   Outcome afterSave();
 
   [[nodiscard]] bool foundFactor() const { return factor; }

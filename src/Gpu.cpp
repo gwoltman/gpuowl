@@ -3468,6 +3468,9 @@ PRPResult Gpu::isPrimePRP([[maybe_unused]] const Task& task, const Pm1Report& pm
   Timer elapsedTimer;
 
   u32 nErrors = nErrorsBefore;
+  // Where -iters counts from:  the first iteration of this process.  Kept across the reload after a P-1 stage 2 (which used this Gpu's
+  // buffers; the PRP goes on from the same iteration), not across the reload after an error.
+  u64 itersFrom = u64(-1);
   int nSeqErrors = 0;
   u64 lastFailedRes64 = 0;
   u32 const logStep = args.logStep;
@@ -3588,6 +3591,8 @@ PRPResult Gpu::isPrimePRP([[maybe_unused]] const Task& task, const Pm1Report& pm
   assert(checkStep % blockSize == 0);
 
   const u64 startK = k;
+  u64 const itersK = itersFrom != u64(-1) ? itersFrom : startK;
+  itersFrom = u64(-1);
   u32 const graphBatch = std::clamp(args.value("GRAPH_BATCH", 1), 1, 256);
 
   // The first check comes early, at 2 blocks; the P-1 inside the PRP also wants one when its last step is done
@@ -3606,7 +3611,7 @@ PRPResult Gpu::isPrimePRP([[maybe_unused]] const Task& task, const Pm1Report& pm
     // to GRAPH_BATCH, GRAPH_BATCH / 2, ... squarings.
     u64 boundary = std::min({roundUp(k + 1, blockSize), eventK, kEnd});     // eventK: the proof residue, and the P-1 steps (Pm1Prp)
     if (extraCheckK > k) { boundary = std::min(boundary, extraCheckK); }
-    if (args.iters) { boundary = std::min(boundary, startK + args.iters); }
+    if (args.iters) { boundary = std::min(boundary, itersK + args.iters); }
 #ifdef PRPLL_PRP_FAULTS
     boundary = std::min(boundary, nextPrpFault(k));
 #endif
@@ -3630,7 +3635,7 @@ PRPResult Gpu::isPrimePRP([[maybe_unused]] const Task& task, const Pm1Report& pm
 
     ++k; // !! early inc
 
-    bool const doStop = (k % blockSize == 0) && (Signal::stopRequested() || (args.iters && k - startK >= args.iters));
+    bool const doStop = (k % blockSize == 0) && (Signal::stopRequested() || (args.iters && k - itersK >= args.iters));
     bool const doCheck = doStop || (k % checkStep == 0) || (k >= kEndEnd) || (k == extraCheckK);
     bool const doLog = k % logStep == 0;
 #ifdef PRPLL_PRP_FAULTS
@@ -3766,7 +3771,14 @@ PRPResult Gpu::isPrimePRP([[maybe_unused]] const Task& task, const Pm1Report& pm
 
         doBigLog(k, res, ok, secsPerIt, kEndEnd, nErrors);
 
-        if (pm1 && pm1->afterSave() == Pm1Prp::FACTOR) { return pm1FactorResult(); }
+        if (pm1) {
+          Pm1Prp::Outcome const outcome = pm1->afterSave();
+          if (outcome == Pm1Prp::FACTOR) { return pm1FactorResult(); }
+          if (outcome == Pm1Prp::RELOAD) {      // after stage 2, which ran on this Gpu
+            itersFrom = itersK;
+            goto reload;
+          }
+        }
 
         if (k >= kEndEnd) {
           // The test is complete; nothing after this point may lose the result.  Make sure the final proof residue,

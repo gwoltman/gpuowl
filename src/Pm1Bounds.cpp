@@ -224,7 +224,7 @@ constexpr double STAGE2_PER_MUL = 1.15;
 // Stage2.cpp, in stage 2 multiplications (the accumulator multiplication by A_k - B_n is 1), XTX at p = 41M on 1:1K:2:256 (180 us per
 // multiplication; stage2-design.md "Stage 2 v2"):
 // - a k step:  A_{k+1} (straight to Low) and C_{k+1} (back to the fftMidIn state), both from C_k's fftMidIn state, with the block's
-//   carryFused chain kept in transform form across it:  373 us = 2.0 (Stage2::timeMul with 1, 2, 16 and 120 multiplications per k, 2
+//   carryFused chain kept in transform form across it:  373 us = 2.0 (stage 2 timings with 1, 2, 16 and 120 multiplications per k, 2
 //   rounds:  a linear fit; with C in words and the chain ending in words each k (83ab8d1e) 477 us = 2.6, b3807834's step 3.4);
 // - the table build:  0.464 ms per odd n = 2.5 at D = 630 (fit of the build times of 4 tables of 91 to 1000 entries, M = 400 to 4374;
 //   83ab8d1e's build, with words, 0.607 ms = 3.3 = its 2.9 + 0.8 * 0.457 entries per odd n), split as an odd step = the same two
@@ -234,7 +234,6 @@ constexpr double K_STEP = 2.0;
 constexpr double TABLE_ODD = 2.0;
 constexpr double TABLE_ENTRY = 1.1;
 constexpr double SETUP = 400;
-constexpr double STAGE2_DUP = 1.0 / 128;   // Stage2:  one block in 128 is computed twice (one in 32 for its first ~2000 blocks)
 
 // The GPU GCD (Gcd.cpp, quadratic, 124 divsteps per launch), XTX:  1.26 s at 10M bits, 10.1 s at 41M, 51.2 s at 100M; PRP (default
 // FFT, -iters 20000) 69.0 us/iteration at 10M, 165.7 at 41M, 400-500 at 100M-136M:  18K, 61K and 102-128K iterations.  A fixed part
@@ -414,7 +413,7 @@ Stage2Choice stage2Estimate(u64 B1, u64 B2, u32 D, u32 M) {
   c.items = stage2Items(double(B1), double(B2), D, M);
   c.kSteps = double(B2 - B1) / D + 1;
   c.tableSteps = double((M + 1) / 2);
-  c.cost = (c.items + K_STEP * c.kSteps) * (1 + STAGE2_DUP) + TABLE_ODD * c.tableSteps + TABLE_ENTRY * c.tableSize + SETUP;
+  c.cost = c.items + K_STEP * c.kSteps + TABLE_ODD * c.tableSteps + TABLE_ENTRY * c.tableSize + SETUP;
   return c;
 }
 
@@ -428,7 +427,7 @@ Stage2Choice chooseStage2(u64 B1, u64 B2, u64 maxN, u32 onlyD) {
     if (!Mmax) { continue; }
     // A lower bound of any M's cost (every pair is one item for two primes, the k steps, the smallest table) against the best so far
     double const kSteps = double(B2 - B1) / D + 1;
-    if (best.D && (nPrimes / 2 + K_STEP * kSteps) * (1 + STAGE2_DUP) + TABLE_ODD * (D / 4) >= best.cost) { continue; }
+    if (best.D && nPrimes / 2 + K_STEP * kSteps + TABLE_ODD * (D / 4) >= best.cost) { continue; }
     // M from D/2 by steps of sqrt(2) up to the memory's M; no use beyond the range (a pair is at most B2 - B1 apart) or 2^24
     u32 const top = u32(std::min<u64>({Mmax, std::max<u64>(D / 2, (B2 - B1) / 2 + 1), u64(1) << 24}));
     for (double m = D / 2.0; ; m *= std::numbers::sqrt2) {

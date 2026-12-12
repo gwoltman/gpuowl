@@ -28,7 +28,7 @@ enum FFT_TYPES {FFT64=0, FFT3161=1, FFT3261=2, FFT61=3, FFT323161=4, FFT3231=50,
 
 class FFTShape {
 public:
-  // withFp32M31 adds the FFT3231 shapes (P-1:  pm1Ffts), which the PRP lists leave out
+  // withFp32M31 adds the FFT3231 shapes, which the PRP lists leave out
   static std::vector<FFTShape> allShapes(u32 from=0, u32 to = -1, bool withFp32M31 = false);
 
   static vector<FFTShape> multiSpec(const string& spec);
@@ -147,29 +147,22 @@ public:
   [[nodiscard]] bool isPfa() const { return shape.isPfa() || (variant_M(variant) == 1 && shape.hasPfa64()); }
 };
 
-// A P-1 FFT choice, its -use settings (from the -fft spec's or the chosen line's tune file) and where the choice came from
+// A P-1 FFT choice, its -use settings (from the FFT's tune.txt line) and where the choice came from
 struct Pm1Fft {
-  enum Source {SPEC, PM1_TUNED, TUNED, UNTUNED};
+  enum Source {SPEC, TUNED, UNTUNED};
   FFTConfig fft;
   vector<KeyVal> uses;
   Source source = UNTUNED;
 
-  [[nodiscard]] const char* sourceName() const {
-    return source == SPEC ? "-fft" : source == PM1_TUNED ? "tune-pm1.txt" : source == TUNED ? "tune.txt" : "untuned";
-  }
+  [[nodiscard]] const char* sourceName() const { return source == SPEC ? "-fft" : source == TUNED ? "tune.txt" : "untuned"; }
 };
 
-// The FFTs for P-1, in order of preference:  the one place that makes the P-1 choice (stage 1; stage 2 with its 0.5 bits per word of
-// margin, PM1_TUNE, see Stage2::chooseFFTs).  A type is used only if E plus the margin fits its limit, and it is not too large for E.
+// The FFTs for P-1 stage 1, in order of preference (stage 2 runs on stage 1's FFT, see Stage2::run).  A type is used only if E fits
+// its limit (times -od, as for PRP:  stage 1 is Gerbicz-checked), and it is not too large for E.
 // - An -fft spec:  its FFTs that fit, in the spec's order, and nothing else.  If none fits, one log line says why and it throws (the user
-//   may be testing that FFT:  P-1 never substitutes another one).  Stage 2 takes the settings of the FFT's tune-pm1.txt line if it has
-//   one, else those of its tune.txt line.
-// - Otherwise, for stage 2, the fastest fitting tune-pm1.txt line (-tune pm1:  timed stage 2 multiplications, any type); then the
-//   fastest fitting tune.txt line (PRP's tuned choice, any type); then the untuned candidates:  the smallest fitting shape of each
-//   type with an NTT and no FP64 (61, 3231, 3261, 3161, 323161), then the FP64 types (64, 6431).  Stage 2 ranks the untuned candidates
-//   by a quick timing of each (Stage2::run).  M31 and FP32 alone are not offered (stage 2 does not support them).  Untuned stage 1 takes
-//   PRP's untuned list (FFTConfig::untunedFits) instead:  it is Gerbicz-checked as PRP is.
-vector<Pm1Fft> pm1Ffts(const Args& args, u64 E, bool stage2 = false);
+//   may be testing that FFT:  P-1 never substitutes another one).
+// - Otherwise the fastest fitting tune.txt line (PRP's tuned choice), then PRP's untuned list (FFTConfig::untunedFits).
+vector<Pm1Fft> pm1Ffts(const Args& args, u64 E);
 
 // The FFT to retry a PRP test of E on after a repeatable error on cur:  the next tune.txt entry after cur's that handles E with a larger
 // max exponent (the entries are in order of cost:  the next is the more accurate), else the best guess, the smallest FFT of cur's type

@@ -88,8 +88,8 @@ Stage 2 is the paired "n^2" form of the old gpuowl, with a larger table and prim
 **Costs**, in multiplications by A_k - B_n (XTX, 41M, measured):
 - one item: 1;
 - one k step: 2.0. A_{k+1} = C_k A_k goes straight to its transform, and C_{k+1} = C_k G back to the half-transformed state that both
-  products read, so C_k has no words. The accumulator's chain of multiplications stays in transform form across the k step, unless the
-  next block is duplicated or a checkpoint is due. (2.6 when C_k was kept in words and every block ended in words.)
+  products read, so C_k has no words. The accumulator's chain of multiplications stays in transform form across the k step, unless a
+  checkpoint is due. (2.6 when C_k was kept in words and every block ended in words.)
 - the table: about 2.5 per odd n < M at D = 630 (2.0 for the two multiplications, which are a k step's, and 1.1 per entry for its
   check transform and sums).
 
@@ -133,17 +133,16 @@ twice the range of n to build.
   multiplications of the build.
 - A_k is checked against a direct exponentiation at every checkpoint.
 - acc must be nonzero.
-- The round-off error (ROE) of the carries is checked.
-- Blocks chosen at random are computed twice and the results compared: one block in 32 until 64 of them have matched (about 2000
-  blocks), then one in 128. After a failed check it goes back to one in 32. A card with errors in a few percent of its blocks is still caught in
-  the first blocks, one with rarer errors about 4 times later than at one in 32, and a sound card spends about 0.8% of stage 2 on the
-  duplicates instead of 3.1%.
+- The round-off error (ROE) of the carries is checked (sampled: the first 16 blocks of a run, then one block in 8).
+
+No block is computed twice. A card whose arithmetic is flaky fails the Gerbicz checks of stage 1, and a memory fault in the table or
+in A_k fails its checkpoint check. A recomputed block would repeat a round-off error exactly (the same kernels on the same inputs).
 
 A failed check goes back to the last checkpoint. Checkpoints are written to `p2-<p>/`, at least every 10 minutes. A checkpoint holds
 B1, B2, the residue's res64, D, M and the pairing's version. A version 1 checkpoint (no M) is the plan with M = D/2, so it is resumed
 as such.
 
-**Memory and `-maxAlloc`.** Stage 2 needs, beyond the stage 2 GPU's own buffers, its table, three more big buffers (A_k and G, in
+**Memory and `-maxAlloc`.** Stage 2 runs on stage 1's GPU (the PRP test's, for P-1 inside one) and needs, beyond its buffers, its table, three more big buffers (A_k and G, in
 transformed form, and C_k half transformed) and two residue buffers. The table size is the one with the least estimated cost that fits the budget.
 - The budget is the free GPU memory when stage 2 starts, less 1 GB.
 - Where the free memory can't be queried (OpenCL without `CL_DEVICE_GLOBAL_FREE_MEMORY_AMD`, e.g. Nvidia's OpenCL or PoCL), it is
@@ -163,7 +162,7 @@ transformed form, and C_k half transformed) and two residue buffers. The table s
 - The smallest table has 4 entries (D = 30), so stage 2 runs with 7 big buffers and 2 residue buffers beyond the GPU's own. With a
   small table the k steps dominate, so it is slower:
 
-| exponent (stage 2 FFT) | big buffer | residue buffer | stage 2 GPU's own | stage 2 at least (4 entries, D = 30) |
+| exponent (stage 2 FFT) | big buffer | residue buffer | the GPU's own | stage 2 at least (4 entries, D = 30) |
 |---|---|---|---|---|
 | 41000017 (1:1K:2:256) | 15 MB | 8 MB | 0.08 GB | 121 MB |
 | 110000017 (1:256:11:512) | 41 MB | 22 MB | 0.20 GB | 0.33 GB |
@@ -176,7 +175,7 @@ transformed form, and C_k half transformed) and two residue buffers. The table s
   GPU with about 18 GB free. A 24 GB GPU has room for about 8 table entries there (D = 30 or 60), a 16 GB GPU none. The GPU's own
   6.4 GB is scaled from 110000017's 0.20 GB (3 big and 3 residue buffers and a little more).
 
-**When stage 2 declines** (too little memory, or no FFT that can run it):
+**When stage 2 declines** (too little memory, or stage 1's FFT can't run it):
 - With `-mprimeDir`, the stage 1 residue goes to mprime; with `-mlucasDir`, to Mlucas (next sections).
 - Without it, the result is written for B1 alone (no `b2`) and the `p1-<p>/` savefile is kept.
 
@@ -257,23 +256,18 @@ PRPLL's tests of the hand-off: test/pm1/mlucas.sh (with `MLUCAS=/path/to/Mlucas`
 
 ## FFT choice
 
-- **No `-fft`:** stage 2 uses the fastest fitting line of `tune-pm1.txt` (written by `-tune pm1`), then of `tune.txt`, then the
-  untuned candidates. The candidates are the smallest fitting shape of each type with an NTT and no FP64 (61, 3231, 3261, 3161,
-  323161), then the FP64 types (64, 6431).
-  - For a stage 2 above about B2 = 8M, the untuned candidates are timed for a few seconds and the fastest is used.
-  - Stage 1 (no `-fft`, no `tune.txt` line) takes the FFT a PRP test of the exponent would take: the smallest that fits, FP64 first
-    at equal size. Stage 1 is Gerbicz-checked as PRP is. On the XTX at p = 41000017 this is 896K 4:256:7:256 at about 170 us per
-    iteration, where stage 2's order would give FFT61 1.75M at about 193.
-- **Stage 2 margin:** stage 2's FFT needs 0.5 bits per word of margin over the PRP limit. The difference of two residues doubles
-  the input, and stage 2 has no Gerbicz check.
-- **Kernel build failure:** if an FFT's kernels can't be built, the next FFT is used.
-- **`-fft`:** an `-fft` spec is never replaced. If its FFT can't run a stage, PRPLL logs why and stops.
-- **Unsupported types:** stage 2 does not support M31 or FP32 alone (FFT31, FFT32).
-
-**`-tune pm1`** times stage 2 multiplications, not PRP squarings, for every FFT type stage 2 supports.
-- It writes the fastest FFT per exponent range to `tune-pm1.txt`, with its stage 2 settings (INPLACE, TAIL_KERNELS, MULTI_Q).
-- It does not change `tune.txt` or `config.txt`.
-- See `prpll -h` for the options it takes.
+- **Stage 1** takes the FFT a PRP test of the exponent would take: an `-fft`, else the fastest fitting `tune.txt` line, else the
+  smallest FFT that fits (FP64 first at equal size). Stage 1 is Gerbicz-checked as PRP is.
+- **Stage 2** runs on stage 1's GPU object itself: the same FFT and settings (its `tune.txt` line's and the command line's), kernels and
+  fixed buffers. P-1 inside a PRP test runs stage 2 on the PRP test's GPU object; stage 2 overwrites the PRP's state there, so the PRP
+  test then reloads the savefile of the check that ended stage 1.
+- **No margin:** a stage 2 multiplication acc * (A_k - B_n) has about the round-off of a squaring: the difference of two residues,
+  formed in the transform, has twice the variance of one residue, which makes up for a product of two independent values having half
+  that of a squaring. Measured on six FFT types at 1M and 4M words, at the top of their ranges: its mean ROE is within 2% of a
+  squaring's, its spread is wider, which costs about 0.04 bits per word. The same FFT limits and carry widths apply.
+- **Kernel build failure:** if stage 2's own kernels can't be built, stage 2 declines (as for too little memory, below).
+- **Unsupported types:** stage 2 does not support M31 or FP32 alone (FFT31, FFT32): it declines.
+- **`-fft`:** an `-fft` spec is never replaced. If its FFT can't run stage 1, PRPLL logs why and stops.
 
 ## Bounds of Pfactor lines
 
@@ -291,7 +285,7 @@ The bounds maximise the expected saving, in PRP iterations of p:
 **Costs** (measured on the RX 7900 XTX):
 - Stage 1: 1.006 PRP iterations per bit of E, plus the Gerbicz check.
 - Stage 2: 1.15 PRP iterations per multiplication by A_k - B_n, for the plan stage 2 would choose (D and M) and its estimated cost in
-  those multiplications (see [Stage 2](#stage-2)): the items, 2.0 per k step, the table, and the duplicated blocks. The paired fraction
+  those multiplications (see [Stage 2](#stage-2)): the items, 2.0 per k step, and the table. The paired fraction
   comes from a table of exact plans (`check_bounds pairtable`, real primes) by the density of the primes in the classes coprime to D,
   (D / phi(D)) / ln q, and L; it is within 0.7% of the exact item counts (24 cases from L = 1 to 40, B2 from 1e5 to 4e9).
 - Each GCD: 5000 + 0.00125 p iterations.

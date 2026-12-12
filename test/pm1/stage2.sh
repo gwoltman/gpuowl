@@ -112,14 +112,14 @@ factor_tests() {
   e2e s2-1000099 1000099 50000 150000 1872347344039
   e2e s2-nf 400033 1000 50000 NF
   e2e s2-inplace 400381 500 3000 671839319 -use INPLACE=1
-  # An explicit -fft of a type stage 2 supports (FP64) is used by both stages
+  # An explicit -fft is used by both stages (one Gpu:  one FFT line)
   e2e s2-fp64 400381 500 3000 671839319 -fft 256:1:256
   local d=$WORK/s2-fp64
-  if [[ "$(grep -c 'FFT: 128K 256:1:256:' "$d/out")" = 2 ]]; then pass "s2-fp64: -fft 256:1:256 (FP64) used by stage 1 and stage 2"; else fail "s2-fp64: FFT (see $d)"; fi
+  if [[ "$(grep -c 'FFT: ' "$d/out")" = 1 ]] && grep -q 'FFT: 128K 256:1:256:' "$d/out" && grep -q "Stage 2 FFT 256:1:256:[0-9]* (stage 1's)" "$d/out"; then pass "s2-fp64: -fft 256:1:256 (FP64) used by stage 1 and stage 2"; else fail "s2-fp64: FFT (see $d)"; fi
   d=$WORK/s2-400381
-  # Untuned:  stage 1 takes PRP's choice (the smallest FFT, FP64 first at equal size), stage 2 its own order (M61 first)
-  if [[ "$(grep -o 'FFT: 128K [^ ]*' "$d/out" | cut -d' ' -f3 | tr '\n' ' ')" = "256:1:256:101 3:256:1:256:101 " ]]; then
-    pass "default P-1 FFTs: stage 1 256:1:256 (PRP's untuned choice), stage 2 3:256:1:256 (M61, first in stage 2's untuned order)"
+  # Untuned:  stage 1 takes PRP's choice (the smallest FFT, FP64 first at equal size), stage 2 runs on it
+  if [[ "$(grep -o 'FFT: [^ ]* [^ ]*' "$d/out" | cut -d' ' -f3 | tr '\n' ' ')" = "256:1:256:101 " ]] && grep -q "Stage 2 FFT 256:1:256:101 (stage 1's)" "$d/out"; then
+    pass "default P-1 FFTs: stage 1 and stage 2 on 256:1:256 (PRP's untuned choice)"
   else
     fail "default P-1 FFTs (see $d)"
   fi
@@ -190,7 +190,7 @@ resume_tests() {
   local pid=$!
   # (the log file, not out:  stdout into a file is block-buffered)
   until grep -q "Stage 2 table of" "$d/gpuowl-0.log" 2>/dev/null || ! kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
-  sleep "${SIGINT_DELAY:-3}"      # a fast GPU finishes this stage 2 in about 2 s:  SIGINT_DELAY=0.3 there
+  sleep "${SIGINT_DELAY:-1}"      # a Titan V finishes this stage 2 in about 4 s:  a faster GPU needs SIGINT_DELAY=0.3
   kill -INT "$pid"; wait "$pid"
   run "$d" "$PRPLL"
   if grep -q "Stage 2 stopped at k=" "$d/out" && grep -q "Stage 2 resuming at k=" "$d/out" && stage2Oracle "$d" "$p" "$B1" "$B2" \
@@ -206,10 +206,10 @@ fault_tests() {
     make -s -C "$ROOT" -j8 BIN=build-pm1faults CPPFLAGS=-DPRPLL_PM1_FAULTS > /dev/null || { fail "fault build"; return; }
   fi
   local p=400381 B1=500 B2=30000 d kind
-  # table: a table entry overwritten (caught at the next checkpoint by its sum);  A: A_k overwritten (caught against x^((kD)^2));
-  # acc: the accumulator overwritten in a duplicated block.  Each goes back to the last checkpoint and ends with GMP's accumulator,
-  # and the result and the last savefile count the one failed check.
-  for kind in table A acc; do
+  # table: a table entry overwritten (caught at the next checkpoint by its sum);  A: A_k overwritten (caught against x^((kD)^2)).
+  # Each goes back to the last checkpoint and ends with GMP's accumulator, and the result and the last savefile count the one failed
+  # check.
+  for kind in table A; do
     d=$WORK/fault-$kind
     setup "$d" "$p" "$B1" "$B2"
     PRPLL_STAGE2_FAULT=$kind,5 run "$d" "$FAULT_PRPLL"
@@ -223,172 +223,118 @@ fault_tests() {
   done
 }
 
-# FFT choice:  a stage 2 FFT that can't be built is replaced (no -fft) without redoing stage 1; an -fft is never replaced
+# FFT choice:  stage 2 runs on stage 1's FFT, with its settings.  A stage 2 that can't run on it (its kernels can't be built, M31 or
+# FP32 alone) declines:  the result is for B1 alone and the p1 savefile is kept (or mprime/Mlucas takes it, see decline_tests)
 fft_tests() {
   if [[ ! -x "$FAULT_PRPLL" ]]; then
     make -s -C "$ROOT" -j8 BIN=build-pm1faults CPPFLAGS=-DPRPLL_PM1_FAULTS > /dev/null || { fail "fault build"; return; }
   fi
   local d p=400381 B1=500 B2=3000 f=671839319
-  # The first stage 2 FFT (M61 here) "fails to build" (fault build):  the next one (FP32+M31) runs stage 2, stage 1 ran once
-  d=$WORK/fft-fallback
+  stage2FFT() { grep -o 'FFT: [^ ]* [^ ]*' "$1/out" | tail -1 | cut -d' ' -f3; }
+  stage1FFT() { grep -o 'FFT: [^ ]* [^ ]*' "$1/out" | head -1 | cut -d' ' -f3; }
+  # Untuned:  stage 2 on the FFT stage 1 ran on
+  d=$WORK/fft-same
+  setup "$d" "$p" "$B1" "$B2"
+  run "$d" "$PRPLL"
+  local s1; s1=$(stage1FFT "$d")
+  if [[ -n "$s1" ]] && [[ "$(grep -c 'FFT: ' "$d/out")" = 1 ]] && grep -q "Stage 2 FFT $s1 (stage 1's)" "$d/out" \
+     && stage2Oracle "$d" "$p" "$B1" "$B2" && result "$d" "$p" "$B1" "$B2" "$f"; then
+    pass "untuned: stage 1 and stage 2 on one Gpu of $s1, acc = GMP"
+  else
+    fail "stage 2 on stage 1's FFT (see $d)"
+  fi
+  # Stage 2's kernels "fail to build" (fault build):  stage 2 declines, NF for B1 alone, stage 1 ran once, p1 savefile kept
+  d=$WORK/fft-build
   setup "$d" "$p" "$B1" "$B2"
   PRPLL_STAGE2_BUILD_FAULT=1 run "$d" "$FAULT_PRPLL"
-  local first; first=$(grep -o "Stage 2 can't build FFT [^ ]*" "$d/out" | head -1 | cut -d' ' -f6)
-  if [[ -n "$first" ]] && grep -q "trying the next FFT" "$d/out" && [[ "$(grep -c 'P-1 stage 1 B1=' "$d/out")" = 1 ]] \
-     && ! grep -q "already done" "$d/out" && [[ "$(grep -o 'FFT: [^ ]* [^ ]*' "$d/out" | sort -u | wc -l)" -ge 2 ]] \
-     && stage2Oracle "$d" "$p" "$B1" "$B2" && result "$d" "$p" "$B1" "$B2" "$f"; then
-    pass "stage 2 FFT $first rejected (simulated build failure), stage 2 on $(grep -o 'FFT: [^ ]* [^ ]*' "$d/out" | tail -1 | cut -d' ' -f3), stage 1 run once, acc = GMP"
+  if grep -q "P-1 stage 2 (B2=$B2) is not run (the stage 2 kernels of FFT .* can't be built" "$d/out" && result "$d" "$p" "$B1" 0 NF \
+     && [[ "$(grep -c 'P-1 stage 1 B1=' "$d/out")" = 1 ]] && [[ -n "$(lastSave "$d" p1 "$p")" ]]; then
+    pass "stage 2 kernels can't be built: declined, NF for B1=$B1 alone, p1 savefile kept"
   else
-    fail "stage 2 FFT fallback (see $d)"
+    fail "stage 2 kernels can't be built (see $d)"
   fi
-  # No stage 2 FFT can be built:  stop, the line and the savefiles stay; the next run loads stage 1 and finishes
-  d=$WORK/fft-nonebuild
-  setup "$d" "$p" "$B1" "$B2"
-  PRPLL_STAGE2_BUILD_FAULT=99 run "$d" "$FAULT_PRPLL"
-  local stopped=0
-  grep -q 'Exception "P-1 stage 2: no FFT could be built"' "$d/out" && [[ -s "$d/worktodo-0.txt" ]] && [[ ! -e "$d/results-0.txt" ]] \
-    && [[ -n "$(lastSave "$d" p1 "$p")" ]] && [[ "$(grep -c 'P-1 stage 1 B1=' "$d/out")" = 1 ]] && stopped=1
-  run "$d" "$PRPLL"
-  if [[ "$stopped" = 1 ]] && grep -q "P-1 stage 1 already done" "$d/out" && stage2Oracle "$d" "$p" "$B1" "$B2" && result "$d" "$p" "$B1" "$B2" "$f"; then
-    pass "no stage 2 FFT builds: stopped once with the line and savefiles kept; the rerun loads stage 1 and finds $f"
-  else
-    fail "no stage 2 FFT builds (see $d)"
-  fi
-  # An -fft whose kernels "fail to build" in stage 2:  one line, stop, nothing replaced
-  d=$WORK/fft-user-build
-  setup "$d" "$p" "$B1" "$B2"
-  PRPLL_STAGE2_BUILD_FAULT=1 run "$d" "$FAULT_PRPLL" -fft 1:256:1:256
-  if grep -q "the kernels of the -fft FFT 1:256:1:256.* can't be built .*P-1 does not replace it" "$d/out" \
-     && grep -q 'Exception "P-1 stage 2: the -fft FFT can.t be built"' "$d/out" && ! grep -q "Stage 2 B1=" "$d/out" \
-     && [[ -s "$d/worktodo-0.txt" ]] && [[ ! -e "$d/results-0.txt" ]] && [[ "$(grep -o 'FFT: [^ ]* [^ ]*' "$d/out" | sort -u | wc -l)" = 1 ]]; then
-    pass "-fft with a stage 2 build failure: $(grep -o 'P-1 stage 2: the kernels.*' "$d/out" | head -1 | cut -c1-90)..., stopped, line kept"
-  else
-    fail "-fft with a stage 2 build failure (see $d)"
-  fi
-  # An -fft that fits stage 1 but not stage 2's margin (1:256:1:256 handles 5.31M; stage 2 of 5280007 needs 5280007 + 0.5 * 128K)
-  d=$WORK/fft-user-margin
+  # An -fft near its limit (1:256:1:256 handles 5.31M):  stage 2 runs on it too (no margin)
+  d=$WORK/fft-user-limit
   setup "$d" 5280007 50 1000
   run "$d" "$PRPLL" -fft 1:256:1:256
-  if grep -q "P-1 stage 2 of 5280007 can't run on the -fft given, and P-1 does not replace it: 1:256:1:256.* handles up to [0-9]*, needs 5345543" "$d/out" \
-     && ! grep -q "Stage 2 B1=" "$d/out" && [[ -s "$d/worktodo-0.txt" ]] && [[ ! -e "$d/results-0.txt" ]] && [[ -n "$(lastSave "$d" p1 5280007)" ]]; then
-    pass "-fft too small for stage 2: $(grep -o 'P-1 stage 2 of 5280007.*' "$d/out" | head -1), stopped, line and p1 savefile kept"
-  elif grep -q "P-1 found a factor in stage 1" "$d/out"; then
-    fail "-fft margin case: stage 1 found a factor, pick another exponent (see $d)"
+  if grep -q "P-1 found a factor in stage 1" "$d/out"; then
+    fail "-fft at its limit: stage 1 found a factor, pick another exponent (see $d)"
+  elif [[ "$(stage1FFT "$d")" = 1:256:1:256:* && "$(stage2FFT "$d")" = "$(stage1FFT "$d")" ]] \
+       && grep -q "Stage 2 FFT $(stage1FFT "$d") (stage 1's)" "$d/out" \
+       && stage2Oracle "$d" 5280007 50 1000 && result "$d" 5280007 50 1000 "$(sed 's/^1$/NF/' "$d/gcd2")"; then
+    pass "-fft 1:256:1:256 at 5280007 ($(python3 -c 'print(f"{5280007/131072:.2f}")') bpw): stage 2 on it, max ROE $(grep -o 'Stage 2 done: .*max ROE [0-9.]*' "$d/out" | grep -o '[0-9.]*$'), acc = GMP"
   else
-    fail "-fft too small for stage 2 (see $d)"
+    fail "-fft at its limit (see $d)"
+  fi
+  # M31 alone:  stage 1 runs on it, stage 2 declines
+  d=$WORK/fft-m31
+  setup "$d" "$p" "$B1" "$B2"
+  run "$d" "$PRPLL" -fft 52:256:1:256
+  if [[ "$(stage1FFT "$d")" = 52:256:1:256* ]] && grep -q "P-1 stage 2 (B2=$B2) is not run (stage 2 does not support stage 1's FFT 52:256:1:256" "$d/out" \
+     && result "$d" "$p" "$B1" 0 NF; then
+    pass "-fft 52:256:1:256 (M31 alone): stage 1 on it, stage 2 declined, NF for B1=$B1 alone"
+  else
+    fail "-fft M31 alone (see $d)"
   fi
   # An -fft too large for stage 1:  stopped before any work, not replaced
   d=$WORK/fft-user-large
   setup "$d" "$p" "$B1" "$B2"
   run "$d" "$PRPLL" -fft 1:1K:2:256
-  if grep -q "P-1 stage 1 of $p can't run on the -fft given, and P-1 does not replace it: 1:1K:2:256.* is too large" "$d/out" \
+  if grep -q "P-1 of $p can't run on the -fft given, and P-1 does not replace it: 1:1K:2:256.* is too large" "$d/out" \
      && ! grep -q 'FFT: ' "$d/out" && [[ -s "$d/worktodo-0.txt" ]]; then
-    pass "-fft too large for stage 1: $(grep -o 'P-1 stage 1 of.*' "$d/out" | head -1), stopped, line kept"
+    pass "-fft too large: $(grep -o 'P-1 of.*' "$d/out" | head -1), stopped, line kept"
   else
-    fail "-fft too large for stage 1 (see $d)"
+    fail "-fft too large (see $d)"
   fi
 }
 
-# Stored FFT choices:  stage 2 takes the fitting tune-pm1.txt line (-tune pm1) with its settings, else the tune.txt line (PRP's); stage
-# 1 never reads tune-pm1.txt; the command line beats a line's settings; an -fft takes its tune-pm1.txt line's settings in stage 2 and its
-# tune.txt line's in stage 1
+# Stored FFT choices:  P-1 takes the fitting tune.txt line (PRP's) with its settings, for both stages; the command line beats a line's
+# settings; an -fft takes its tune.txt line's settings; the line's carry width is kept in stage 2
 tunefile_tests() {
   local d p=400381 B1=500 B2=3000 f=671839319
-  # stage2FFT <dir>:  the FFT stage 2 ran on (the last "FFT:" line);  stage1FFT:  the first
   stage2FFT() { grep -o 'FFT: [^ ]* [^ ]*' "$1/out" | tail -1 | cut -d' ' -f3; }
   stage1FFT() { grep -o 'FFT: [^ ]* [^ ]*' "$1/out" | head -1 | cut -d' ' -f3; }
-  check() {     # <dir> <name> <stage 1 FFT> <stage 2 FFT> <source> <grep pattern that must be in out or ''>
-    if [[ "$(stage1FFT "$1")" = "$3" ]] && [[ "$(stage2FFT "$1")" = "$4" ]] && grep -q "Stage 2 FFT $4 ($5)" "$1/out" \
-       && { [[ -z "$6" ]] || grep -q "$6" "$1/out"; } && stage2Oracle "$1" "$p" "$B1" "$B2" && result "$1" "$p" "$B1" "$B2" "$f"; then
-      # shellcheck disable=SC2016  # inside double quotes:  the quotes are literal and $6 does expand
-      pass "$2: stage 1 on $3, stage 2 on $4 ($5)${6:+, '$6'}, acc = GMP"
+  check() {     # <dir> <name> <FFT> <grep pattern that must be in out once (the one Gpu of both stages) or ''>
+    if [[ "$(stage1FFT "$1")" = "$3" ]] && [[ "$(grep -c 'FFT: ' "$1/out")" = 1 ]] && grep -q "Stage 2 FFT $3 (stage 1's)" "$1/out" \
+       && { [[ -z "$4" ]] || [[ "$(grep -c "$4" "$1/out")" = 1 ]]; } && stage2Oracle "$1" "$p" "$B1" "$B2" && result "$1" "$p" "$B1" "$B2" "$f"; then
+      # shellcheck disable=SC2016  # inside double quotes:  the quotes are literal and $4 does expand
+      pass "$2: stage 1 and stage 2 on one Gpu of $3${4:+, '$4'}, acc = GMP"
     else
       fail "$2 (see $1)"
     fi
   }
 
-  d=$WORK/tf-pm1
-  setup "$d" "$p" "$B1" "$B2"
-  echo "  100.0 4:256:1:256:202 # 0, TAIL_KERNELS=3" > "$d/tune-pm1.txt"
-  run "$d" "$PRPLL"
-  check "$d" "tune-pm1.txt line" 256:1:256:101 4:256:1:256:202 tune-pm1.txt "4:256:1:256:202: tune.txt sets TAIL_KERNELS=3"
-
   d=$WORK/tf-prp
   setup "$d" "$p" "$B1" "$B2"
   echo "  100.0 1:256:1:256:202 # 0, TAIL_KERNELS=1" > "$d/tune.txt"
   run "$d" "$PRPLL"
-  check "$d" "tune.txt line" 1:256:1:256:202 1:256:1:256:202 tune.txt "1:256:1:256:202: tune.txt sets TAIL_KERNELS=1"
-
-  d=$WORK/tf-both
-  setup "$d" "$p" "$B1" "$B2"
-  echo "  100.0 1:256:1:256:202 # 0, TAIL_KERNELS=1" > "$d/tune.txt"
-  echo "  100.0 4:256:1:256:202 # 0, TAIL_KERNELS=3" > "$d/tune-pm1.txt"
-  run "$d" "$PRPLL"
-  check "$d" "tune-pm1.txt and tune.txt lines" 1:256:1:256:202 4:256:1:256:202 tune-pm1.txt "4:256:1:256:202: tune.txt sets TAIL_KERNELS=3"
+  check "$d" "tune.txt line" 1:256:1:256:202 "1:256:1:256:202: tune.txt sets TAIL_KERNELS=1"
 
   d=$WORK/tf-cmdline
   setup "$d" "$p" "$B1" "$B2"
-  echo "  100.0 4:256:1:256:202 # 0, TAIL_KERNELS=3" > "$d/tune-pm1.txt"
+  echo "  100.0 1:256:1:256:202 # 0, TAIL_KERNELS=1" > "$d/tune.txt"
   run "$d" "$PRPLL" -use TAIL_KERNELS=0
-  check "$d" "command line over the tune-pm1.txt line" 256:1:256:101 4:256:1:256:202 tune-pm1.txt \
-    "tune.txt TAIL_KERNELS=3 overridden by command line TAIL_KERNELS=0"
+  check "$d" "command line over the tune.txt line" 1:256:1:256:202 "tune.txt TAIL_KERNELS=1 overridden by command line TAIL_KERNELS=0"
 
-  # an -fft's settings:  stage 2 from its tune-pm1.txt line, stage 1 from its tune.txt line; and the same -fft without a tune-pm1.txt
-  # line takes the tune.txt line's in stage 2 too
   d=$WORK/tf-spec
   setup "$d" "$p" "$B1" "$B2"
   echo "  100.0 4:256:1:256:202 # 0, TAIL_KERNELS=1" > "$d/tune.txt"
-  echo "  100.0 4:256:1:256:202 # 0, TAIL_KERNELS=3" > "$d/tune-pm1.txt"
   run "$d" "$PRPLL" -fft 4:256:1:256:202
-  if [[ "$(grep -c '4:256:1:256:202: tune.txt sets TAIL_KERNELS=1' "$d/out")" = 1 ]]; then
-    check "$d" "-fft with both lines" 4:256:1:256:202 4:256:1:256:202 -fft "4:256:1:256:202: tune.txt sets TAIL_KERNELS=3"
-  else
-    fail "-fft with both lines: stage 1 settings (see $d)"
-  fi
-  # tune-pm1.txt as -tune pm1 wrote it on PoCL (7 types at 128K):  for p = 3000017 the 1:256:1:256 line with its TAIL_KERNELS=1; -use on
-  # the command line wins over it.  (Stage 1 has no tune.txt here:  the untuned order.)
-  local p0=$p; p=3000017
-  local tuned='13130.2  256:1:256:101 # 2496528
-17984.5 1:256:1:256:202 # 5248123, TAIL_KERNELS=1
-25403.4 4:256:1:256:202 # 6633554, TAIL_KERNELS=3'
-  for v in plain cmdline; do
-    d=$WORK/tf-tuned-$v
-    setup "$d" "$p" "$B1" "$B2"
-    echo "$tuned" > "$d/tune-pm1.txt"
-    if [[ "$v" = plain ]]; then run "$d" "$PRPLL"; else run "$d" "$PRPLL" -use TAIL_KERNELS=2; fi
-    local want="1:256:1:256:202: tune.txt sets TAIL_KERNELS=1"
-    [[ "$v" = cmdline ]] && want="tune.txt TAIL_KERNELS=1 overridden by command line TAIL_KERNELS=2"
-    local s1; s1=$(stage1FFT "$d")
-    if [[ "$(stage2FFT "$d")" = 1:256:1:256:202 ]] && grep -q "Stage 2 FFT 1:256:1:256:202 (tune-pm1.txt)" "$d/out" && grep -q "$want" "$d/out" \
-       && stage2Oracle "$d" "$p" "$B1" "$B2" && result "$d" "$p" "$B1" "$B2" "$(sed 's/^1$/NF/' "$d/gcd2")"; then
-      pass "tuner-written tune-pm1.txt ($v): stage 1 on $s1, stage 2 on 1:256:1:256:202 (tune-pm1.txt), '$want', acc = GMP, $(sed 's/^1$/NF/' "$d/gcd2")"
-    else
-      fail "tuner-written tune-pm1.txt ($v) (see $d)"
-    fi
-  done
-  p=$p0
+  check "$d" "-fft with a tune.txt line" 4:256:1:256:202 "4:256:1:256:202: tune.txt sets TAIL_KERNELS=1"
 
-  # A tune.txt line with the narrow carry (PRP tunes both widths) where stage 2's doubled products need the wide one (19.04 bits per word
-  # on 256:2:256, narrow carry limit 20):  stage 1 keeps the line's carry, stage 2 widens it
+  # A tune.txt line with the narrow carry (19.04 bits per word on 256:2:256, narrow carry limit 20):  stage 2 keeps it (a stage 2
+  # multiplication has about the round-off, and the carries, of a squaring)
   d=$WORK/tf-carry
   setup "$d" 4990049 11 1000
   echo "  100.0 256:2:256:101:0 # 0" > "$d/tune.txt"
   run "$d" "$PRPLL"
-  if [[ "$(stage1FFT "$d")" = 256:2:256:101:0 ]] && grep -q "Stage 2 FFT 256:2:256:101:1 (tune.txt)" "$d/out" && [[ "$(stage2FFT "$d")" = 256:2:256:101:1 ]] \
-     && { grep -q "P-1 found a factor in stage 1" "$d/out" || stage2Oracle "$d" 4990049 11 1000; }; then
-    pass "tune.txt 256:2:256:101:0 at 19.04 bpw: stage 1 on :0, stage 2 on 256:2:256:101:1 (wide carry)"
+  if grep -q "P-1 found a factor in stage 1" "$d/out"; then
+    fail "narrow carry: stage 1 found a factor, pick another exponent (see $d)"
+  elif [[ "$(stage1FFT "$d")" = 256:2:256:101:0 ]] && grep -q "Stage 2 FFT 256:2:256:101:0 (stage 1's)" "$d/out" && [[ "$(stage2FFT "$d")" = 256:2:256:101:0 ]] \
+       && stage2Oracle "$d" 4990049 11 1000; then
+    pass "tune.txt 256:2:256:101:0 at 19.04 bpw: stage 2 on the narrow carry too, acc = GMP"
   else
-    fail "narrow carry widened for stage 2 (see $d)"
-  fi
-
-  d=$WORK/tf-spec2
-  setup "$d" "$p" "$B1" "$B2"
-  echo "  100.0 4:256:1:256:202 # 0, TAIL_KERNELS=1" > "$d/tune.txt"
-  run "$d" "$PRPLL" -fft 4:256:1:256:202
-  if [[ "$(grep -c '4:256:1:256:202: tune.txt sets TAIL_KERNELS=1' "$d/out")" = 2 ]]; then
-    check "$d" "-fft with a tune.txt line only" 4:256:1:256:202 4:256:1:256:202 -fft ""
-  else
-    fail "-fft with a tune.txt line only: settings (see $d)"
+    fail "narrow carry kept for stage 2 (see $d)"
   fi
 }
 

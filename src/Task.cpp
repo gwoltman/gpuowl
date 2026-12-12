@@ -249,7 +249,7 @@ bool pfactorBounds(Task& task, GpuCommon shared, const Gpu& gpu) {
     log("P-1 bounds from the stage 1 savefile: B1=%" PRIu64 " B2=%" PRIu64 "\n", task.B1, task.B2);
     return true;
   }
-  u64 const maxR = Stage2::tableCapacity(shared, gpu, E);
+  u64 const maxR = Stage2::tableCapacity(gpu);
   bool const haveB1 = !saved.data.empty() && saved.B1;
   pm1::Bounds const b = haveB1 ? pm1::chooseB2(E, task.tfBits, task.testsSaved, saved.B1, maxR)
                                : pm1::chooseBounds(E, task.tfBits, task.testsSaved, maxR);
@@ -266,7 +266,8 @@ bool pfactorBounds(Task& task, GpuCommon shared, const Gpu& gpu) {
       task.testsSaved, b.B1, b.B2, 100 * b.prob.total(), 100 * b.prob.stage1, 100 * b.cost / double(E), 100 * b.savings / double(E));
   if (b.B2 == b.B1) {
     bool const noRoom = maxR < pm1::stage2MinTable();
-    log("P-1 without stage 2 (B2 = B1): %s%s\n", noRoom ? "too little GPU memory for stage 2's smallest table" : "a stage 2 does not pay "
+    log("P-1 without stage 2 (B2 = B1): %s%s\n", noRoom ? "too little GPU memory for stage 2's smallest table, or stage 2 does not support "
+        "stage 1's FFT" : "a stage 2 does not pay "
         "for itself here", b.savings <= 0 ? "; stage 1 alone does not pay for itself either, but P-1 with a stage 2 would" : "");
   }
   return true;
@@ -350,7 +351,7 @@ void prpPm1Bounds(Task& task, GpuCommon shared, const Gpu& gpu) {
     log("P-1 in the PRP test: %s: no P-1\n", mem.tooLittle.c_str());
     return;
   }
-  u64 const maxR = Stage2::tableCapacity(shared, gpu, E);
+  u64 const maxR = Stage2::tableCapacity(gpu);
   pm1::Stage1Model const model{.maxBufs = mem.maxBufs, .checkStep = double(Pm1Prp::checkStep(gpu))};
   double const ts = args.pm1TestsSaved;
   pm1::Bounds const b = pm1::chooseBounds(E, task.tfBits, ts, maxR, model);
@@ -368,7 +369,7 @@ void prpPm1Bounds(Task& task, GpuCommon shared, const Gpu& gpu) {
       100 * b.savings / double(E));
   if (b.B2 == b.B1) {
     log("P-1 in the PRP test without stage 2 (B2 = B1): %s\n", maxR < pm1::stage2MinTable() ?
-        "too little GPU memory for stage 2's smallest table, or no stage 2 FFT for this exponent" : "a stage 2 does not pay for itself here");
+        "too little GPU memory for stage 2's smallest table, or stage 2 does not support the PRP's FFT" : "a stage 2 does not pay for itself here");
   }
 }
 
@@ -403,7 +404,6 @@ void Task::executePM1(GpuCommon shared, u32 instance, FFTConfig fft, unique_ptr<
   const vector<u32>& x = stage1.x;
   u32 const nErrors = stage1.nErrors;
   u32 const nJacobi = stage1.nJacobi;
-  gpu.reset();    // the stage 1 buffers are not needed any more
 
   // x = 1 makes the GCD 2^p - 1:  no information (and not a correct stage 1 for any p that can run here)
   if (pm1::isOne(x)) {
@@ -497,7 +497,7 @@ void Task::executePM1(GpuCommon shared, u32 instance, FFTConfig fft, unique_ptr<
   u64 doneB2 = 0;     // the B2 of the result:  0 for a result of stage 1 alone
   u32 nStage2Errors = 0;
   if (factors.empty() && B2 > B1) {
-    Stage2Result const r = Stage2::run(shared, exponent, B1, B2, x);
+    Stage2Result const r = Stage2::run(*gpu, B1, B2, x);      // on stage 1's Gpu
     if (r.status == Stage2Result::STOPPED) {
       // As in stage 1:  the worktodo line stays, and so do the savefiles
       throw "stop requested";

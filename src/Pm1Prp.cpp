@@ -228,7 +228,8 @@ PRPState Pm1Prp::sync(PRPState state) {
         next = last->next;
         log("P-1 in the PRP test: stage 1 is done (at iteration %" PRIu64 "), stage 2 resumes\n", last->k);
         stage2Due = true;
-        afterSave();
+        // Stage 2 runs on the Gpu the PRP state was just loaded into:  load it again (a factor ends the PRP test, see foundFactor)
+        if (afterSave() == RELOAD) { return gpu.loadPRP(*gpu.getSaver()); }
       }
       return state;
     }
@@ -564,7 +565,7 @@ Pm1Prp::Outcome Pm1Prp::afterSave() {
   string error;
   try {
     ProgressPause const pause;      // progress-<N>.txt keeps the PRP test's fraction during this stage 2
-    Stage2Result const r = Stage2::run(gpu.shared, E, B1, B2, x);
+    Stage2Result const r = Stage2::run(gpu, B1, B2, x);      // on the PRP test's Gpu:  its state is reloaded afterwards
     if (r.status == Stage2Result::STOPPED) {
       gpu.queue.finish();
       throw "stop requested";
@@ -600,5 +601,5 @@ Pm1Prp::Outcome Pm1Prp::afterSave() {
     factor = true;
     return FACTOR;
   }
-  return CONTINUE;
+  return RELOAD;      // stage 2 used the Gpu's bufData, bufCheck and buf1..3:  the PRP test goes on from its savefile of this check
 }

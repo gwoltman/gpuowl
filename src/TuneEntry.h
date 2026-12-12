@@ -8,19 +8,14 @@
 
 class Args;
 
-// A file of TuneEntry lines:  PRP's tune.txt (cost = us per squaring), or P-1 stage 2's tune-pm1.txt (cost = us per stage 2
-// multiplication).  An entry's max exponent is its FFT's, less `margin` bits per word of the FFT's size (stage 2's margin).
+// A file of TuneEntry lines:  PRP's tune.txt (cost = us per squaring)
 struct TuneFile {
   const char* name;
-  double margin;
 
-  [[nodiscard]] u64 maxExp(const FFTConfig& fft) const { return margin ? u64(double(fft.maxExp()) - margin * fft.size()) : fft.maxExp(); }
+  [[nodiscard]] u64 maxExp(const FFTConfig& fft) const { return fft.maxExp(); }
 };
 
-inline constexpr TuneFile PRP_TUNE{"tune.txt", 0};
-// P-1 stage 2 (-tune pm1):  the difference of two residues has words up to twice as large, so stage 2 runs at least 0.5 bits per word
-// below the FFT's limit
-inline constexpr TuneFile PM1_TUNE{"tune-pm1.txt", 0.5};
+inline constexpr TuneFile PRP_TUNE{"tune.txt"};
 
 class TuneEntry {
 public:

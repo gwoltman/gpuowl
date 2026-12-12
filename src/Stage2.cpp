@@ -14,9 +14,8 @@
 // Checks (no Gerbicz-type check exists for a product of unrelated factors; see stage2-design.md):  each table entry is transformed
 // twice and the sums compared, the last entry of the second-difference chain is checked against Gpu::exponentiate (an error anywhere in
 // the chain carries on to it), the table sums are verified again at each checkpoint, A_k against Gpu::exponentiate, acc != 0, ROE of
-// the carries, and randomly chosen blocks computed twice and compared (one in DUP_ONE_IN, one in DUP_ONE_IN_CLEAN once DUP_CLEAN of them
-// have matched since the run or the last failed check began).  A failed check goes back to the last
-// checkpoint.
+// the carries (sampled).  A failed check goes back to the last checkpoint.  No block is computed twice:  a flaky card's arithmetic fails
+// the Gerbicz checks of stage 1, and a memory fault in the table or in A_k fails its checkpoint check.
 
 #include "Stage2.h"
 #include "Gpu.h"
@@ -29,7 +28,6 @@
 #include "Signal.h"
 #include "Args.h"
 #include "AllocTrac.h"
-#include "TuneEntry.h"
 #include "timeutil.h"
 #include "log.h"
 
@@ -41,9 +39,6 @@
 #include <random>
 #include <optional>
 #include <limits>
-#include <map>
-#include <mutex>
-#include <numeric>
 #include <cmath>
 #include <algorithm>
 
@@ -51,17 +46,12 @@ namespace {
 
 constexpr double CHECKPOINT_SECS = 600;
 constexpr double LOG_SECS = 60;
-constexpr u32 DUP_ONE_IN = 32;            // one block in this many (at random) is computed twice ...
-constexpr u32 DUP_CLEAN = 64;             // ... until this many duplicated blocks have matched (since the start of the run, or since the
-constexpr u32 DUP_ONE_IN_CLEAN = 128;     // last failed check), then one in this many:  a card that faults in a few % of its blocks is still
-                                          // caught in the first ones, one with rarer faults 4x later, and a sound one pays ~0.8% of stage 2
-                                          // instead of ~3.1%
 constexpr u32 ROE_FIRST = 16;             // ROE is sampled in the first blocks of a run and then in one block in ROE_ONE_IN
 constexpr u32 ROE_ONE_IN = 8;
 constexpr u32 EXTRA_BUFS = 3;             // big buffers besides the table:  A and G in Low form (A also the table build's scratch), C in
                                           // the fftMidIn state
-constexpr u32 WORD_BUFS = 2;              // residue (word) buffers besides the Gpu's own:  acc and a scratch (C and the dup acc are in
-                                          // the Gpu's bufData and bufCheck, which stage 2 does not otherwise use)
+constexpr u32 WORD_BUFS = 2;              // residue (word) buffers besides the Gpu's own:  acc and a scratch (C and another scratch are
+                                          // in the Gpu's bufData and bufCheck, which stage 2 does not otherwise use)
 constexpr size_t RESERVE_BYTES = Stage2::RESERVE_BYTES;     // kept back when the free memory is not known, and under a -maxAlloc cap
 constexpr size_t HEADROOM_BYTES = Stage2::HEADROOM_BYTES;   // kept back from the free memory
 // Buffers are counted at their size rounded up to this (GPU memory pages).  XTX, ROCm:  tables of 15 MiB buffers stopped holding their
@@ -78,14 +68,6 @@ u64 tableRoom(double budget, size_t bufBytes, size_t wordBytes) {
 }
 constexpr float MAX_ROE = 0.4f;
 constexpr int MAX_RETRIES = 3;
-// The untuned FFT candidates are timed (Stage2::timeMul) before a stage 2 with at least this many primes, about B2 = 8M:  about a second
-// per candidate (XTX:  7 candidates in 7-13 s at 30M-110M) against a stage 2 of minutes or more
-constexpr double PROBE_MIN_PRIMES = 500'000;
-constexpr int PROBE_QUICK = 9;            // 600 multiplications per candidate
-
-// The primes in (B1, B2], about
-double primesIn(u64 B1, u64 B2) { return B2 / log(double(B2)) - B1 / log(double(B1)); }
-
 bool isZero(const vector<u32>& w) { return std::ranges::all_of(w, [](u32 x) { return x == 0; }); }
 
 }
@@ -108,8 +90,7 @@ class Stage2Run {
   Buffer<double> midC;             // C_k in the fftMidIn state (the tail kernels' first operand)
   Buffer<Word> wA, acc;            // wA:  scratch (the table build's x^(n^2), words of the long carry)
   Buffer<Word>& wC;                // C_k's words (startK, the long carry):  the Gpu's bufData
-  Buffer<Word>& accDup;            // the acc of a duplicated block, and the scratch wS:  the Gpu's bufCheck
-  Buffer<Word>& wS;
+  Buffer<Word>& wS;                // scratch:  the Gpu's bufCheck
   pm1::Stage2Window win;           // the items of the current window
 
   // ROE of every carry since the table was built:  the count, max, and sums for the mean and sd
@@ -185,18 +166,13 @@ public:
   // Bytes of a residue (word) buffer
   static size_t wordBytes(const Gpu& g) { return size_t(g.N) * g.fft.WordSize; }
 
-  // The same for another FFT with g's layout settings (INPLACE, PAD)
-  static size_t bufDoubles(const Gpu& g, const FFTConfig& fft) {
-    return size_t(TOTAL_DATA_SIZE(fft, fft.shape.width, fft.shape.middle, fft.shape.height, g.in_place64, g.in_place32, g.pad_size));
-  }
-
   Stage2Run(Gpu& g, const pm1::Stage2Plan& plan, const vector<u32>& x) :
     g{g}, plan{plan}, x{x}, nT{plan.nTable()},
     bufSize{bufDoubles(g)},
     wordSize{g.N * g.fft.WordSize / sizeof(Word)},
     lowA{big("p2A")}, lowG{big("p2G")}, midC{big("p2C")},
     wA{words("p2wA")}, acc{words("p2acc")},
-    wC{g.bufData}, accDup{g.bufCheck}, wS{g.bufCheck}
+    wC{g.bufData}, wS{g.bufCheck}
   {
     table.reserve(nT);
     for (u32 i = 0; i < nT; ++i) { table.push_back(big("p2B")); }
@@ -438,70 +414,12 @@ public:
   // A_k, C_k -> A_{k+1} = C_k * A_k (Low only), C_{k+1} = C_k * G (fftMidIn state)
   void stepK() { stepC(lowA, &lowA, &lowG); }
 
-  // The block computed a second time from accBefore (in accDup) and compared with acc
-  bool dupOK(const vector<u32>& idx) {
-    block(idx, accDup);
-    return g.isEqual(acc, accDup);
-  }
-
-  void saveAccForDup() { accDup << acc; }
-
-  // One accumulator multiplication by A_k - B_i (tailMulDelta) against acc * A_k and acc * B_i (tailMulLow, which buildTable checked
-  // against Gpu::exponentiate) subtracted mod 2^E - 1 here.  Exact:  for timeMul, whose chain has no other reference.
-  bool deltaOK(u32 i) {
-    accDup << acc;
-    mulLow(accDup, lowA);
-    vector<u32> const pa = read(accDup);
-    accDup << acc;
-    mulLow(accDup, table[i]);
-    vector<u32> const pb = read(accDup);
-#ifdef PRPLL_PM1_FAULTS
-    if (faultTable) { table[i] << table[0]; }
-#endif
-    block({i}, acc);
-    return canonical(subMod(pa, pb)) == canonical(read(acc));
-  }
-
-  // (a - b) mod 2^E - 1 on E-bit words
-  vector<u32> subMod(const vector<u32>& a, const vector<u32>& b) const {
-    vector<u32> r(a.size());
-    u64 borrow = 0;
-    for (size_t i = 0; i < a.size(); ++i) {
-      u64 const d = u64(a[i]) - b[i] - borrow;
-      r[i] = u32(d);
-      borrow = d >> 63;
-    }
-    if (borrow) {      // r + 2^E - 1 = r - 1 + 2^E:  subtract 1, then drop the bits above E
-      for (size_t i = 0; i < r.size() && r[i]-- == 0; ++i) {}
-    }
-    if (g.E % 32) { r.back() &= (1u << (g.E % 32)) - 1; }
-    return r;
-  }
-
-  // 2^E - 1 (all ones) is 0
-  vector<u32> canonical(vector<u32> w) const {
-    u32 const top = g.E % 32 ? (1u << (g.E % 32)) - 1 : ~0u;
-    bool const allOnes = w.back() == top && std::all_of(w.begin(), w.end() - 1, [](u32 v) { return v == ~0u; });
-    if (allOnes) { std::ranges::fill(w, 0); }
-    return w;
-  }
-
-  // The settings the Gpu resolved (clDefines):  INPLACE, TAIL_KERNELS, MULTI_Q
-  u32 inPlace() const { return g.in_place; }
-  u32 tailKernels() const { return (g.tail_single_wide ? 0 : 2) + (g.tail_single_kernel ? 0 : 1) + (g.zero_q ? 10 : 0); }
-  u32 multiQ() const { return g.multi_q; }
-
 #ifdef PRPLL_PM1_FAULTS
   // TEST ONLY (PRPLL_STAGE2_FAULT, fault build):  simulated faults
   void corruptTable() { table[0] << table[nT - 1]; }
   void corruptA() { toLow(lowA, acc); }      // a wrong A_k written by a transform (a buffer copy would also replace its unwritten padding)
-  void corruptAcc() { acc << wA; }
-  void corruptTableLast() { faultTable = true; }
-  void corruptAccOnce() { acc << wA; }
-  bool faultTable = false;
 #endif
   u32 blockOn(const vector<u32>& idx, bool fromParked = false, bool park = false) { return block(idx, acc, fromParked, park); }
-  u32 blockOnDup(const vector<u32>& idx) { return block(idx, accDup); }
 
   void finish() { g.queue.finish(); }
 
@@ -514,30 +432,6 @@ public:
     return {u32(roeN), roeMax, mean, sqrt(std::max(0.0, roeSum2 / roeN - mean * mean))};
   }
 };
-
-FFTConfig Stage2::configFor(FFTConfig fft, u64 E, bool keepCarry) {
-  // The products are up to twice as large, and so are the carries:  the narrow carry one bit per word sooner.  A tune file's narrow
-  // carry (PRP's tune.txt times both widths) is PRP's choice:  stage 2 widens it too.
-  bool const twoWidths = fft.shape.fft_type == FFT64 || fft.shape.fft_type == FFT3231 || fft.shape.fft_type == FFT323161;
-  bool const mayWiden = fft.carry == CARRY_AUTO || (fft.carry == CARRY_32 && !keepCarry);
-  if (twoWidths && mayWiden && E / double(fft.size()) > fft.shape.narrowCarryBPW() - 1) { fft.carry = CARRY_64; }
-  return fft;
-}
-
-vector<Pm1Fft> Stage2::chooseFFTs(const Args& args, u64 E) {
-  // The FFT has to handle E + 0.5 bits per word of its own size (pm1Ffts)
-  vector<Pm1Fft> ffts = pm1Ffts(args, E, true);
-  // FFT31 and FFT32 alone have no measured bpw limits (fftbpw.h) and failed stage 2's table check at 11.4 bpw:  not supported
-  // (pm1Ffts offers them only from an -fft spec)
-  std::erase_if(ffts, [](const Pm1Fft& f) { return f.fft.shape.fft_type == FFT31 || f.fft.shape.fft_type == FFT32; });
-  if (ffts.empty()) {
-    log("P-1 stage 2 of %" PRIu64 " can't run on the -fft given (%s), and P-1 does not replace it: stage 2 does not support M31 or FP32 "
-        "alone\n", E, args.fftSpec.c_str());
-    throw "P-1: the -fft given can't run stage 2";
-  }
-  for (Pm1Fft& f : ffts) { f.fft = configFor(f.fft, E, f.source == Pm1Fft::SPEC); }
-  return ffts;
-}
 
 bool Stage2::hasSavefile(u64 E, u64 B1, u64 B2, const vector<u32>& x) {
   if (!fs::exists(fs::current_path() / (string(P2State::KIND) + '-' + to_string(E)))) { return false; }
@@ -558,225 +452,71 @@ vector<string> Stage2::accFactor(Gcd& gcd, const vector<u32>& acc, u64 E, u64 B1
   return factors;
 }
 
-Stage2::MulTime Stage2::timeMul(GpuCommon shared, u64 E, const FFTConfig& fft, const vector<KeyVal>& uses, int quick) {
-  // As many multiplications as Gpu::timePRP times squarings for this quick, in blocks of BLOCK (stage 2 at D = 2310 has ~120 per k)
-  u32 BLOCK = 120, TABLE = 24;      // 24 entries (D = 210's, the smallest table):  more than a GPU cache holds
-#ifdef PRPLL_PM1_FAULTS
-  // TEST ONLY (fault build):  PRPLL_TIMEMUL_SHAPE=<block>,<table>
-  if (const char* sh = getenv("PRPLL_TIMEMUL_SHAPE"); sh && strchr(sh, ',')) { BLOCK = atoi(sh); TABLE = atoi(strchr(sh, ',') + 1); }
-#endif
-  static constexpr u32 itersByQuick[] = {20000, 12000, 8000, 5000, 3000, 1800, 1200, 900, 600, 400};
-  u32 const nBlocks = std::max(2u, itersByQuick[std::clamp(quick, 1, 10) - 1] / BLOCK);
-
-  auto gpu = Gpu::make(E, shared, fft, {}, false, uses);
-  Gpu& g = *gpu;
-
-  // The TABLE + EXTRA_BUFS big buffers must fit, or the allocation fails with only a "std::bad_alloc".  On a small GPU the larger FFTs'
-  // do not (a 4 GB GTX 1650 Super:  FP32+M31+M61 6M, about 3.4 GB with the Gpu's own buffers, while PRP runs up to 24M in about 2.2 GB:
-  // PRP holds 3 big buffers, this 30).  Such an FFT is not timed.  A real stage 2 still runs on it, with a table sized to the memory.
-  size_t const bufBytes = allocBytes(Stage2Run::bufDoubles(g) * sizeof(double));
-  size_t const wordBytes = allocBytes(Stage2Run::wordBytes(g));
-  if (double const budget = deviceBudget(shared).bytes; tableRoom(budget, bufBytes, wordBytes) < TABLE) {
-    double const GB = double(1u << 30);
-    log("%s: not timed, stage 2 timing needs %.2f GB of GPU memory (%u buffers of %.0f MB and %u of %.0f MB), %.2f GB is available\n",
-        fft.spec().c_str(), (double(TABLE + EXTRA_BUFS) * bufBytes + double(WORD_BUFS) * wordBytes) / GB, TABLE + EXTRA_BUFS,
-        bufBytes / double(1u << 20), WORD_BUFS, wordBytes / double(1u << 20), std::max(0.0, budget) / GB);
-    return {std::numeric_limits<double>::infinity()};
-  }
-
-  // A fixed pseudo-random x (a stage 1 residue looks random), the first TABLE n of D = 2310 for the table and a k as in a real stage 2,
-  // so that every FFT computes the same accumulator for E
-  vector<u32> x(nWords(E));
-  std::mt19937 rng{u32(E)};
-  for (u32& w : x) { w = rng(); }
-  if (E % 32) { x.back() &= (1u << (E % 32)) - 1; }
-  pm1::Stage2Plan plan;
-  plan.D = 2310;
-  plan.M = pm1::stage2MaxM(plan.D, TABLE);
-  for (u32 n = 1; plan.ns.size() < TABLE; n += 2) { if (std::gcd(n, plan.D) == 1) { plan.ns.push_back(n); } }
-  Stage2Run s2{g, plan, x};
-  // The memory test first, as in stage 2:  it fills the parts of the buffers that no transform writes, which the table check's sums
-  // cover (fresh buffers can hold anything there:  XTX, 6431 timed after other FFTs, "table entry 0 differs between two transforms")
-  if (s2.memoryTest() != TABLE || s2.buildTable() != TABLE) { return {std::numeric_limits<double>::infinity()}; }
-  s2.setAcc(x);
-  vector<u32> idx(BLOCK);
-  for (u32 i = 0; i < BLOCK; ++i) { idx[i] = i % TABLE; }
-
-  // Warm-up blocks for WARMUP_SECS, without ROE as the timed blocks (stage 2 samples it in 1 block in 8):  the first builds the kernels
-  // the timed blocks use (a build inside the timed window cost 15-35% of a 600-multiplication timing on the XTX), and a GPU that idled
-  // while the kernels compiled takes a while to reach its clocks.  They run on the spare accumulator, and A and C are set again after
-  // them, so that the result does not depend on their number.  Then the timed blocks, and one block with ROE.
-  constexpr double WARMUP_SECS = 0.25;
-  s2.startK(433);
-  s2.roeReset();
-  s2.sampleROE(false);
-  s2.saveAccForDup();
-  for (Timer warm; ; ) {
-    s2.blockOnDup(idx);
-    s2.stepK();
-    s2.finish();
-    if (warm.at() >= WARMUP_SECS) { break; }
-  }
-  s2.startK(433);
-  s2.finish();
-  Timer timer;
-  for (u32 b = 0; b < nBlocks; ++b) {
-    s2.blockOn(idx, b > 0, b + 1 < nBlocks);      // parked between blocks, as in stage 2
-    s2.stepK();
-    if (Signal::stopRequested()) { throw "stop requested"; }
-  }
-  s2.finish();
-  double const us = timer.at() * 1e6 / (nBlocks * (BLOCK + 2));      // counted as stage 2 counts them:  the k step as 2
-  s2.sampleROE(true);
-  s2.blockOn(idx);
-#ifdef PRPLL_PM1_FAULTS
-  // TEST ONLY (fault build):  PRPLL_TIMEMUL_FAULT=<delta|acc>[,<spec>] makes the multiplication by A_k - B_r wrong (a table entry
-  // changed between its two checks) or the accumulator wrong (for the reference check), on every FFT or only on <spec>
-  if (const char* f = getenv("PRPLL_TIMEMUL_FAULT"); f && (!strchr(f, ',') || fft.spec() == strchr(f, ',') + 1)) {
-    string const kind = strchr(f, ',') ? string(f, strchr(f, ',')) : string(f);
-    log("timeMul TEST FAULT: '%s' on %s\n", kind.c_str(), fft.spec().c_str());
-    if (kind == "delta") { s2.corruptTableLast(); }
-    if (kind == "acc") { s2.corruptAccOnce(); }
-  }
-#endif
-  bool const deltaOK = s2.deltaOK(TABLE - 1);
-  bool const roeOK = s2.roeCheck();
-  vector<u32> const a = s2.getAcc();
-  if (!roeOK) { log("%s: stage 2 ROE %.3f is too large\n", fft.spec().c_str(), s2.maxROE()); }
-  if (!deltaOK) { log("%s: a stage 2 multiplication by A_k - B_r differs from A_k and B_r multiplied apart\n", fft.spec().c_str()); }
-  bool const ok = roeOK && deltaOK && !isZero(a);
-  return {ok ? us : std::numeric_limits<double>::infinity(), res64(a), s2.maxROE(), s2.inPlace(), s2.tailKernels(), s2.multiQ()};
+bool Stage2::supports(const FFTConfig& fft) {
+  // FFT31 and FFT32 alone failed stage 2's table check (at 11.4 bpw, before they had measured bpw limits):  not supported
+  return fft.shape.fft_type != FFT31 && fft.shape.fft_type != FFT32;
 }
 
-void Stage2::rankUntuned(GpuCommon shared, u64 E, vector<Pm1Fft>& ffts) {
-  // The ranking of the same candidates (nearby exponents have the same smallest fitting FFT of each type) is kept for the run
-  static std::mutex mutex;
-  static std::map<string, vector<string>> rankings;
-  string key;
-  for (const Pm1Fft& f : ffts) { key += f.fft.spec() + ' '; }
-  std::unique_lock lock{mutex};
-  auto it = rankings.find(key);
-  if (it == rankings.end()) {
-    struct Timed { double us; u64 res64; };
-    vector<Timed> timed;
-    Timer timer;
-    for (const Pm1Fft& f : ffts) {
-      Timed t{std::numeric_limits<double>::infinity(), 0};
-      try {
-        int quick = PROBE_QUICK;
-#ifdef PRPLL_PM1_FAULTS
-        // TEST ONLY (fault build):  PRPLL_STAGE2_PROBE_QUICK=<1..10> times the candidates longer or shorter
-        if (const char* q = getenv("PRPLL_STAGE2_PROBE_QUICK")) { quick = atoi(q); }
-#endif
-        MulTime const m = timeMul(shared, E, f.fft, f.uses, quick);
-        t = {m.us, m.res64};
-      } catch (const string& mes) {
-        log("Stage 2 FFT %s can't run: %s\n", f.fft.spec().c_str(), mes.c_str());
-      } catch (const std::exception& e) {
-        log("Stage 2 FFT %s can't run: %s\n", f.fft.spec().c_str(), e.what());
-      }
-      timed.push_back(t);
-    }
-    // Every FFT computes the same accumulator:  a candidate whose result differs from that of two or more others is wrong
-    for (Timed& t : timed) {
-      if (!std::isfinite(t.us)) { continue; }
-      auto const same = std::ranges::count_if(timed, [&](const Timed& o) { return std::isfinite(o.us) && o.res64 == t.res64; });
-      auto const other = std::ranges::count_if(timed, [&](const Timed& o) { return std::isfinite(o.us) && o.res64 != t.res64; });
-      if (same == 1 && other >= 2) {
-        log("EE stage 2 FFT %s computed a wrong accumulator (%016" PRIx64 "): not used\n",
-            ffts[&t - timed.data()].fft.spec().c_str(), t.res64);
-        t.us = std::numeric_limits<double>::infinity();
-      }
-    }
-    vector<u32> order(ffts.size());
-    std::iota(order.begin(), order.end(), 0);
-    std::ranges::stable_sort(order, [&](u32 a, u32 b) { return timed[a].us < timed[b].us; });
-    string times;
-    vector<string> specs;
-    for (u32 i : order) {
-      char buf[96];
-      snprintf(buf, sizeof(buf), "%s%s %.0f", times.empty() ? "" : ", ", ffts[i].fft.spec().c_str(), timed[i].us);
-      times += buf;
-      specs.push_back(ffts[i].fft.spec());
-    }
-    log("Stage 2 untuned FFTs for %" PRIu64 ", us per multiplication: %s; timed in %.1f s (-tune pm1 stores a choice per exponent range)\n",
-        E, times.c_str(), timer.at());
-    it = rankings.emplace(key, std::move(specs)).first;
-  }
-  // The same order (an FFT that failed last, still a fallback)
-  vector<Pm1Fft> ranked;
-  for (const string& spec : it->second) {
-    ranked.push_back(*std::ranges::find_if(ffts, [&](const Pm1Fft& f) { return f.fft.spec() == spec; }));
-  }
-  ffts = std::move(ranked);
-}
-
-Stage2Result Stage2::run(GpuCommon shared, u64 E, u64 B1, u64 B2, const vector<u32>& x, u32 D, u32 M) {
-  const Args& args = *shared.args;
+Stage2Result Stage2::run(Gpu& g, u64 B1, u64 B2, const vector<u32>& x, u32 D, u32 M) {
+  const Args& args = *g.shared.args;
+  u64 const E = g.E;
+  const FFTConfig& fft = g.fft;
   if (B1 < 5 || B2 <= B1 || B2 > (u64(1) << 32) - 8192) {
     return {.status = Stage2Result::DECLINED, .why = "stage 2 needs 5 <= B1 < B2 < 2^32 - 8192"};
   }
   if (x.size() != nWords(E) || isZero(x)) {
     return {.status = Stage2Result::DECLINED, .why = "bad stage 1 residue"};
   }
-
-  // The FFTs to try.  An -fft that can't run stage 2 throws (the user may be testing that FFT); with none fitting otherwise, decline.
-  vector<Pm1Fft> ffts;
-  try {
-    ffts = chooseFFTs(args, E);
-  } catch (const char* mes) {
-    if (strcmp(mes, "No FFT")) { throw; }
-    return {.status = Stage2Result::DECLINED, .why = "no FFT handles the exponent with stage 2's margin"};
+  if (!supports(fft)) {
+    return {.status = Stage2Result::DECLINED, .why = "stage 2 does not support stage 1's FFT " + fft.spec() + " (M31 or FP32 alone)"};
   }
-  bool const userFft = !args.fftSpec.empty();
 
   // One stage 2 per device:  the lock is named by the device's unique id where it has one, so that it does not depend on the
   // OpenCL device numbering (ICD files, platforms) and two cards never share it
   Memlock memlock{args.masterDir.empty() ? fs::current_path() : args.masterDir, args.uid.empty() ? to_string(args.device) : args.uid};
 
-  // Untuned (no -fft, no tune-pm1.txt or tune.txt line for E):  the order of the types depends on the size and the GPU, so time them
-  if (ffts.size() > 1 && ffts.front().source == Pm1Fft::UNTUNED && primesIn(B1, B2) >= PROBE_MIN_PRIMES) { rankUntuned(shared, E, ffts); }
-
-  // Kernels compile on first use, so a build failure can come at any point; the next FFT resumes from the last checkpoint (the
-  // savefile holds words, whatever the FFT).  Only the FFTs of an -fft spec are tried when there is one.
+  // Kernels compile on first use, so a build failure of stage 2's own kernels (pm1tailmul.cl) can come at any point:  stage 2 declines
+  // (the savefile holds words, so mprime, Mlucas or a later run can take it over)
 #ifdef PRPLL_PM1_FAULTS
-  // TEST ONLY (fault build):  PRPLL_STAGE2_BUILD_FAULT=<n> makes the first n FFTs fail as if their kernels did not compile
-  int nBuildFaults = getenv("PRPLL_STAGE2_BUILD_FAULT") ? atoi(getenv("PRPLL_STAGE2_BUILD_FAULT")) : 0;
-#endif
-  for (size_t i = 0; i < ffts.size(); ++i) {
-    bool const last = i + 1 == ffts.size();
-    string err;
-    try {
-#ifdef PRPLL_PM1_FAULTS
-      if (nBuildFaults > 0) {
-        --nBuildFaults;
-        throw "Can't compile (TEST FAULT) the stage 2 kernels of "s + ffts[i].fft.spec();
-      }
-#endif
-      log("Stage 2 FFT %s (%s)\n", ffts[i].fft.spec().c_str(), ffts[i].sourceName());
-      // A table the GPU could not hold (runOn throws TableTooLarge):  again with a smaller one
-      for (u64 maxN = u64(-1); ; ) {
-        try {
-          return runOn(shared, E, B1, B2, x, D, M, ffts[i].fft, ffts[i].uses, maxN);
-        } catch (const TableTooLarge& t) {
-          maxN = t.maxN;
-        }
-      }
-    } catch (const string& mes) {
-      if (!isBuildFailure(mes)) { throw; }
-      err = mes;
-    } catch (const std::exception& e) {
-      if (!isBuildFailure(e.what())) { throw; }
-      err = e.what();
-    }
-    if (userFft) {
-      log("P-1 stage 2: the kernels of the -fft FFT %s can't be built (%s), and P-1 does not replace it%s\n", ffts[i].fft.spec().c_str(),
-          err.c_str(), last ? "" : "; trying the next FFT of the -fft list");
-    } else {
-      log("Stage 2 can't build FFT %s (%s)%s\n", ffts[i].fft.spec().c_str(), err.c_str(), last ? "" : ", trying the next FFT");
-    }
+  // TEST ONLY (fault build):  PRPLL_STAGE2_BUILD_FAULT=<n> makes stage 2 fail as if its kernels did not compile
+  if (getenv("PRPLL_STAGE2_BUILD_FAULT") && atoi(getenv("PRPLL_STAGE2_BUILD_FAULT")) > 0) {
+    return {.status = Stage2Result::DECLINED, .why = "the stage 2 kernels of FFT " + fft.spec() + " can't be built (TEST FAULT)"};
   }
-  throw userFft ? "P-1 stage 2: the -fft FFT can't be built" : "P-1 stage 2: no FFT could be built";
+#endif
+  // g's ROE and carry samples:  stage 2's own from here on, and none of them left for the PRP test on g (when there is one) afterwards
+  auto const clearSamples = [&g] {
+    try {
+      g.readROE();
+      g.readCarryStats();
+    } catch (...) {}     // a GPU error comes back at stage 2's next kernel, or the PRP test's
+  };
+  struct Restore {
+    Gpu& g;
+    u32 const wantROE = g.wantROE;
+    decltype(clearSamples)& clear;
+    ~Restore() { clear(); g.wantROE = wantROE; }
+  } const restore{g, g.wantROE, clearSamples};
+  clearSamples();
+
+  string err;
+  try {
+    log("Stage 2 FFT %s (stage 1's)\n", fft.spec().c_str());
+    // A table the GPU could not hold (runOn throws TableTooLarge):  again with a smaller one
+    for (u64 maxN = u64(-1); ; ) {
+      try {
+        return runOn(g, B1, B2, x, D, M, maxN);
+      } catch (const TableTooLarge& t) {
+        maxN = t.maxN;
+      }
+    }
+  } catch (const string& mes) {
+    if (!isBuildFailure(mes)) { throw; }
+    err = mes;
+  } catch (const std::exception& e) {
+    if (!isBuildFailure(e.what())) { throw; }
+    err = e.what();
+  }
+  return {.status = Stage2Result::DECLINED, .why = "the stage 2 kernels of FFT " + fft.spec() + " can't be built (" + err + ")"};
 }
 
 namespace {
@@ -789,7 +529,7 @@ struct Budget {
 
 // Memory for stage 2 on the device of `shared`:  the table and EXTRA_BUFS more big buffers of bufBytes, and WORD_BUFS residue buffers of
 // wordBytes.  The budget is the memory free
-// on the device now (after the stage 2 Gpu's own buffers) less HEADROOM_BYTES; where the free memory can't be queried (OpenCL without
+// on the device now (after the Gpu's own buffers) less HEADROOM_BYTES; where the free memory can't be queried (OpenCL without
 // CL_DEVICE_GLOBAL_FREE_MEMORY_AMD, e.g. Nvidia's or PoCL), 90% of the device RAM less what prpll holds and RESERVE_BYTES.  -maxAlloc,
 // when given, caps it (less what prpll holds and RESERVE_BYTES).  Without -maxAlloc there is no cap:  AllocTrac's default limit (for
 // PRP) is raised by the budget, for this device only, while stage 2 runs.
@@ -839,26 +579,20 @@ Stage2::DeviceBudget Stage2::deviceBudget(GpuCommon shared) {
   return {.bytes = budget, .haveFree = haveFree, .freeBytes = freeBytes, .ramGB = ramGB, .held = held, .keep = keep};
 }
 
-u64 Stage2::tableCapacity(GpuCommon shared, const Gpu& g, u64 E) {
-  vector<Pm1Fft> ffts;
-  try {
-    ffts = chooseFFTs(*shared.args, E);
-  } catch (const char*) {
-    return 0;
-  }
-  size_t const bufBytes = allocBytes(Stage2Run::bufDoubles(g, ffts.front().fft) * sizeof(double));
-  size_t const wordBytes = allocBytes(size_t(ffts.front().fft.size()) * ffts.front().fft.WordSize);
-  u64 const maxN = memoryBudget(shared, bufBytes, wordBytes, " (estimate for the bounds)").maxN;
-  log("Stage 2 estimate: %s, buffers of %.0f MB, room for %" PRIu64 " table buffers\n", ffts.front().fft.spec().c_str(),
+u64 Stage2::tableCapacity(const Gpu& g) {
+  if (!supports(g.fft)) { return 0; }
+  size_t const bufBytes = allocBytes(Stage2Run::bufDoubles(g) * sizeof(double));
+  size_t const wordBytes = allocBytes(Stage2Run::wordBytes(g));
+  u64 const maxN = memoryBudget(g.shared, bufBytes, wordBytes, " (estimate for the bounds)").maxN;
+  log("Stage 2 estimate: %s, buffers of %.0f MB, room for %" PRIu64 " table buffers\n", g.fft.spec().c_str(),
       bufBytes / double(1u << 20), maxN);
   return maxN;
 }
 
-Stage2Result Stage2::runOn(GpuCommon shared, u64 E, u64 B1, u64 B2, const vector<u32>& x, u32 D, u32 M, const FFTConfig& fft,
-                           const vector<KeyVal>& uses, u64 maxNCap) {
+Stage2Result Stage2::runOn(Gpu& g, u64 B1, u64 B2, const vector<u32>& x, u32 D, u32 M, u64 maxNCap) {
+  GpuCommon const shared = g.shared;
   const Args& args = *shared.args;
-  auto gpuPtr = Gpu::make(E, shared, fft, {}, true, uses);
-  Gpu& g = *gpuPtr;
+  u64 const E = g.E;
   u64 const x64 = res64(x);
 
   auto saverPtr = std::make_unique<Saver<P2State>>(E, 1000, 4);
@@ -986,8 +720,7 @@ Stage2Result Stage2::runOn(GpuCommon shared, u64 E, u64 B1, u64 B2, const vector
   std::mt19937_64 rng{std::random_device{}()};
 
 #ifdef PRPLL_PM1_FAULTS
-  // TEST ONLY (fault build):  PRPLL_STAGE2_FAULT=<table|A|acc>,<k> simulates one fault after block k (acc: in a block that is then
-  // duplicated)
+  // TEST ONLY (fault build):  PRPLL_STAGE2_FAULT=<table|A>,<k> simulates one fault after block k
   string faultKind;
   u64 faultK = 0;
   if (const char* f = getenv("PRPLL_STAGE2_FAULT"); f && strchr(f, ',')) {
@@ -999,7 +732,6 @@ Stage2Result Stage2::runOn(GpuCommon shared, u64 E, u64 B1, u64 B2, const vector
   u64 const mulsBefore = state.nMul;     // -iters counts the multiplications of this run
   Signal signal;
   int retries = 0;
-  u32 dupsClean = 0;       // duplicated blocks that matched since the run, or the last failed check, began
   u32 lastBadEntry = u32(-1);
 
   while (true) {
@@ -1023,15 +755,7 @@ Stage2Result Stage2::runOn(GpuCommon shared, u64 E, u64 B1, u64 B2, const vector
     u64 nMul = state.nMul;
     auto const usPerMul = [&]() { return sinceStart.at() * 1e6 / double(std::max<u64>(1, nMul - mulsAtStart)); };
 
-    // Whether block kk is computed twice, drawn a block ahead (a duplicated block starts from acc's words)
-    auto const drawDup = [&]([[maybe_unused]] u64 kk) {
-#ifdef PRPLL_PM1_FAULTS
-      if (faultKind == "acc" && kk == faultK) { return true; }
-#endif
-      return rng() % (dupsClean >= DUP_CLEAN ? DUP_ONE_IN_CLEAN : DUP_ONE_IN) == 0;
-    };
     bool parked = false;      // acc's chain is parked in buf1 (block), its words stale:  no checkpoint before a block ends in words
-    bool dup = drawDup(k);
     vector<u32> items = k < plan.kEnd ? s2.neededOf(k) : vector<u32>{};
 
     while (ok) {
@@ -1071,25 +795,16 @@ Stage2Result Stage2::runOn(GpuCommon shared, u64 E, u64 B1, u64 B2, const vector
       string const kind = faultKind;
       if (fault) { faultKind.clear(); }        // once
 #endif
-      u32 const nCarries = u32(items.size()) * (dup ? 2 : 1) + 2;
+      u32 const nCarries = u32(items.size()) + 2;
       if (s2.roeFull(nCarries) && !s2.roeCheck()) { log("EE stage 2: ROE %.3f\n", s2.maxROE()); ok = false; break; }
       s2.sampleROE((k - state.k < ROE_FIRST || rng() % ROE_ONE_IN == 0) && !s2.roeFull(nCarries));
-      if (dup) { s2.saveAccForDup(); }
-      // This block parks its chain for the next one (no words, no fftP, and the k step runs beside it) when the next block has items, is
-      // not duplicated, and nothing needs acc's words before it:  no checkpoint due, no stop, not the end
+      // This block parks its chain for the next one (no words, no fftP, and the k step runs beside it) when the next block has items
+      // and nothing needs acc's words before it:  no checkpoint due, no stop, not the end
       vector<u32> nextItems = k + 1 < plan.kEnd ? s2.neededOf(k + 1) : vector<u32>{};
-      bool const dupNext = drawDup(k + 1);
       bool const itersDone = args.iters && nMul + items.size() + 2 - mulsBefore >= u64(args.iters);
-      bool const park = !dup && !items.empty() && !nextItems.empty() && !dupNext && !itersDone && !signal.stopRequested() &&
+      bool const park = !items.empty() && !nextItems.empty() && !itersDone && !signal.stopRequested() &&
                         sinceCheckpoint.at() <= CHECKPOINT_SECS;
       nMul += s2.blockOn(items, parked, park) + 2;
-#ifdef PRPLL_PM1_FAULTS
-      if (fault && kind == "acc") { s2.corruptAcc(); }
-#endif
-      if (dup && !s2.dupOK(items)) { log("EE stage 2: block k=%" PRIu64 " gave two different results\n", k); ok = false; break; }
-      if (dup && ++dupsClean == DUP_CLEAN) {
-        log("Stage 2: %u duplicated blocks matched; one block in %u is duplicated from here\n", DUP_CLEAN, DUP_ONE_IN_CLEAN);
-      }
       s2.stepK();
 #ifdef PRPLL_PM1_FAULTS
       if (fault && kind == "table") { s2.corruptTable(); }
@@ -1098,7 +813,6 @@ Stage2Result Stage2::runOn(GpuCommon shared, u64 E, u64 B1, u64 B2, const vector
       ++k;
       parked = park;
       items = std::move(nextItems);
-      dup = dupNext;
 
       if (sinceLog.at() > LOG_SECS) {
         s2.finish();
@@ -1114,39 +828,10 @@ Stage2Result Stage2::runOn(GpuCommon shared, u64 E, u64 B1, u64 B2, const vector
     ++nErrors;
     if (++retries > MAX_RETRIES) { throw "stage 2: too many errors"; }
     log("Stage 2 going back to k=%" PRIu64 " (retry %d)\n", state.k, retries);
-    dupsClean = 0;      // back to one block in DUP_ONE_IN
   }
 }
 
 #ifdef PRPLL_PM1_FAULTS
-// TEST ONLY (fault build):  spec "E,fft[+fft...][,quick[,rounds]]" logs Stage2::timeMul of fft at E
-void timeMulTest(GpuCommon shared, const char* spec) {
-  vector<string> f;
-  for (const char* p = spec; ; ) {
-    const char* comma = strchr(p, ',');
-    f.push_back(comma ? string(p, comma) : string(p));
-    if (!comma) { break; }
-    p = comma + 1;
-  }
-  u64 const E = stoull(f[0]);
-  if (f[1] == "probe") {     // "E,probe[,gcd]":  Stage2::rankUntuned as stage 2 runs it, with a Gcd object alive (as in a P-1 task) if gcd
-    std::optional<Gcd> gcd;
-    if (f.size() > 2 && f[2] == "gcd") { gcd.emplace(shared); gcd->gcdMinus1(makeWords(E, 3), u32(E)); }
-    vector<Pm1Fft> ffts = Stage2::chooseFFTs(*shared.args, E);
-    Stage2::rankUntuned(shared, E, ffts);
-    return;
-  }
-  int const quick = f.size() > 2 ? stoi(f[2]) : 7;
-  int const rounds = f.size() > 3 ? stoi(f[3]) : 1;
-  for (int i = 0; i < rounds; ++i) {
-    for (const string& spec : split(f[1], '+')) {      // several FFTs in one process, in this order
-      FFTConfig const fft = Stage2::configFor(FFTConfig{spec}, E);
-      Stage2::MulTime const m = Stage2::timeMul(shared, E, fft, TuneEntry::usesFor(*shared.args, fft), quick);
-      log("timeMulTest %" PRIu64 " %s quick=%d: %.1f us/mul, res64 %016" PRIx64 ", ROE %.3f\n", E, fft.spec().c_str(), quick, m.us, m.res64, m.maxROE);
-    }
-  }
-}
-
 // TEST ONLY (fault build, test/pm1/run_stage2.sh)
 void stage2Test(GpuCommon shared, const char* spec) {
   vector<string> f;
@@ -1164,7 +849,9 @@ void stage2Test(GpuCommon shared, const char* spec) {
 
   vector<u32> const x = File::openReadThrow(f[3]).read<u32>(nWords(E));
   LogContext const pushContext(std::to_string(E));
-  Stage2Result const r = Stage2::run(shared, E, B1, B2, x, D, M);
+  Pm1Fft const fft = pm1Ffts(*shared.args, E).front();      // the FFT stage 1 would run on
+  auto const gpu = Gpu::make(E, shared, fft.fft, {}, true, fft.uses);
+  Stage2Result const r = Stage2::run(*gpu, B1, B2, x, D, M);
   log("stage2Test: %s, %" PRIu64 " multiplications\n", r.status == Stage2Result::DONE ? "done" : r.status == Stage2Result::STOPPED ? "stopped" : r.why.c_str(), r.nMul);
   if (r.status == Stage2Result::DONE) {
     File fo = File::openWrite(f[4]);

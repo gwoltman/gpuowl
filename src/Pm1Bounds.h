@@ -56,7 +56,7 @@ struct Stage2Choice {
   double items{}, kSteps{}, tableSteps{};
   double cost{};
 };
-// The cost of (D, M) for (B1, B2]:  the items, the k steps, the table build and the duplicated blocks (Stage2.cpp)
+// The cost of (D, M) for (B1, B2]:  the items, the k steps, and the table build (Stage2.cpp)
 Stage2Choice stage2Estimate(u64 B1, u64 B2, u32 D, u32 M);
 // The cheapest (D, M) whose table has at most maxN entries, among the D of stage2Ds() that can run with B1 (or onlyD alone)
 Stage2Choice chooseStage2(u64 B1, u64 B2, u64 maxN, u32 onlyD = 0);

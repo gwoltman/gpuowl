@@ -238,16 +238,39 @@ stage2_tests() {
   else
     fail "stage 2 stop/resume (see $d)"
   fi
+  # Stage 2 runs on the PRP test's Gpu and overwrites its state:  the PRP reloads its savefile and goes on with the residues of a PRP
+  # without P-1, after a stage 2 run straight through (stage2-nf) and after one resumed on a restart (stage2-nf-resume, Pm1Prp::sync)
+  reference
+  d=$WORK/stage2-nf
+  setup "$d" 400033
+  run "$d" "$PRPLL" -use PRPPM1_B1=1000,PRPPM1_B2=50000 -iters 40000
+  if grep -q "Stage 2 done" "$d/out" && resultOK "$d" 400033 1000 50000 NF && sameResidues "$d" "$REF" 400033 && [[ -s "$d/worktodo-0.txt" ]]; then
+    pass "stage 2 M400033 B1=1000 B2=50000: NF, the PRP goes on with the residues of a PRP without P-1 ($(join <(prpLines "$d" 400033) <(prpLines "$REF" 400033) | wc -l) compared)"
+  else
+    fail "stage 2 NF, PRP after it (see $d)"
+  fi
+  d=$WORK/stage2-nf-resume
+  setup "$d" 400033
+  run "$d" "$PRPLL" -use PRPPM1_B1=1000,PRPPM1_B2=50000 -iters 3000
+  stopped=0
+  grep -q "Stage 2 stopped at k=" "$d/out" && [[ ! -e "$d/results-0.txt" ]] && stopped=1
+  run "$d" "$PRPLL" -use PRPPM1_B1=1000,PRPPM1_B2=50000 -iters 40000
+  if [[ "$stopped" = 1 ]] && grep -q "stage 2 resumes" "$d/out" && grep -q "Stage 2 resuming" "$d/out" && resultOK "$d" 400033 1000 50000 NF \
+     && sameResidues "$d" "$REF" 400033 && [[ -s "$d/worktodo-0.txt" ]]; then
+    pass "stage 2 M400033 stopped by -iters 3000, resumed on restart: NF, the PRP goes on with the residues of a PRP without P-1"
+  else
+    fail "stage 2 NF resumed, PRP after it (see $d)"
+  fi
 }
 
 stage2fail_tests() {
-  # Stage 2 that can't run (every FFT "fails to build", fault build):  the result for B1 alone, and the PRP test goes on;  a restart
+  # Stage 2 that can't run (its kernels "fail to build", fault build):  the result for B1 alone, and the PRP test goes on;  a restart
   # does not try stage 2 again
   local d=$WORK/stage2-fail
   setup "$d" 400381
   PRPLL_STAGE2_BUILD_FAULT=99 run "$d" "$FAULT_PRPLL" -use PRPPM1_B1=500,PRPPM1_B2=200000 -iters 4000
   PRPLL_STAGE2_BUILD_FAULT=99 run "$d" "$FAULT_PRPLL" -use PRPPM1_B1=500,PRPPM1_B2=200000 -iters 2000
-  if grep -q "P-1 stage 2 (B2=200000) failed" "$d/out" && resultOK "$d" 400381 500 0 NF && [[ -s "$d/worktodo-0.txt" ]] \
+  if grep -q "P-1 stage 2 (B2=200000) is not run (the stage 2 kernels of FFT" "$d/out" && resultOK "$d" 400381 500 0 NF && [[ -s "$d/worktodo-0.txt" ]] \
      && [[ "$(grep -c "stage 2 to B2" "$d/out")" = 1 ]] && grep -qE " OK +6000 [0-9a-f]{16}" "$d/out"; then
     pass "stage 2 failing: result for B1=500 only, the PRP went on to 6000, no second stage 2 on restart"
   else

@@ -113,6 +113,7 @@ u32 baseCheckStep(u32 blockSize);
 class Gpu {
   friend class Stage2Run;   // P-1 stage 2 (Stage2.cpp) drives the transform kernels directly
   friend class Pm1Prp;      // P-1 stage 1 inside the PRP test (Pm1Prp)
+  friend class Stage2;      // P-1 stage 2 runs on the stage 1 (or PRP) Gpu itself
 
   GpuCommon shared;
   Background* background;
