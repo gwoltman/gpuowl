@@ -2240,10 +2240,11 @@ TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) 
   // MULTI_Q (FFTs with more than one number type) and, in the CUDA build on a GPU with persisting L2, L2PERSIST (0 or 1, the main data
   // buffer).  Both are about what stays in the L2 cache, and they interact (RTX 5080, type 1 512:7:512: MULTI_Q=1 was only faster with
   // L2PERSIST=1), so all their combinations are timed, before the register limits, which depend on MULTI_Q (it changes the kernel that
-  // runs before each one and what that leaves in the L2).  The winner of an FFT whose data (FFT size times 4, 8 or 12 bytes) is well
+  // runs before each one and what that leaves in the L2).  The winner of an FFT whose data (FFT size times 4 to 16 bytes) is well
   // under (at most half) or well over (at least twice) the L2 is remembered for the rest of the tune and used untimed for the FFTs on
   // the same side, except that an FFT at twice the remembered ratio over the L2 or more is timed again (a TITAN V, far over its L2,
-  // wants MULTI_Q=1; a 5080 at 1.5 times its L2 wants 0).
+  // wants MULTI_Q=1; a 5080 at 1.5 times its L2 wants 0).  MULTI_Q=2 (a queue for each number type, see the Gpu constructor) is
+  // timed as well for FP32+M31+M61, the one FFT type it adds a queue for, under the condition at thirdQueue below.
   {
     u32 types = 0, bytesPerWord = 0;
     if (e.fft.FFT_FP64) { ++types; bytesPerWord += 8; }
@@ -2251,18 +2252,27 @@ TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) 
     if (e.fft.NTT_GF61) { ++types; bytesPerWord += 8; }
     if (e.fft.NTT_GF31) { ++types; bytesPerWord += 4; }
     bool const multiPart = types > 1;
-    vector<int> const mqValues = multiPart && retune.contains("MULTI_Q") ? vector{0, 1} : vector<int>{};
     vector<int> l2Values;
 #ifdef CUDA_BACKEND
     if (retune.contains("L2PERSIST") && sm.maxPersistingL2 > 0) { l2Values = {0, 1}; }
 #endif
+    int const mqWithout = args->value("MULTI_Q", 0), l2Without = args->value("L2PERSIST", 0);
+    int const mqCurrent = lineValue("MULTI_Q").value_or(mqWithout), l2Current = lineValue("L2PERSIST").value_or(l2Without);
+    // MULTI_Q=2 is timed only together with L2PERSIST=1, or where the FFT already runs with it (its line, or else config.txt or
+    // -use).  On an RTX 5090 it beat MULTI_Q=1 at 3M to 4M with L2PERSIST=1, but without L2PERSIST it was 1% to 2% slower than 0 and
+    // 1 at 4.5M in sustained runs, which the one short timing taken here does not resolve (it put 2 ahead of 0 there in four tunes
+    // of four).
+    bool const thirdQueue = e.fft.shape.fft_type == FFT323161 && (!l2Values.empty() || mqCurrent >= 2);
+    vector<int> const mqValues = !multiPart || !retune.contains("MULTI_Q") ? vector<int>{} : thirdQueue ? vector{0, 1, 2} : vector{0, 1};
+    // While MULTI_Q is tuned, the remembered winners (l2Choices) of the FFTs whose timings include MULTI_Q=2 are kept apart: a 2 is
+    // no winner for the others, and their 0 or 1 says nothing about 2.  The FFTs that already run with 2 are apart again: only
+    // their timings include 2 without L2PERSIST.  When only L2PERSIST is tuned they are shared as before.
+    u32 const mqClass = mqValues.size() > 2 ? (mqCurrent >= 2 ? 4 : 3) : multiPart ? 2 : 1;
     if (!mqValues.empty() || !l2Values.empty()) {
-      int const mqWithout = args->value("MULTI_Q", 0), l2Without = args->value("L2PERSIST", 0);
-      int const mqCurrent = lineValue("MULTI_Q").value_or(mqWithout), l2Current = lineValue("L2PERSIST").value_or(l2Without);
       u64 const l2Size = getL2CacheSize(shared.context->deviceId());
       double const ratio = l2Size ? double(e.fft.size()) * bytesPerWord / l2Size : 0;
       bool const under = l2Size && ratio <= 0.5, over = l2Size && ratio >= 2;
-      auto const known = l2Choices.find({multiPart, over});
+      auto const known = l2Choices.find({mqClass, over});
       // The line's other settings
       vector<KeyVal> uses;
       for (const KeyVal& kv : out.uses) { if (kv.first != "MULTI_Q" && kv.first != "L2PERSIST") { uses.push_back(kv); } }
@@ -2291,6 +2301,8 @@ TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) 
         string times;
         for (int m : mqs) {
           for (int p : l2s) {
+            // MULTI_Q=2 only with L2PERSIST=1 (see thirdQueue), unless the FFT already runs with 2
+            if (m == 2 && p == 0 && mqCurrent < 2) { continue; }
             // Default registers when they are tuned next, else the line's
             vector<KeyVal> with{{"MULTI_Q", to_string(m)}, {"L2PERSIST", to_string(p)}};
             if (regs) { with.emplace_back("NOREG", "1"); }
@@ -2310,7 +2322,7 @@ TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) 
         log("%-18s %s; %s %s us/iter%s: %s\n", spec.c_str(), size, names().c_str(), times.c_str(), regs ? " (default registers)" : "",
             chosen().c_str());
         if (std::isfinite(bestCost)) {
-          if (under || over) { l2Choices[{multiPart, over}] = {mq, l2, ratio}; }
+          if (under || over) { l2Choices[{mqClass, over}] = {mq, l2, ratio}; }
           if (!regs) { out.cost = bestCost; }
         }
       }
