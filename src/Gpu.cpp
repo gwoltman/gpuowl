@@ -1628,9 +1628,11 @@ Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, boo
     selftestTrig();
   }
 
-  // Create aux queues.  For now, we only have one auxiliary queue.  We could do more.
+  // Create aux queues.  MULTI_Q=1: one auxiliary queue.  MULTI_Q=2: a second one for FP32+M31+M61, so that each of its three number
+  // types has a queue (see replay).  With two number types, or with L2_STRIPING (which uses two queues its own way), 2 is the same as 1.
   if (multi_q) {
     auxQueues.push_back(Queue{*shared.context, args.profile, true});
+    if (multi_q >= 2 && fft.shape.fft_type == FFT323161 && !l2_striping) { auxQueues.push_back(Queue{*shared.context, args.profile, true}); }
   }
   if (zero_q) {
     for (size_t i = 0; i <= auxQueues.size(); ++i) { zeroQueues.push_back(Queue{*shared.context, args.profile, true}); }
@@ -1739,9 +1741,11 @@ void Gpu::replay() {
       if (cache_group == 3 && !fft.NTT_GF61) continue;
 
       // To better balance the load on the two command queues, put a 64-bit data type in one queue and two 32-bit data types in the other queue.
+      // With a second auxiliary queue (MULTI_Q=2, three data types) GF31 runs there instead of following FP32 in the main queue.
       Queue *q;
       if (cache_group == 1) q = &queue;
       if (cache_group == 2) q = (fft.shape.fft_type == FFT323161 || fft.shape.fft_type == FFT3161) ? &queue : &auxQueues[0];
+      if (cache_group == 2 && auxQueues.size() > 1) { q = &auxQueues[1]; }
       if (cache_group == 3) q = &auxQueues[0];
 
       // Iterate over the recorded kernels.  Execute each.
