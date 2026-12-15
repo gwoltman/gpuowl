@@ -10,10 +10,10 @@ jobs:
   Kernel-Smoke:
     name: Kernel compile + Gerbicz check (POCL CPU, ${{ matrix.os }})
     # The kernels in src/cl are compiled at first use, on the device, so the build jobs below never see them.
-    # This compiles the FP64 kernel set on POCL's CPU device -- a non-NVIDIA OpenCL target -- and ends in a
-    # Gerbicz check.  Two runners: the arm64 entry puts the kernels through LLVM's AArch64 backend and runs
+    # This compiles the kernels on POCL's CPU device -- a non-NVIDIA OpenCL target -- and runs Gerbicz checks and
+    # proof verifications.  Two runners: the arm64 entry puts the kernels through LLVM's AArch64 backend and runs
     # the host code on arm64, which the build-only arm jobs above never do.  Debug build so the runtime
-    # asserts are exercised too.  The integer-NTT types are left out (far too slow on a CPU device).
+    # asserts are exercised too.
     #
     # POCL_WORK_GROUP_METHOD=loops: with the default (vectorizing) work-group method POCL spends 15-25 minutes
     # compiling these kernels on the AVX-512 runner CPUs; with "loops" and POCL 7.2 the whole check takes about
@@ -74,12 +74,17 @@ jobs:
       # prone to -- a kernel that is correct in the shipped configuration and computes the wrong thing in
       # another -- which a single-configuration run cannot see at all.  TAIL_KERNELS=0 swaps the double-wide
       # tail kernels for single-wide ones, and WMUL=1 changes how carryFused partitions its workgroup.
+      # The last three runs are FP32+M31+M61 (4:256:2:256): MULTI_Q=1 runs GF61 on an auxiliary queue and
+      # MULTI_Q=2 gives GF31 one as well (the one FFT type where 2 differs from 1), so those two go through
+      # the queue split and merge, which an FFT with one number type never does; the MULTI_Q=0 run is the
+      # same FFT on one queue.
       timeout-minutes: 25
       run: |
         cd build-debug
         ./prpll -h
         want=""
-        for cfg in "" "-use TAIL_KERNELS=0" "-use WMUL=1"; do
+        for cfg in "" "-use TAIL_KERNELS=0" "-use WMUL=1" \
+                   "-fft 4:256:2:256 -use MULTI_Q=0" "-fft 4:256:2:256 -use MULTI_Q=1" "-fft 4:256:2:256 -use MULTI_Q=2"; do
           # Start each run from scratch: left alone, prpll would resume from the previous run's savefile.
           rm -rf gpuowl-0.log 5000011
           # Dump the log whatever happened, so a timeout or crash still shows how far the kernels got.
@@ -96,7 +101,7 @@ jobs:
           if [[ -z "$want" ]]; then
             want=$res
           elif [[ "$res" != "$want" ]]; then
-            echo "::error::-use changed the residue: '$cfg' gives $res, defaults give $want"
+            echo "::error::the residue changed: '$cfg' gives $res, defaults give $want"
             exit 1
           fi
         done
@@ -122,6 +127,12 @@ jobs:
           cat gpuowl-0.log || true
           test "$rc" -eq 0
         done
+        # tailMulLow on three queues: MULTI_Q=2 gives the GF31 chain of FP32+M31+M61 a queue of its own
+        rm -rf gpuowl-0.log 786433
+        rc=0
+        timeout -s KILL 10m ./prpll -device 0 -verify ../test/786433-10.proof -fft 4:256:2:256 -use MULTI_Q=2 || rc=$?
+        cat gpuowl-0.log || true
+        test "$rc" -eq 0
 
   Linux-OpenCL:
     name: Linux OpenCL
