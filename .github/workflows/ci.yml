@@ -6,6 +6,12 @@ on:
   schedule:
     - cron: '0 0 1 * *'
 
+# A newer push to the same branch (or PR) cancels the run still going for the older one: superseded runs otherwise hold
+# runners the new run is queued behind.  Never on master, so every master commit gets a complete run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
 jobs:
   Kernel-Smoke:
     name: Kernel compile + Gerbicz check (POCL CPU, ${{ matrix.os }})
@@ -22,6 +28,9 @@ jobs:
     # and cached; a cache hit costs seconds.
     # Both runners are handled by the same commands: 26.04-arm has the same LLVM 21 as 26.04.
     runs-on: ${{ matrix.os }}
+    # Only a backstop against a hung job (the default is 6 hours): generous enough for a POCL build on a cache miss and a
+    # slow apt mirror on top of the two step-level bounds below.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -47,7 +56,7 @@ jobs:
       # The cache key carries the pinned target CPU: a POCL bakes its target in at build time, and the
       # x64 runner pool is not uniform, so a cache entry built on one CPU must never be restored on
       # another that cannot run its code.  Bump the CPU (or the key) to discard existing entries.
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: ~/pocl
         key: pocl-${{ env.POCL_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ matrix.os }}-llvm21-${{ matrix.cpu }}
@@ -60,8 +69,22 @@ jobs:
               -DENABLE_ICD=ON -DENABLE_TESTS=OFF -DENABLE_EXAMPLES=OFF -DCMAKE_INSTALL_PREFIX="$HOME/pocl" -DPOCL_INSTALL_ICD_VENDORDIR="$HOME/pocl/etc/OpenCL/vendors" \
               -DLLC_HOST_CPU="${{ matrix.cpu }}"
         ninja -C pocl-build install
+    - name: Restore POCL's compiled kernels
+      # POCL keeps the code it generates for a kernel in its kernel cache, keyed (inside POCL) by the kernel source, the
+      # build options, the work-group method and the device, so an entry is reused only for exactly the same kernel.  It
+      # does not skip the whole compile: the front end still runs on every build, and only the later stages come from the
+      # cache (on POCL 5.0 that cut compile time by about 40%).  One entry per version of src/cl, saved by the first run
+      # that passes with it; a change to the kernels starts a new one.
+      uses: actions/cache@v6
+      with:
+        path: ~/pocl-kcache
+        key: pocl-kcache-${{ env.POCL_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ matrix.os }}-llvm21-${{ matrix.cpu }}-${{ hashFiles('src/cl/**') }}
     - name: Use POCL
-      run: echo "OCL_ICD_VENDORS=$HOME/pocl/etc/OpenCL/vendors" >> "$GITHUB_ENV"
+      run: |
+        echo "OCL_ICD_VENDORS=$HOME/pocl/etc/OpenCL/vendors" >> "$GITHUB_ENV"
+        # POCL uses POCL_CACHE_DIR only if the directory exists
+        mkdir -p "$HOME/pocl-kcache"
+        echo "POCL_CACHE_DIR=$HOME/pocl-kcache" >> "$GITHUB_ENV"
     - name: Build
       run: make DEBUG=1 -O -j "$(nproc)"
     - name: Compile the kernels and pass a Gerbicz check
@@ -127,6 +150,7 @@ jobs:
     name: Linux OpenCL
 
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       matrix:
         os: [ubuntu-22.04, ubuntu-24.04, ubuntu-26.04, ubuntu-22.04-arm, ubuntu-24.04-arm, ubuntu-26.04-arm]
@@ -134,6 +158,11 @@ jobs:
         exclude:
         - os: ubuntu-22.04-arm
           cxx: clang++
+        # Kernel-Smoke makes this same build (g++, DEBUG=1, same image) on both 26.04 runners and then goes on to run it
+        - os: ubuntu-26.04
+          cxx: g++
+        - os: ubuntu-26.04-arm
+          cxx: g++
       fail-fast: false
     env:
       CXX: ${{ matrix.cxx }}
@@ -158,25 +187,39 @@ jobs:
 
   Linux-CUDA:
     name: Linux CUDA
+    # One job per OS image builds with both g++ and clang++, so the toolkit (1.5 GB or more) is downloaded once per image
+    # rather than once per compiler.
 
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
     strategy:
       matrix:
         os: [ubuntu-22.04, ubuntu-24.04, ubuntu-26.04]
-        cxx: [g++, clang++]
       fail-fast: false
-    env:
-      CXX: ${{ matrix.cxx }}
     steps:
     - uses: actions/checkout@v7
     - name: Install
+      id: install
+      # The toolkit is downloaded first, separately, under a bound and with retries: a slow mirror has held this step for
+      # hours (3.4 h once).  A download that is cut off leaves only partial files behind, never a half-installed package,
+      # so it is safe to start over; the install proper then runs from the local package cache.  The Recommends (docs,
+      # cuda-gdb, the visual profiler, Nsight) are about a third of the download and the build uses none of them.
+      timeout-minutes: 40
       run: |
         sudo apt-get update -y
-        sudo apt-get install -y nvidia-cuda-toolkit
-        $CXX --version
-    - name: Script
+        for attempt in 1 2 3; do
+          if timeout 10m sudo apt-get install -y --no-install-recommends --download-only -o Acquire::Retries=3 nvidia-cuda-toolkit; then
+            break
+          fi
+          echo "::warning::downloading the CUDA toolkit failed or took over 10 minutes (attempt $attempt of 3)"
+          if [[ $attempt -eq 3 ]]; then exit 1; fi
+        done
+        sudo apt-get install -y --no-install-recommends nvidia-cuda-toolkit
+        g++ --version
+        clang++ --version
+    - name: Build (g++)
       run: |
-        make DEBUG=1 CUDA=1 -O -j "$(nproc)"
+        make DEBUG=1 CUDA=1 CXX=g++ -O -j "$(nproc)"
         cd build-debug
         rm -f -- *.o
         ./prpll -h
@@ -186,20 +229,36 @@ jobs:
       # tools/nvrtc-check runs the CUDA binary built above against a fake CUDA driver that has no GPU behind it.  This
       # toolkit's NVRTC compiles the kernels of a set of FFTs that covers every FFT type, width, middle and height, for
       # a recent and for the oldest architecture it knows.  Nothing is run on a GPU.  NVRTC does not depend on the
-      # host compiler, so one entry per toolkit (per OS image) is enough.
-      if: matrix.cxx == 'g++'
+      # host compiler, so it runs on the g++ build only.
       timeout-minutes: 30
+      env:
+        CXX: g++
       run: python3 tools/nvrtc-check/nvrtc-check.py build-debug/prpll
+    - name: Build (clang++)
+      # Runs whether or not the g++ build and the NVRTC check passed, so a failure there does not hide one here.
+      # Its own build directory: the g++ build's objects must not be linked into this one.
+      if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+      run: |
+        make DEBUG=1 CUDA=1 CXX=clang++ BIN=build-debug-clang -O -j "$(nproc)"
+        cd build-debug-clang
+        rm -f -- *.o
+        ./prpll -h
     - uses: actions/upload-artifact@v7
       if: always()
       with:
-        name: ${{ matrix.os }}_${{ endsWith(matrix.os, '-arm') && 'arm' || 'x86' }}_${{ matrix.cxx }}_cuda_prpll
+        name: ${{ matrix.os }}_${{ endsWith(matrix.os, '-arm') && 'arm' || 'x86' }}_g++_cuda_prpll
         path: build-debug/
+    - uses: actions/upload-artifact@v7
+      if: always()
+      with:
+        name: ${{ matrix.os }}_${{ endsWith(matrix.os, '-arm') && 'arm' || 'x86' }}_clang++_cuda_prpll
+        path: build-debug-clang/
 
   Cppcheck:
     name: Cppcheck
 
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
     - uses: actions/checkout@v7
     - name: Install
@@ -213,6 +272,7 @@ jobs:
     name: Clang-Tidy
 
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
     - uses: actions/checkout@v7
     - name: Script
@@ -223,6 +283,7 @@ jobs:
     name: ShellCheck
 
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
     - uses: actions/checkout@v7
     - name: Script
@@ -233,6 +294,7 @@ jobs:
     name: Windows MSYS2
 
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       matrix:
         os: [windows-latest]
@@ -278,6 +340,7 @@ jobs:
     name: Windows MSVC OpenCL
 
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       matrix:
         os: [windows-2022, windows-11-arm]
@@ -287,6 +350,19 @@ jobs:
     - uses: step-security/msvc-dev-cmd@v1
       with:
         arch: ${{ endsWith(matrix.os, '-arm') && 'amd64_arm64' || 'x64' }}
+    - name: vcpkg revision
+      id: vcpkg
+      run: |
+        echo "rev=$(git -C C:\vcpkg rev-parse HEAD)" >> $env:GITHUB_OUTPUT
+    - name: Restore vcpkg packages
+      # vcpkg keeps every package it builds in its binary cache folder and reuses one only when its ABI hash (sources, port
+      # version, triplet, compiler) matches, so an older entry can never be used wrongly: on a mismatch vcpkg rebuilds.
+      # The folder starts empty on a fresh runner, which is why "vcpkg install opencl" built the OpenCL loader every time.
+      uses: actions/cache@v6
+      with:
+        path: ~/AppData/Local/vcpkg/archives
+        key: vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ matrix.os }}-${{ steps.vcpkg.outputs.rev }}
+        restore-keys: vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ matrix.os }}-
     - name: Install OpenCL
       run: |
         vcpkg install opencl
@@ -305,6 +381,7 @@ jobs:
     name: Windows MSVC CUDA
 
     runs-on: windows-2022
+    timeout-minutes: 45
     steps:
     - uses: actions/checkout@v7
     - uses: step-security/msvc-dev-cmd@v1
@@ -321,25 +398,37 @@ jobs:
         name: win_x86_msvc_cuda_prpll
         path: build-msvc/
 
-  macOS-OpenCL:
-    name: macOS OpenCL
+  macOS:
+    name: macOS OpenCL + Metal
+    # Both builds in one job per runner: each takes about a minute, while macOS runners are the ones a run waits longest for.
 
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       matrix:
         os: [macos-26-intel, macos-latest]
       fail-fast: false
-    env:
-      CXX: g++-15
     steps:
     - uses: actions/checkout@v7
-    - name: Install
+    - name: Build OpenCL
+      env:
+        CXX: g++-15
       run: |
         $CXX --version
-    - name: Script
-      run: |
         make DEBUG=1 -j "$(sysctl -n hw.ncpu)"
         cd build-debug
+        rm -f -- *.o
+        ./prpll -h
+    - name: Build Metal
+      # Runs whether or not the OpenCL build passed, so a failure there does not hide one here.  Its own build directory
+      # (a DEBUG=1 Metal build otherwise shares build-debug with the OpenCL one).
+      if: ${{ !cancelled() }}
+      env:
+        CXX: clang++
+      run: |
+        $CXX --version
+        make DEBUG=1 METAL=1 BIN=build-debug-metal -j "$(sysctl -n hw.ncpu)"
+        cd build-debug-metal
         rm -f -- *.o
         ./prpll -h
     - uses: actions/upload-artifact@v7
@@ -347,30 +436,8 @@ jobs:
       with:
         name: macos_${{ endsWith(matrix.os, '-intel') && 'x86' || 'arm' }}_opencl_prpll
         path: build-debug/
-
-  macOS-Metal:
-    name: macOS Metal
-
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [macos-26-intel, macos-latest]
-      fail-fast: false
-    env:
-      CXX: clang++
-    steps:
-    - uses: actions/checkout@v7
-    - name: Install
-      run: |
-        $CXX --version
-    - name: Script
-      run: |
-        make DEBUG=1 METAL=1 -j "$(sysctl -n hw.ncpu)"
-        cd build-debug
-        rm -f -- *.o
-        ./prpll -h
     - uses: actions/upload-artifact@v7
       if: always()
       with:
         name: macos_${{ endsWith(matrix.os, '-intel') && 'x86' || 'arm' }}_metal_prpll
-        path: build-debug/
+        path: build-debug-metal/
