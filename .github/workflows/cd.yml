@@ -230,6 +230,16 @@ jobs:
   deploy:
     name: Deploy
     needs: [Linux-OpenCL, Linux-CUDA, Windows-OpenCL, Windows-CUDA, macOS-Metal]
+    # Tags and master only: a manual run from any other branch builds everything but must not publish it.  A tag push
+    # deploys, and so does a manual run started on a tag or on master ("Use workflow from"); a master build carries the
+    # version git describe gives it, e.g. v8.0-57-g6cb4c12.
+    if: startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/master'
+    # The uploaded file names carry no version, so two deploys at once would overwrite each other's files in whatever
+    # order they finish: run them one at a time (a deploy in progress finishes; of several waiting, only the newest runs).
+    # Builds are not serialized, only this upload.
+    concurrency:
+      group: ${{ github.workflow }}-deploy
+      cancel-in-progress: false
 
     runs-on: ubuntu-latest
     steps:
