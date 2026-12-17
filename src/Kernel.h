@@ -43,6 +43,10 @@ public:
 
   void startLoad(KernelCompiler* compiler);
   void finishLoad();
+  // Start compiling (or loading) the kernel now, in the background, if that hasn't started:  its first run then only waits for it.
+  // The CUDA build compiles up to eight kernels at once (see KernelCompiler::load), which loading on first run, one after another,
+  // never does.
+  void prefetch() { if (!kernel && !pendingKernel.valid()) { startLoad(compiler); } }
 
   [[nodiscard]] bool isLoaded() const { return bool(kernel); }
   [[nodiscard]] cl_kernel handle() const { return kernel.get(); }
@@ -59,7 +63,7 @@ public:
 
   template<typename... Args> void operator()(const Args &...args) {
     if (!kernel) {
-      startLoad(compiler);
+      if (!pendingKernel.valid()) { startLoad(compiler); }
       finishLoad();
     }
     if (!kernel) { throw std::runtime_error("OpenCL kernel "s + name + " not found"); }

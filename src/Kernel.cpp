@@ -52,7 +52,7 @@ void Kernel::setKernelsToExecute(size_t nX, size_t nY) {  // The rare two-dimens
 
   // Make sure kernel is loaded so that we have the groupSize
   if (!kernel) {
-    startLoad(compiler);
+    if (!pendingKernel.valid()) { startLoad(compiler); }
     finishLoad();
   }
   if (!kernel) { throw std::runtime_error("OpenCL kernel "s + name + " not found"); }

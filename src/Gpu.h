@@ -408,6 +408,8 @@ public:
   PM1Result pm1Stage1(const Task& task, Gcd& gcd);
 
   double timePRP(int quick = 7);
+  // Start compiling the kernels a PRP test runs (squaring, modMul, the check), so that they compile in parallel
+  void prefetchPRPKernels();
 
   // REGxxxx values up to this are an occupancy: minimum blocks per SM (CUDA launch bounds) or waves per SIMD (AMD).  Larger values
   // are a register count.  20 is the most waves per SIMD of any AMD GPU (RDNA1); no kernel runs usefully in so few registers.

@@ -3317,6 +3317,24 @@ tuple<bool, u64, RoeInfo, RoeInfo> Gpu::measureROE(bool  /*quick*/) {
   return {ok, res, roes.first, roes.second};
 }
 
+// Kernels load on their first run, one after another.  Starting the ones a PRP test runs here lets them compile in parallel (CUDA:
+// up to eight at once), the slowest first (fftP, carryFused).  On an RTX 5080 host with mprime on 8 of its 16 threads, the 24
+// kernels of an FP32+M31+M61 FFT took about 9 seconds one after another and 5 in parallel:  NVRTC holds a lock of its own for much
+// of a compile (most threads wait on a mutex inside nvrtcCompileProgram).  A kernel left out still loads on its first run, and
+// one put in that is not run costs only its compile.
+void Gpu::prefetchPRPKernels() {
+  kfftP.prefetch();
+  if (!useLongCarry) { kCarryFused.prefetch(); }
+  if (fft.FFT_FP64 || fft.FFT_FP32) { for (Kernel* k : {&kfftMidIn, &ktailSquare, &ktailMul, &kfftMidOut, &kfftW}) { k->prefetch(); } }
+  if (fft.NTT_GF31) {
+    for (Kernel* k : {&kfftMidInGF31, &ktailSquareGF31, &ktailMulGF31, &kfftMidOutGF31, &kfftWGF31}) { k->prefetch(); }
+  }
+  if (fft.NTT_GF61) {
+    for (Kernel* k : {&kfftMidInGF61, &ktailSquareGF61, &ktailMulGF61, &kfftMidOutGF61, &kfftWGF61}) { k->prefetch(); }
+  }
+  for (Kernel* k : {&kCarryA, &kCarryM, &carryB, &carryNorm, &transpIn, &readResidue, &kernIsEqual}) { k->prefetch(); }
+}
+
 // The timing lasts about the same on any FFT and GPU:  quick=7 times about a second, 1 about 17 seconds, 10 a third of a second.  The
 // iterations are set from the speed measured in the settle (below).  These were once iteration counts, the same for every FFT (7 was
 // 1200 iterations, a quarter second on an RTX 5080 at 140M, a second on a GPU four times slower), so that small FFTs got timed briefly.
@@ -3337,6 +3355,7 @@ double Gpu::timePRP(int quick) {        // Quick varies from 1 (slowest, longest
   else if (quick == 2) targetSecs = 10,    blockSize = 1000;
   else if (quick == 1) targetSecs = 17,    blockSize = 1000;
   u32 iters = 0;    // the timed iterations, a whole number of blocks:  set when the settle ends
+  prefetchPRPKernels();
 
   u32 k = 0;
   PRPState const state{.exponent=E, .k=0, .blockSize=blockSize, .res64=3, .check=makeWords(E, 1), .nErrors=0};
@@ -3480,6 +3499,7 @@ u64 nextPrpFault(u64 k) {
 
 PRPResult Gpu::isPrimePRP([[maybe_unused]] const Task& task, const Pm1Report& pm1Report) {
   assert(E == task.exponent);
+  prefetchPRPKernels();
   auto pm1FactorResult = [] { PRPResult r{}; r.pm1Factor = true; return r; };
 
   // P-1 stage 1 from this test's squarings (see Pm1Prp.h), with the bounds of the task (Task.cpp, prpPm1Bounds).  Without
