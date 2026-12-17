@@ -636,8 +636,9 @@ R"(-use <define>      : comma separated list of defines for configuring openCL
                      in tune.txt (of the -fft <spec> shapes, if given, and of
                      the entries used for exponents from minexp to maxexp, if
                      either is given): INPLACE, the weight table and in-place
-                     tile sizes, MULTI_Q (FFTs with two number types) and
-                     (CUDA) L2 persistence, the register limits and WMUL.
+                     tile sizes, MULTI_Q (FFTs with more than one number type;
+                     2 for FP32+M31+M61 where 1 beats 0) and (CUDA) L2
+                     persistence, the register limits and WMUL.
                      -tune does this for the FFTs it adds.  Rerun it after a
                      new CUDA driver/toolkit or PRPLL version.  The settings
                      are added to each tune.txt line, e.g. REGxxxx=<val>.

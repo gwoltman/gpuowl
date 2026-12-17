@@ -2240,10 +2240,13 @@ TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) 
   // MULTI_Q (FFTs with more than one number type) and, in the CUDA build on a GPU with persisting L2, L2PERSIST (0 or 1, the main data
   // buffer).  Both are about what stays in the L2 cache, and they interact (RTX 5080, type 1 512:7:512: MULTI_Q=1 was only faster with
   // L2PERSIST=1), so all their combinations are timed, before the register limits, which depend on MULTI_Q (it changes the kernel that
-  // runs before each one and what that leaves in the L2).  The winner of an FFT whose data (FFT size times 4, 8 or 12 bytes) is well
-  // under (at most half) or well over (at least twice) the L2 is remembered for the rest of the tune and used untimed for the FFTs on
-  // the same side, except that an FFT at twice the remembered ratio over the L2 or more is timed again (a TITAN V, far over its L2,
-  // wants MULTI_Q=1; a 5080 at 1.5 times its L2 wants 0).
+  // runs before each one and what that leaves in the L2).  FP32+M31+M61 (three number types) where MULTI_Q=1 won is timed once more
+  // with MULTI_Q=2 (a queue for each number type, see the Gpu constructor) and the winner's L2PERSIST:  2 adds to what 1 does, so it
+  // is not tried where 0 won (RTX 5080, 4:512:6:512: MULTI_Q=1 224.6 us/iter, 2 220.9, both with L2PERSIST=1).  The winner of an FFT
+  // whose data (FFT size times 4 to 16 bytes) is well under (at most half) or well over (at least twice) the L2 is remembered for the
+  // rest of the tune and used untimed for the FFTs with as many number types on the same side, except that an FFT at twice the
+  // remembered ratio over the L2 or more is timed again (a TITAN V, far over its L2, wants MULTI_Q=1; a 5080 at 1.5 times its L2
+  // wants 0).
   {
     u32 types = 0, bytesPerWord = 0;
     if (e.fft.FFT_FP64) { ++types; bytesPerWord += 8; }
@@ -2262,7 +2265,7 @@ TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) 
       u64 const l2Size = getL2CacheSize(shared.context->deviceId());
       double const ratio = l2Size ? double(e.fft.size()) * bytesPerWord / l2Size : 0;
       bool const under = l2Size && ratio <= 0.5, over = l2Size && ratio >= 2;
-      auto const known = l2Choices.find({multiPart, over});
+      auto const known = l2Choices.find({types, over});
       // The line's other settings
       vector<KeyVal> uses;
       for (const KeyVal& kv : out.uses) { if (kv.first != "MULTI_Q" && kv.first != "L2PERSIST") { uses.push_back(kv); } }
@@ -2305,12 +2308,26 @@ TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) 
             if (cost < bestCost) { bestCost = cost; mq = m; l2 = p; }
           }
         }
+        // FP32+M31+M61 where MULTI_Q=1 won:  MULTI_Q=2, with the winner's L2PERSIST
+        if (types == 3 && !mqValues.empty() && mq == 1) {
+          vector<KeyVal> with{{"MULTI_Q", "2"}, {"L2PERSIST", to_string(l2)}};
+          if (regs) { with.emplace_back("NOREG", "1"); }
+          double const cost = timeConfig(exponent, shared, e.fft, with, quick, nullptr, uses);
+          char buf[64];
+          if (bothKeys) {
+            snprintf(buf, sizeof(buf), ", 2/%d: %.1f", l2, cost);
+          } else {
+            snprintf(buf, sizeof(buf), ", 2: %.1f", cost);
+          }
+          times += buf;
+          if (cost < bestCost) { bestCost = cost; mq = 2; }
+        }
         char size[48];
         snprintf(size, sizeof(size), l2Size ? "data %.2f times the L2" : "L2 size unknown", ratio);
         log("%-18s %s; %s %s us/iter%s: %s\n", spec.c_str(), size, names().c_str(), times.c_str(), regs ? " (default registers)" : "",
             chosen().c_str());
         if (std::isfinite(bestCost)) {
-          if (under || over) { l2Choices[{multiPart, over}] = {mq, l2, ratio}; }
+          if (under || over) { l2Choices[{types, over}] = {mq, l2, ratio}; }
           if (!regs) { out.cost = bestCost; }
         }
       }

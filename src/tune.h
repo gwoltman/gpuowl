@@ -62,9 +62,9 @@ private:
   // The settings of a tune.txt line that retuneEntry (re)tunes, see Args::retuneKeys: -tune regs=<val>, short for the FFTs -tune adds
   std::set<std::string> retune;
   // The MULTI_Q and L2PERSIST that won for an FFT whose data is well under (at most half) or well over (at least twice) the L2 cache, for
-  // the rest of the tune, by whether the FFT has more than one number type and whether it is over.  ratio:  the FFT's data / L2.
+  // the rest of the tune, by the FFT's number of number types (1 to 3) and whether it is over.  ratio:  the FFT's data / L2.
   struct L2Choice { int multiQ, l2persist; double ratio; };
-  std::map<std::pair<bool, bool>, L2Choice> l2Choices;
+  std::map<std::pair<u32, bool>, L2Choice> l2Choices;
   // -tune inplace (the default on nVidia): only in-place FFTs, so retuneEntry tries INPLACE 1 and 2, not 0
   bool inplaceOnly = false;
 
