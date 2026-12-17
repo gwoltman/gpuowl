@@ -2244,9 +2244,11 @@ TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) 
   // with MULTI_Q=2 (a queue for each number type, see the Gpu constructor) and the winner's L2PERSIST:  2 adds to what 1 does, so it
   // is not tried where 0 won (RTX 5080, 4:512:6:512: MULTI_Q=1 224.6 us/iter, 2 220.9, both with L2PERSIST=1).  The winner of an FFT
   // whose data (FFT size times 4 to 16 bytes) is well under (at most half) or well over (at least twice) the L2 is remembered for the
-  // rest of the tune and used untimed for the FFTs with as many number types on the same side, except that an FFT at twice the
+  // rest of the tune and used untimed for the FFTs on the same side (one number type apart from more), except that an FFT at twice the
   // remembered ratio over the L2 or more is timed again (a TITAN V, far over its L2, wants MULTI_Q=1; a 5080 at 1.5 times its L2
-  // wants 0).
+  // wants 0).  The FFTs with two and three number types share what is remembered (both split their data evenly by bytes over two
+  // queues with MULTI_Q=1:  one type each, or FP32 and GF31 against GF61), with a 2 kept as 1, and whether 2 beat 1 is remembered
+  // for FP32+M31+M61 on its own (thirdQueueChoices):  one that uses a remembered 1 before that is known times 1 and 2.
   {
     u32 types = 0, bytesPerWord = 0;
     if (e.fft.FFT_FP64) { ++types; bytesPerWord += 8; }
@@ -2265,7 +2267,7 @@ TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) 
       u64 const l2Size = getL2CacheSize(shared.context->deviceId());
       double const ratio = l2Size ? double(e.fft.size()) * bytesPerWord / l2Size : 0;
       bool const under = l2Size && ratio <= 0.5, over = l2Size && ratio >= 2;
-      auto const known = l2Choices.find({types, over});
+      auto const known = l2Choices.find({multiPart, over});
       // The line's other settings
       vector<KeyVal> uses;
       for (const KeyVal& kv : out.uses) { if (kv.first != "MULTI_Q" && kv.first != "L2PERSIST") { uses.push_back(kv); } }
@@ -2280,10 +2282,36 @@ TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) 
       if ((under || over) && known != l2Choices.end() && (under || ratio < 2 * known->second.ratio)) {
         if (!mqValues.empty()) { mq = known->second.multiQ; }
         if (!l2Values.empty()) { l2 = known->second.l2persist; }
+        bool timed = false;
+        // FP32+M31+M61 where 1 is remembered:  2 if it beat 1 for one on the same side, else 1 and 2 are timed
+        if (types == 3 && !mqValues.empty() && mq == 1) {
+          auto const third = thirdQueueChoices.find(over);
+          if (third != thirdQueueChoices.end() && (under || ratio < 2 * third->second.ratio)) {
+            if (third->second.wins) { mq = 2; }
+          } else {
+            double bestCost = numeric_limits<double>::infinity();
+            string times;
+            for (int m : {1, 2}) {
+              vector<KeyVal> with{{"MULTI_Q", to_string(m)}, {"L2PERSIST", to_string(l2)}};
+              if (regs) { with.emplace_back("NOREG", "1"); }
+              double const cost = timeConfig(exponent, shared, e.fft, with, quick, nullptr, uses);
+              char buf[48];
+              snprintf(buf, sizeof(buf), "%s%d: %.1f", times.empty() ? "" : ", ", m, cost);
+              times += buf;
+              if (cost < bestCost) { bestCost = cost; mq = m; }
+            }
+            log("%-18s MULTI_Q %s us/iter%s: MULTI_Q=%d\n", spec.c_str(), times.c_str(), regs ? " (default registers)" : "", mq);
+            if (std::isfinite(bestCost)) {
+              thirdQueueChoices[over] = {mq == 2, ratio};
+              if (!regs) { out.cost = bestCost; }
+              timed = true;
+            }
+          }
+        }
         log("%-18s data %.2f times the L2: %s, as the FFT %s the L2 at %.2f\n", spec.c_str(), ratio, chosen().c_str(),
             under ? "under" : "over", known->second.ratio);
         // The line's cost was for its old settings:  without a register tune to follow, time the new ones
-        if (!regs) {
+        if (!regs && !timed) {
           double const cost = timeConfig(exponent, shared, e.fft, {{"MULTI_Q", to_string(mq)}, {"L2PERSIST", to_string(l2)}}, quick, nullptr,
                                          uses);
           if (std::isfinite(cost)) { out.cost = cost; }
@@ -2320,14 +2348,16 @@ TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) 
             snprintf(buf, sizeof(buf), ", 2: %.1f", cost);
           }
           times += buf;
-          if (cost < bestCost) { bestCost = cost; mq = 2; }
+          bool const wins = cost < bestCost;
+          if (wins) { bestCost = cost; mq = 2; }
+          if ((under || over) && std::isfinite(cost)) { thirdQueueChoices[over] = {wins, ratio}; }
         }
         char size[48];
         snprintf(size, sizeof(size), l2Size ? "data %.2f times the L2" : "L2 size unknown", ratio);
         log("%-18s %s; %s %s us/iter%s: %s\n", spec.c_str(), size, names().c_str(), times.c_str(), regs ? " (default registers)" : "",
             chosen().c_str());
         if (std::isfinite(bestCost)) {
-          if (under || over) { l2Choices[{types, over}] = {mq, l2, ratio}; }
+          if (under || over) { l2Choices[{multiPart, over}] = {std::min(mq, 1), l2, ratio}; }
           if (!regs) { out.cost = bestCost; }
         }
       }
