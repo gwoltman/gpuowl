@@ -629,7 +629,10 @@ R"(-use <define>      : comma separated list of defines for configuring openCL
                      settings are then not tuned, and the FFTs already in
                      tune.txt are kept.
   quick=<val>      : Use higher values for a quicker, potentially less accurate
-                     tune.  Val ranges from 1 to 10.  Default 7.
+                     tune.  Val ranges from 1 to 10.  Default 7.  Each timing
+                     runs a second to settle (a GPU at its power limit slows
+                     down after a moment), then times for about a second at 7,
+                     17 seconds at 1 and a third of a second at 10.
   warmup=<secs>    : Run the GPU this long before the first timing, so that it
                      is timed hot, as it will run.  Default 15; 0 skips it.
   regs             : (CUDA, AMD) Only retune the settings of the FFTs already

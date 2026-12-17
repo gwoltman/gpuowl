@@ -3317,23 +3317,26 @@ tuple<bool, u64, RoeInfo, RoeInfo> Gpu::measureROE(bool  /*quick*/) {
   return {ok, res, roes.first, roes.second};
 }
 
+// The timing lasts about the same on any FFT and GPU:  quick=7 times about a second, 1 about 17 seconds, 10 a third of a second.  The
+// iterations are set from the speed measured in the settle (below).  These were once iteration counts, the same for every FFT (7 was
+// 1200 iterations, a quarter second on an RTX 5080 at 140M, a second on a GPU four times slower), so that small FFTs got timed briefly.
 double Gpu::timePRP(int quick) {        // Quick varies from 1 (slowest, longest) to 10 (quickest, shortest)
-  u32 blockSize{}, iters{}, warmup{};
+  u32 blockSize{};
+  double targetSecs{};
+  u32 const warmup = 20;
   u32 const graphBatch = std::clamp(args.value("GRAPH_BATCH", 1), 1, 256);
 
-  if (quick == 10)     iters =   400, blockSize = 200;
-  else if (quick == 9) iters =   600, blockSize = 300;
-  else if (quick == 8) iters =   900, blockSize = 300;
-  else if (quick == 7) iters =  1200, blockSize = 400;
-  else if (quick == 6) iters =  1800, blockSize = 600;
-  else if (quick == 5) iters =  3000, blockSize = 1000;
-  else if (quick == 4) iters =  5000, blockSize = 1000;
-  else if (quick == 3) iters =  8000, blockSize = 1000;
-  else if (quick == 2) iters = 12000, blockSize = 1000;
-  else if (quick == 1) iters = 20000, blockSize = 1000;
-  warmup = 20;
-
-  assert(iters % blockSize == 0);
+  if (quick == 10)     targetSecs =  0.33, blockSize = 200;
+  else if (quick == 9) targetSecs =  0.5,  blockSize = 300;
+  else if (quick == 8) targetSecs =  0.75, blockSize = 300;
+  else if (quick == 7) targetSecs =  1,    blockSize = 400;
+  else if (quick == 6) targetSecs =  1.5,  blockSize = 600;
+  else if (quick == 5) targetSecs =  2.5,  blockSize = 1000;
+  else if (quick == 4) targetSecs =  4.2,  blockSize = 1000;
+  else if (quick == 3) targetSecs =  6.7,  blockSize = 1000;
+  else if (quick == 2) targetSecs = 10,    blockSize = 1000;
+  else if (quick == 1) targetSecs = 17,    blockSize = 1000;
+  u32 iters = 0;    // the timed iterations, a whole number of blocks:  set when the settle ends
 
   u32 k = 0;
   PRPState const state{.exponent=E, .k=0, .blockSize=blockSize, .res64=3, .check=makeWords(E, 1), .nErrors=0};
@@ -3368,12 +3371,15 @@ double Gpu::timePRP(int quick) {        // Quick varies from 1 (slowest, longest
   if (batch) {
     for (u32 n = graphBatch; n > 1; n /= 2) graph_square[1].prepareRepeated(n);
   }
-  // Per-kernel times (with profiling, as -tune regs uses) count only the timed iterations: the warmup holds each kernel's first launch,
-  // whose one-time costs would otherwise add several percent to a short timing
-  profile.reset();
-
-  Timer t;
+  // Settle:  before the timer starts, run whole blocks for at least a second after the kernels compiled (in the warmup above).  A GPU
+  // at its power limit runs at full clock until the limiter catches up (an RTX 5080 at 310 W clamped about half a second in), so a
+  // short timing taken right after the GPU idled (while the candidate's kernels loaded) favors the settings that draw more power.
+  double const settleSecs = 1.0;
   queue.setSquareTime(0);     // Busy wait on nVidia to get the most accurate timings while tuning
+  Timer t;
+  bool timing = false;
+  u32 timedFrom = 0;
+  u32 const settleFrom = k;
   while (true) {
     while (k % blockSize < blockSize-1) {
       if (batch && leadIn == LEAD_WIDTH) {
@@ -3395,14 +3401,28 @@ double Gpu::timePRP(int quick) {        // Quick varies from 1 (slowest, longest
     leadIn = LEAD_NONE;
     ++k;
 
-    if (k >= iters) { break; }
+    if (timing && k - timedFrom >= iters) { break; }
 
     modMul(bufCheck, bufData, leadIn);
     leadIn = LEAD_MIDDLE;
     if (Signal::stopRequested()) { throw "stop requested"; }
+    if (!timing) {
+      queue.finish();
+      if (double const secs = t.at(); secs >= settleSecs) {
+        // Enough blocks for targetSecs at the settle's speed, at least two
+        double const secsPerBlock = secs / (k - settleFrom) * blockSize;
+        iters = blockSize * u32(std::clamp(std::lround(targetSecs / secsPerBlock), 2l, 100'000l));
+        // Per-kernel times (with profiling, as -tune regs uses) count only the timed iterations: the warmup holds each kernel's first
+        // launch, whose one-time costs would otherwise add several percent to a short timing
+        profile.reset();
+        timing = true;
+        timedFrom = k;
+        t.reset();
+      }
+    }
   }
   queue.finish();
-  double secsPerIt = t.reset() / (iters - warmup);
+  double secsPerIt = t.reset() / (k - timedFrom);
 
   if (Signal::stopRequested()) { throw "stop requested"; }
 
