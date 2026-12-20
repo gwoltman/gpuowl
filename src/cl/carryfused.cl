@@ -815,16 +815,9 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(GF31) out, CPA_CF(GF31) in, u32 posROE, 
 
   const u64 combo_step = make_u64(bigword_weight_shift_minus1, FRAC_BPW_HI);
   const u64 combo_bigstep = (comboFracBits(G_W * H * 2 - 1) + make_u64((G_W * H * 2 - 1) * bigword_weight_shift_minus1, 0)) % ((u64) 31 << 32);
-  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1, 0xFFFFFFFF);
+  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1 + NTT_INV_SHIFT(31), 0xFFFFFFFF);
   weight_shift = weight_shift % 31;
-  u64 starting_combo_counter = combo_counter;     // Save starting counter before adding log2_NWORDS+1 for applying weights after carry propagation
-
-  // We also adjust shift amount for the fact that NTT returns results multiplied by 2*NWORDS.
-  const u32 log2_NWORDS = (WIDTH == 256 ? 8 : WIDTH == 512 ? 9 : WIDTH == 1024 ? 10 : WIDTH == 2048 ? 11 : 12) +
-                          LOG2_MIDDLE_NTT +
-                          (SMALL_HEIGHT == 256 ? 8 : SMALL_HEIGHT == 512 ? 9 : SMALL_HEIGHT == 1024 ? 10 : SMALL_HEIGHT == 2048 ? 11 : 12) + 1;
-  weight_shift = weight_shift + log2_NWORDS + 1;
-  if (weight_shift > 31) weight_shift -= 31;
+  // The first loop's shifts are k + NTT_INV_SHIFT, the second's k + NTT_FWD_SHIFT (see weight.cl)
 
   // Apply the inverse weights and carry propagate pairs to generate the output carries
 
@@ -836,7 +829,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(GF31) out, CPA_CF(GF31) in, u32 posROE, 
     u32 ntwE = 0;
     if (NTT_WEIGHT_TABLE) { ntwE = ntwKept[i] = ntwLoad1(nttWeights, ntwIdx, i); }
 #if PFA
-    combo_counter = pfaComboI(lowMe, i, line, 31, bigword_weight_shift_minus1, log2_NWORDS + 1);
+    combo_counter = pfaComboI(lowMe, i, line, 31, bigword_weight_shift_minus1, NTT_INV_SHIFT(31));
 #endif
     // Generate the second weight shift
     u32 weight_shift0 = weight_shift;
@@ -864,7 +857,11 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(GF31) out, CPA_CF(GF31) in, u32 posROE, 
     combo_counter += combo_bigstep;
     if (weight_shift > 31) weight_shift -= 31;
   }
-  combo_counter = starting_combo_counter;     // Restore starting counter for applying weights after carry propagation
+  // Restart the counter for the second loop.  Recomputed rather than saved before the first:  4:512:8:512 carryFused on an RTX 5080
+  // 121 us vs 129, and with NTT_WEIGHT_TABLE both loops start from the same counter, which the compiler then keeps live across the
+  // FFT with all of the first loop's shifts and flags (253 us)
+  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1 + NTT_FWD_SHIFT(31), 0xFFFFFFFF);
+  weight_shift = weight_shift % 31;
 
   // Write out our carries for the last line in this group. Only groups 0 to H/WMUL-1 need to write carries out.
   // Group H/WMUL is a duplicate of group 0 (producing the same results) so we don't care about that group writing out,
@@ -986,7 +983,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(GF31) out, CPA_CF(GF31) in, u32 posROE, 
     u32 ntwE = 0;
     if (NTT_WEIGHT_TABLE) { ntwE = ntwLoad2(nttWeights, ntwIdx, i, ntwKept[i]); }
 #if PFA
-    combo_counter = pfaComboI(lowMe, i, line, 31, bigword_weight_shift_minus1, 0);
+    combo_counter = pfaComboI(lowMe, i, line, 31, bigword_weight_shift_minus1, NTT_FWD_SHIFT(31));
 #endif
     // Generate the second weight shift
     u32 weight_shift0 = weight_shift;
@@ -996,7 +993,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(GF31) out, CPA_CF(GF31) in, u32 posROE, 
     // Generate big-word/little-word flag, propagate final carry
     bool biglit0 = frac_bits <= FRAC_BPW_HI;
     if (NTT_WEIGHT_TABLE) {
-      weight_shift0 = ntwShl31(ntwE, 0, log2_NWORDS + 1); weight_shift1 = ntwShl31(ntwE, 1, log2_NWORDS + 1);
+      weight_shift0 = ntwShr31(ntwE, 0); weight_shift1 = ntwShr31(ntwE, 1);
       biglit0 = ntwE & NTW_BIG0;
     }
     wu[i] = carryFinal(wu[i], carry[i], biglit0);
@@ -1081,16 +1078,9 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(GF61) out, CPA_CF(GF61) in, u32 posROE, 
 
   const u64 combo_step = make_u64(bigword_weight_shift_minus1, FRAC_BPW_HI);
   const u64 combo_bigstep = (comboFracBits(G_W * H * 2 - 1) + make_u64((G_W * H * 2 - 1) * bigword_weight_shift_minus1, 0)) % ((u64) 61 << 32);
-  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1, 0xFFFFFFFF);
+  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1 + NTT_INV_SHIFT(61), 0xFFFFFFFF);
   weight_shift = weight_shift % 61;
-  u64 starting_combo_counter = combo_counter;     // Save starting counter before adding log2_NWORDS+1 for applying weights after carry propagation
-
-  // We also adjust shift amount for the fact that NTT returns results multiplied by 2*NWORDS.
-  const u32 log2_NWORDS = (WIDTH == 256 ? 8 : WIDTH == 512 ? 9 : WIDTH == 1024 ? 10 : WIDTH == 2048 ? 11 : 12) +
-                          LOG2_MIDDLE_NTT +
-                          (SMALL_HEIGHT == 256 ? 8 : SMALL_HEIGHT == 512 ? 9 : SMALL_HEIGHT == 1024 ? 10 : SMALL_HEIGHT == 2048 ? 11 : 12) + 1;
-  weight_shift = weight_shift + log2_NWORDS + 1;
-  if (weight_shift > 61) weight_shift -= 61;
+  // The first loop's shifts are k + NTT_INV_SHIFT, the second's k + NTT_FWD_SHIFT (see weight.cl)
 
   // Apply the inverse weights and carry propagate pairs to generate the output carries
 
@@ -1102,7 +1092,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(GF61) out, CPA_CF(GF61) in, u32 posROE, 
     u32 ntwE = 0;
     if (NTT_WEIGHT_TABLE) { ntwE = ntwKept[i] = ntwLoad1(nttWeights, ntwIdx, i); }
 #if PFA
-    combo_counter = pfaComboI(lowMe, i, line, 61, bigword_weight_shift_minus1, log2_NWORDS + 1);
+    combo_counter = pfaComboI(lowMe, i, line, 61, bigword_weight_shift_minus1, NTT_INV_SHIFT(61));
 #endif
     // Generate the second weight shift
     u32 weight_shift0 = weight_shift;
@@ -1130,7 +1120,11 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(GF61) out, CPA_CF(GF61) in, u32 posROE, 
     combo_counter += combo_bigstep;
     if (weight_shift > 61) weight_shift -= 61;
   }
-  combo_counter = starting_combo_counter;     // Restore starting counter for applying weights after carry propagation
+  // Restart the counter for the second loop.  Recomputed rather than saved before the first:  4:512:8:512 carryFused on an RTX 5080
+  // 121 us vs 129, and with NTT_WEIGHT_TABLE both loops start from the same counter, which the compiler then keeps live across the
+  // FFT with all of the first loop's shifts and flags (253 us)
+  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1 + NTT_FWD_SHIFT(61), 0xFFFFFFFF);
+  weight_shift = weight_shift % 61;
 
   // Write out our carries for the last line in this group. Only groups 0 to H/WMUL-1 need to write carries out.
   // Group H/WMUL is a duplicate of group 0 (producing the same results) so we don't care about that group writing out,
@@ -1253,7 +1247,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(GF61) out, CPA_CF(GF61) in, u32 posROE, 
     u32 ntwE = 0;
     if (NTT_WEIGHT_TABLE) { ntwE = ntwLoad2(nttWeights, ntwIdx, i, ntwKept[i]); }
 #if PFA
-    combo_counter = pfaComboI(lowMe, i, line, 61, bigword_weight_shift_minus1, 0);
+    combo_counter = pfaComboI(lowMe, i, line, 61, bigword_weight_shift_minus1, NTT_FWD_SHIFT(61));
 #endif
     // Generate the second weight shift
     u32 weight_shift0 = weight_shift;
@@ -1263,7 +1257,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(GF61) out, CPA_CF(GF61) in, u32 posROE, 
     // Generate big-word/little-word flag, propagate final carry
     bool biglit0 = frac_bits <= FRAC_BPW_HI;
     if (NTT_WEIGHT_TABLE) {
-      weight_shift0 = ntwShl61(ntwE, 0, log2_NWORDS + 1); weight_shift1 = ntwShl61(ntwE, 1, log2_NWORDS + 1);
+      weight_shift0 = ntwShr61(ntwE, 0); weight_shift1 = ntwShr61(ntwE, 1);
       biglit0 = ntwE & NTW_BIG0;
     }
     wu[i] = carryFinal(wu[i], carry[i], biglit0);
@@ -1363,16 +1357,9 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, u32 posROE, P(i6
 
   const u64 combo_step = make_u64(bigword_weight_shift_minus1, FRAC_BPW_HI);
   const u64 combo_bigstep = (comboFracBits(G_W * H * 2 - 1) + make_u64((G_W * H * 2 - 1) * bigword_weight_shift_minus1, 0)) % ((u64) 31 << 32);
-  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1, 0xFFFFFFFF);
+  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1 + NTT_INV_SHIFT(31), 0xFFFFFFFF);
   weight_shift = weight_shift % 31;
-  u64 starting_combo_counter = combo_counter;     // Save starting counter before adding log2_NWORDS+1 for applying weights after carry propagation
-
-  // We also adjust shift amount for the fact that NTT returns results multiplied by 2*NWORDS.
-  const u32 log2_NWORDS = (WIDTH == 256 ? 8 : WIDTH == 512 ? 9 : WIDTH == 1024 ? 10 : WIDTH == 2048 ? 11 : 12) +
-                          LOG2_MIDDLE_NTT +
-                          (SMALL_HEIGHT == 256 ? 8 : SMALL_HEIGHT == 512 ? 9 : SMALL_HEIGHT == 1024 ? 10 : SMALL_HEIGHT == 2048 ? 11 : 12) + 1;
-  weight_shift = weight_shift + log2_NWORDS + 1;
-  if (weight_shift > 31) weight_shift -= 31;
+  // The first loop's shifts are k + NTT_INV_SHIFT, the second's k + NTT_FWD_SHIFT (see weight.cl)
 
   // Apply the inverse weights and carry propagate pairs to generate the output carries
 
@@ -1386,7 +1373,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, u32 posROE, P(i6
     u32 ntwE = 0;
     if (NTT_WEIGHT_TABLE) { ntwE = ntwKept[i] = ntwLoad1(nttWeights, ntwIdx, i); }
 #if PFA
-    combo_counter = pfaComboI(lowMe, i, line, 31, bigword_weight_shift_minus1, log2_NWORDS + 1);
+    combo_counter = pfaComboI(lowMe, i, line, 31, bigword_weight_shift_minus1, NTT_INV_SHIFT(31));
 #endif
     // Generate the FP64 weights and second GF31 weight shift
     T invWeight1 = i == 0 ? invBase : optionalDouble(fancyMul(invBase, iweightStep(i)));
@@ -1419,7 +1406,11 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, u32 posROE, P(i6
     combo_counter += combo_bigstep;
     if (weight_shift > 31) weight_shift -= 31;
   }
-  combo_counter = starting_combo_counter;     // Restore starting counter for applying weights after carry propagation
+  // Restart the counter for the second loop.  Recomputed rather than saved before the first:  4:512:8:512 carryFused on an RTX 5080
+  // 121 us vs 129, and with NTT_WEIGHT_TABLE both loops start from the same counter, which the compiler then keeps live across the
+  // FFT with all of the first loop's shifts and flags (253 us)
+  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1 + NTT_FWD_SHIFT(31), 0xFFFFFFFF);
+  weight_shift = weight_shift % 31;
 
   // Write out our carries for the last line in this group. Only groups 0 to H/WMUL-1 need to write carries out.
   // Group H/WMUL is a duplicate of group 0 (producing the same results) so we don't care about that group writing out,
@@ -1553,7 +1544,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, u32 posROE, P(i6
     u32 ntwE = 0;
     if (NTT_WEIGHT_TABLE) { ntwE = ntwLoad2(nttWeights, ntwIdx, i, ntwKept[i]); }
 #if PFA
-    combo_counter = pfaComboI(lowMe, i, line, 31, bigword_weight_shift_minus1, 0);
+    combo_counter = pfaComboI(lowMe, i, line, 31, bigword_weight_shift_minus1, NTT_FWD_SHIFT(31));
 #endif
     // Generate the second weight shift
     u32 weight_shift0 = weight_shift;
@@ -1563,7 +1554,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, u32 posROE, P(i6
     // Generate big-word/little-word flag, propagate final carry
     bool biglit0 = frac_bits <= FRAC_BPW_HI;
     if (NTT_WEIGHT_TABLE) {
-      weight_shift0 = ntwShl31(ntwE, 0, log2_NWORDS + 1); weight_shift1 = ntwShl31(ntwE, 1, log2_NWORDS + 1);
+      weight_shift0 = ntwShr31(ntwE, 0); weight_shift1 = ntwShr31(ntwE, 1);
       biglit0 = ntwE & NTW_BIG0;
     }
     wu[i] = carryFinal(wu[i], carry[i], biglit0);
@@ -1691,16 +1682,9 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, u32 posROE, P(i6
 
   const u64 combo_step = make_u64(bigword_weight_shift_minus1, FRAC_BPW_HI);
   const u64 combo_bigstep = (comboFracBits(G_W * H * 2 - 1) + make_u64((G_W * H * 2 - 1) * bigword_weight_shift_minus1, 0)) % ((u64) 31 << 32);
-  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1, 0xFFFFFFFF);
+  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1 + NTT_INV_SHIFT(31), 0xFFFFFFFF);
   weight_shift = weight_shift % 31;
-  u64 starting_combo_counter = combo_counter;     // Save starting counter before adding log2_NWORDS+1 for applying weights after carry propagation
-
-  // We also adjust shift amount for the fact that NTT returns results multiplied by 2*NWORDS.
-  const u32 log2_NWORDS = (WIDTH == 256 ? 8 : WIDTH == 512 ? 9 : WIDTH == 1024 ? 10 : WIDTH == 2048 ? 11 : 12) +
-                          LOG2_MIDDLE_NTT +
-                          (SMALL_HEIGHT == 256 ? 8 : SMALL_HEIGHT == 512 ? 9 : SMALL_HEIGHT == 1024 ? 10 : SMALL_HEIGHT == 2048 ? 11 : 12) + 1;
-  weight_shift = weight_shift + log2_NWORDS + 1;
-  if (weight_shift > 31) weight_shift -= 31;
+  // The first loop's shifts are k + NTT_INV_SHIFT, the second's k + NTT_FWD_SHIFT (see weight.cl)
 
   // Apply the inverse weights and carry propagate pairs to generate the output carries
 
@@ -1714,7 +1698,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, u32 posROE, P(i6
     u32 ntwE = 0;
     if (NTT_WEIGHT_TABLE) { ntwE = ntwKept[i] = ntwLoad1(nttWeights, ntwIdx, i); }
 #if PFA
-    combo_counter = pfaComboI(lowMe, i, line, 31, bigword_weight_shift_minus1, log2_NWORDS + 1);
+    combo_counter = pfaComboI(lowMe, i, line, 31, bigword_weight_shift_minus1, NTT_INV_SHIFT(31));
 #endif
     // Generate the FP32 weights and second GF31 weight shift
     bool wrap = NTT_WEIGHT_TABLE ? (ntwE & NTW_WRAP) != 0 : frac_bits > base_frac_bits;
@@ -1750,7 +1734,11 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, u32 posROE, P(i6
     combo_counter += combo_bigstep;
     if (weight_shift > 31) weight_shift -= 31;
   }
-  combo_counter = starting_combo_counter;     // Restore starting counter for applying weights after carry propagation
+  // Restart the counter for the second loop.  Recomputed rather than saved before the first:  4:512:8:512 carryFused on an RTX 5080
+  // 121 us vs 129, and with NTT_WEIGHT_TABLE both loops start from the same counter, which the compiler then keeps live across the
+  // FFT with all of the first loop's shifts and flags (253 us)
+  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1 + NTT_FWD_SHIFT(31), 0xFFFFFFFF);
+  weight_shift = weight_shift % 31;
 
   // Write out our carries for the last line in this group. Only groups 0 to H/WMUL-1 need to write carries out.
   // Group H/WMUL is a duplicate of group 0 (producing the same results) so we don't care about that group writing out,
@@ -1873,7 +1861,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, u32 posROE, P(i6
     u32 ntwE = 0;
     if (NTT_WEIGHT_TABLE) { ntwE = ntwLoad2(nttWeights, ntwIdx, i, ntwKept[i]); }
 #if PFA
-    combo_counter = pfaComboI(lowMe, i, line, 31, bigword_weight_shift_minus1, 0);
+    combo_counter = pfaComboI(lowMe, i, line, 31, bigword_weight_shift_minus1, NTT_FWD_SHIFT(31));
 #endif
     bool wrap = NTT_WEIGHT_TABLE ? (ntwE & NTW_WRAP) != 0 : frac_bits > base_frac_bits;
     bool wrap1 = NTT_WEIGHT_TABLE ? (ntwE & NTW_WRAP1) != 0 : frac_bits + FRAC_BPW_HI > FRAC_BPW_HI;
@@ -1891,7 +1879,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, u32 posROE, P(i6
     // Generate big-word/little-word flag, propagate final carry
     bool biglit0 = frac_bits <= FRAC_BPW_HI;
     if (NTT_WEIGHT_TABLE) {
-      weight_shift0 = ntwShl31(ntwE, 0, log2_NWORDS + 1); weight_shift1 = ntwShl31(ntwE, 1, log2_NWORDS + 1);
+      weight_shift0 = ntwShr31(ntwE, 0); weight_shift1 = ntwShr31(ntwE, 1);
       biglit0 = ntwE & NTW_BIG0;
     }
     wu[i] = carryFinal(wu[i], carry[i], biglit0);
@@ -2021,16 +2009,9 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, u32 posROE, P(i6
 
   const u64 combo_step = make_u64(bigword_weight_shift_minus1, FRAC_BPW_HI);
   const u64 combo_bigstep = (comboFracBits(G_W * H * 2 - 1) + make_u64((G_W * H * 2 - 1) * bigword_weight_shift_minus1, 0)) % ((u64) 61 << 32);
-  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1, 0xFFFFFFFF);
+  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1 + NTT_INV_SHIFT(61), 0xFFFFFFFF);
   weight_shift = weight_shift % 61;
-  u64 starting_combo_counter = combo_counter;     // Save starting counter before adding log2_NWORDS+1 for applying weights after carry propagation
-
-  // We also adjust shift amount for the fact that NTT returns results multiplied by 2*NWORDS.
-  const u32 log2_NWORDS = (WIDTH == 256 ? 8 : WIDTH == 512 ? 9 : WIDTH == 1024 ? 10 : WIDTH == 2048 ? 11 : 12) +
-                          LOG2_MIDDLE_NTT +
-                          (SMALL_HEIGHT == 256 ? 8 : SMALL_HEIGHT == 512 ? 9 : SMALL_HEIGHT == 1024 ? 10 : SMALL_HEIGHT == 2048 ? 11 : 12) + 1;
-  weight_shift = weight_shift + log2_NWORDS + 1;
-  if (weight_shift > 61) weight_shift -= 61;
+  // The first loop's shifts are k + NTT_INV_SHIFT, the second's k + NTT_FWD_SHIFT (see weight.cl)
 
   // Apply the inverse weights and carry propagate pairs to generate the output carries
 
@@ -2044,7 +2025,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, u32 posROE, P(i6
     u32 ntwE = 0;
     if (NTT_WEIGHT_TABLE) { ntwE = ntwKept[i] = ntwLoad1(nttWeights, ntwIdx, i); }
 #if PFA
-    combo_counter = pfaComboI(lowMe, i, line, 61, bigword_weight_shift_minus1, log2_NWORDS + 1);
+    combo_counter = pfaComboI(lowMe, i, line, 61, bigword_weight_shift_minus1, NTT_INV_SHIFT(61));
 #endif
     // Generate the FP32 weights and second GF61 weight shift
     bool wrap = NTT_WEIGHT_TABLE ? (ntwE & NTW_WRAP) != 0 : frac_bits > base_frac_bits;
@@ -2081,7 +2062,11 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, u32 posROE, P(i6
     combo_counter += combo_bigstep;
     if (weight_shift > 61) weight_shift -= 61;
   }
-  combo_counter = starting_combo_counter;     // Restore starting counter for applying weights after carry propagation
+  // Restart the counter for the second loop.  Recomputed rather than saved before the first:  4:512:8:512 carryFused on an RTX 5080
+  // 121 us vs 129, and with NTT_WEIGHT_TABLE both loops start from the same counter, which the compiler then keeps live across the
+  // FFT with all of the first loop's shifts and flags (253 us)
+  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1 + NTT_FWD_SHIFT(61), 0xFFFFFFFF);
+  weight_shift = weight_shift % 61;
 
   // Write out our carries for the last line in this group. Only groups 0 to H/WMUL-1 need to write carries out.
   // Group H/WMUL is a duplicate of group 0 (producing the same results) so we don't care about that group writing out,
@@ -2204,7 +2189,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, u32 posROE, P(i6
     u32 ntwE = 0;
     if (NTT_WEIGHT_TABLE) { ntwE = ntwLoad2(nttWeights, ntwIdx, i, ntwKept[i]); }
 #if PFA
-    combo_counter = pfaComboI(lowMe, i, line, 61, bigword_weight_shift_minus1, 0);
+    combo_counter = pfaComboI(lowMe, i, line, 61, bigword_weight_shift_minus1, NTT_FWD_SHIFT(61));
 #endif
     // Calculate inverse weights
     bool wrap = NTT_WEIGHT_TABLE ? (ntwE & NTW_WRAP) != 0 : frac_bits > base_frac_bits;
@@ -2223,7 +2208,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, u32 posROE, P(i6
     // Generate big-word/little-word flag, propagate final carry
     bool biglit0 = frac_bits <= FRAC_BPW_HI;
     if (NTT_WEIGHT_TABLE) {
-      weight_shift0 = ntwShl61(ntwE, 0, log2_NWORDS + 1); weight_shift1 = ntwShl61(ntwE, 1, log2_NWORDS + 1);
+      weight_shift0 = ntwShr61(ntwE, 0); weight_shift1 = ntwShr61(ntwE, 1);
       biglit0 = ntwE & NTW_BIG0;
     }
     wu[i] = carryFinal(wu[i], carry[i], biglit0);
@@ -2339,21 +2324,13 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, u32 posROE, P(i6
 
   const u64 m31_combo_step = make_u64(m31_bigword_weight_shift_minus1, FRAC_BPW_HI);
   const u64 m31_combo_bigstep = (comboFracBits(G_W * H * 2 - 1) + make_u64((G_W * H * 2 - 1) * m31_bigword_weight_shift_minus1, 0)) % ((u64) 31 << 32);
-  m31_combo_counter = comboFracBits(word_index) + make_u64(word_index * m31_bigword_weight_shift_minus1, 0xFFFFFFFF);
+  m31_combo_counter = comboFracBits(word_index) + make_u64(word_index * m31_bigword_weight_shift_minus1 + NTT_INV_SHIFT(31), 0xFFFFFFFF);
   m31_weight_shift = m31_weight_shift % 31;
-  u64 m31_starting_combo_counter = m31_combo_counter;     // Save starting counter before adding log2_NWORDS+1 for applying weights after carry propagation
+  // The first loop's shifts are k + NTT_INV_SHIFT, the second's k + NTT_FWD_SHIFT (see weight.cl)
   const u64 m61_combo_step = make_u64(m61_bigword_weight_shift_minus1, FRAC_BPW_HI);
   const u64 m61_combo_bigstep = (comboFracBits(G_W * H * 2 - 1) + make_u64((G_W * H * 2 - 1) * m61_bigword_weight_shift_minus1, 0)) % ((u64) 61 << 32);
-  m61_combo_counter = comboFracBits(word_index) + make_u64(word_index * m61_bigword_weight_shift_minus1, 0xFFFFFFFF);
+  m61_combo_counter = comboFracBits(word_index) + make_u64(word_index * m61_bigword_weight_shift_minus1 + NTT_INV_SHIFT(61), 0xFFFFFFFF);
   m61_weight_shift = m61_weight_shift % 61;
-  u64 m61_starting_combo_counter = m61_combo_counter;     // Save starting counter before adding log2_NWORDS+1 for applying weights after carry propagation
-
-  // We also adjust shift amount for the fact that NTT returns results multiplied by 2*NWORDS.
-  const u32 log2_NWORDS = (WIDTH == 256 ? 8 : WIDTH == 512 ? 9 : WIDTH == 1024 ? 10 : WIDTH == 2048 ? 11 : 12) +
-                          LOG2_MIDDLE_NTT +
-                          (SMALL_HEIGHT == 256 ? 8 : SMALL_HEIGHT == 512 ? 9 : SMALL_HEIGHT == 1024 ? 10 : SMALL_HEIGHT == 2048 ? 11 : 12) + 1;
-  m31_weight_shift = adjust_m31_weight_shift(m31_weight_shift + log2_NWORDS + 1);
-  m61_weight_shift = adjust_m61_weight_shift(m61_weight_shift + log2_NWORDS + 1);
 
   // With NTT_WEIGHT_TABLE the weight shifts and big-word flags come from the table (see weight.cl) and the counters go unused
   u32 ntwIdx = line * WIDTH + lowMe;
@@ -2364,17 +2341,14 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, u32 posROE, P(i6
   #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
   for (u32 i = 0; i < NW; ++i) {
 #if PFA
-    m31_combo_counter = pfaComboI(lowMe, i, line, 31, m31_bigword_weight_shift_minus1, log2_NWORDS + 1);
-    m61_combo_counter = pfaComboI(lowMe, i, line, 61, m61_bigword_weight_shift_minus1, log2_NWORDS + 1);
+    m31_combo_counter = pfaComboI(lowMe, i, line, 31, m31_bigword_weight_shift_minus1, NTT_INV_SHIFT(31));
+    m61_combo_counter = pfaComboI(lowMe, i, line, 61, m61_bigword_weight_shift_minus1, NTT_INV_SHIFT(61));
 #endif
     // Generate the second weight shifts
     u32 m31_weight_shift0 = m31_weight_shift;
-    m31_combo_counter += m31_combo_step;
-    m31_weight_shift = adjust_m31_weight_shift(m31_weight_shift);
-    u32 m31_weight_shift1 = m31_weight_shift;
     u32 m61_weight_shift0 = m61_weight_shift;
-    m61_combo_counter += m61_combo_step;
-    m61_weight_shift = adjust_m61_weight_shift(m61_weight_shift);
+    CF_HI32_STEP(m31_combo_step, m61_combo_step);
+    u32 m31_weight_shift1 = m31_weight_shift;
     u32 m61_weight_shift1 = m61_weight_shift;
 
     // Generate big-word/little-word flags
@@ -2397,13 +2371,13 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, u32 posROE, P(i6
                       LL != 0, (LL & (i == 0) & (line==0) & (me == 0)) ? -2 : 0, biglit0, biglit1, &carry[i], &roundMax, &carryMax);
 
     // Generate weight shifts and frac_bits for next pair
-    m31_combo_counter += m31_combo_bigstep;
-    m31_weight_shift = adjust_m31_weight_shift(m31_weight_shift);
-    m61_combo_counter += m61_combo_bigstep;
-    m61_weight_shift = adjust_m61_weight_shift(m61_weight_shift);
+    CF_HI32_STEP(m31_combo_bigstep, m61_combo_bigstep);
   }
-  m31_combo_counter = m31_starting_combo_counter;     // Restore starting counter for applying weights after carry propagation
-  m61_combo_counter = m61_starting_combo_counter;
+  // Restart the counters for the second loop, recomputed (see the GF31 kernels)
+  m31_combo_counter = comboFracBits(word_index) + make_u64(word_index * m31_bigword_weight_shift_minus1 + NTT_FWD_SHIFT(31), 0xFFFFFFFF);
+  m31_weight_shift = m31_weight_shift % 31;
+  m61_combo_counter = comboFracBits(word_index) + make_u64(word_index * m61_bigword_weight_shift_minus1 + NTT_FWD_SHIFT(61), 0xFFFFFFFF);
+  m61_weight_shift = m61_weight_shift % 61;
 
   // Write out our carries for the last line in this group. Only groups 0 to H/WMUL-1 need to write carries out.
   // Group H/WMUL is a duplicate of group 0 (producing the same results) so we don't care about that group writing out,
@@ -2524,24 +2498,21 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, u32 posROE, P(i6
   #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
   for (i32 i = 0; i < NW; ++i) {
 #if PFA
-    m31_combo_counter = pfaComboI(lowMe, i, line, 31, m31_bigword_weight_shift_minus1, 0);
-    m61_combo_counter = pfaComboI(lowMe, i, line, 61, m61_bigword_weight_shift_minus1, 0);
+    m31_combo_counter = pfaComboI(lowMe, i, line, 31, m31_bigword_weight_shift_minus1, NTT_FWD_SHIFT(31));
+    m61_combo_counter = pfaComboI(lowMe, i, line, 61, m61_bigword_weight_shift_minus1, NTT_FWD_SHIFT(61));
 #endif
     // Generate the second weight shifts
     u32 m31_weight_shift0 = m31_weight_shift;
-    m31_combo_counter += m31_combo_step;
-    m31_weight_shift = adjust_m31_weight_shift(m31_weight_shift);
-    u32 m31_weight_shift1 = m31_weight_shift;
     u32 m61_weight_shift0 = m61_weight_shift;
-    m61_combo_counter += m61_combo_step;
-    m61_weight_shift = adjust_m61_weight_shift(m61_weight_shift);
+    CF_HI32_STEP(m31_combo_step, m61_combo_step);
+    u32 m31_weight_shift1 = m31_weight_shift;
     u32 m61_weight_shift1 = m61_weight_shift;
     // Generate big-word/little-word flag, propagate final carry
     bool biglit0 = frac_bits <= FRAC_BPW_HI;
     if (NTT_WEIGHT_TABLE) {
       u32 e = ntwLoad2(nttWeights, ntwIdx, i, ntwKept[i]);
-      m31_weight_shift0 = ntwShl31(e, 0, log2_NWORDS + 1); m31_weight_shift1 = ntwShl31(e, 1, log2_NWORDS + 1);
-      m61_weight_shift0 = ntwShl61(e, 0, log2_NWORDS + 1); m61_weight_shift1 = ntwShl61(e, 1, log2_NWORDS + 1);
+      m31_weight_shift0 = ntwShr31(e, 0); m31_weight_shift1 = ntwShr31(e, 1);
+      m61_weight_shift0 = ntwShr61(e, 0); m61_weight_shift1 = ntwShr61(e, 1);
       biglit0 = e & NTW_BIG0;
     }
     wu[i] = carryFinal(wu[i], carry[i], biglit0);
@@ -2549,10 +2520,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, u32 posROE, P(i6
     u61[i] = U2(shl(make_Z61(wu[i].x), m61_weight_shift0), shl(make_Z61(wu[i].y), m61_weight_shift1));
 
     // Generate weight shifts and frac_bits for next pair
-    m31_combo_counter += m31_combo_bigstep;
-    m31_weight_shift = adjust_m31_weight_shift(m31_weight_shift);
-    m61_combo_counter += m61_combo_bigstep;
-    m61_weight_shift = adjust_m61_weight_shift(m61_weight_shift);
+    CF_HI32_STEP(m31_combo_bigstep, m61_combo_bigstep);
   }
 
   fft_WIDTH2(lds31, u31, smallTrig31, WMUL, lowMe);
@@ -2675,21 +2643,13 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, u32 posROE, P(i6
 
   const u64 m31_combo_step = make_u64(m31_bigword_weight_shift_minus1, FRAC_BPW_HI);
   const u64 m31_combo_bigstep = (comboFracBits(G_W * H * 2 - 1) + make_u64((G_W * H * 2 - 1) * m31_bigword_weight_shift_minus1, 0)) % ((u64) 31 << 32);
-  m31_combo_counter = comboFracBits(word_index) + make_u64(word_index * m31_bigword_weight_shift_minus1, 0xFFFFFFFF);
+  m31_combo_counter = comboFracBits(word_index) + make_u64(word_index * m31_bigword_weight_shift_minus1 + NTT_INV_SHIFT(31), 0xFFFFFFFF);
   m31_weight_shift = m31_weight_shift % 31;
-  u64 m31_starting_combo_counter = m31_combo_counter;     // Save starting counter before adding log2_NWORDS+1 for applying weights after carry propagation
+  // The first loop's shifts are k + NTT_INV_SHIFT, the second's k + NTT_FWD_SHIFT (see weight.cl)
   const u64 m61_combo_step = make_u64(m61_bigword_weight_shift_minus1, FRAC_BPW_HI);
   const u64 m61_combo_bigstep = (comboFracBits(G_W * H * 2 - 1) + make_u64((G_W * H * 2 - 1) * m61_bigword_weight_shift_minus1, 0)) % ((u64) 61 << 32);
-  m61_combo_counter = comboFracBits(word_index) + make_u64(word_index * m61_bigword_weight_shift_minus1, 0xFFFFFFFF);
+  m61_combo_counter = comboFracBits(word_index) + make_u64(word_index * m61_bigword_weight_shift_minus1 + NTT_INV_SHIFT(61), 0xFFFFFFFF);
   m61_weight_shift = m61_weight_shift % 61;
-  u64 m61_starting_combo_counter = m61_combo_counter;     // Save starting counter before adding log2_NWORDS+1 for applying weights after carry propagation
-
-  // We also adjust shift amount for the fact that NTT returns results multiplied by 2*NWORDS.
-  const u32 log2_NWORDS = (WIDTH == 256 ? 8 : WIDTH == 512 ? 9 : WIDTH == 1024 ? 10 : WIDTH == 2048 ? 11 : 12) +
-                          LOG2_MIDDLE_NTT +
-                          (SMALL_HEIGHT == 256 ? 8 : SMALL_HEIGHT == 512 ? 9 : SMALL_HEIGHT == 1024 ? 10 : SMALL_HEIGHT == 2048 ? 11 : 12) + 1;
-  m31_weight_shift = adjust_m31_weight_shift(m31_weight_shift + log2_NWORDS + 1);
-  m61_weight_shift = adjust_m61_weight_shift(m61_weight_shift + log2_NWORDS + 1);
 
   // Apply the inverse weights and carry propagate pairs to generate the output carries
 
@@ -2703,8 +2663,8 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, u32 posROE, P(i6
     u32 ntwE = 0;
     if (NTT_WEIGHT_TABLE) { ntwE = ntwKept[i] = ntwLoad1(nttWeights, ntwIdx, i); }
 #if PFA
-    m31_combo_counter = pfaComboI(lowMe, i, line, 31, m31_bigword_weight_shift_minus1, log2_NWORDS + 1);
-    m61_combo_counter = pfaComboI(lowMe, i, line, 61, m61_bigword_weight_shift_minus1, log2_NWORDS + 1);
+    m31_combo_counter = pfaComboI(lowMe, i, line, 31, m31_bigword_weight_shift_minus1, NTT_INV_SHIFT(31));
+    m61_combo_counter = pfaComboI(lowMe, i, line, 61, m61_bigword_weight_shift_minus1, NTT_INV_SHIFT(61));
 #endif
     // Generate the FP32 weights and second GF31 and GF61 weight shift
     bool wrap = NTT_WEIGHT_TABLE ? (ntwE & NTW_WRAP) != 0 : frac_bits > base_frac_bits;
@@ -2716,12 +2676,9 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, u32 posROE, P(i6
       else { pfaWeightsI(lowMe, i, line, THREAD_WEIGHTS, &pw0, &pw1); } invWeight1 = pw0.x; invWeight2 = pw1.x; }
 #endif
     u32 m31_weight_shift0 = m31_weight_shift;
-    m31_combo_counter += m31_combo_step;
-    m31_weight_shift = adjust_m31_weight_shift(m31_weight_shift);
-    u32 m31_weight_shift1 = m31_weight_shift;
     u32 m61_weight_shift0 = m61_weight_shift;
-    m61_combo_counter += m61_combo_step;
-    m61_weight_shift = adjust_m61_weight_shift(m61_weight_shift);
+    CF_HI32_STEP(m31_combo_step, m61_combo_step);
+    u32 m31_weight_shift1 = m31_weight_shift;
     u32 m61_weight_shift1 = m61_weight_shift;
 
     // Generate big-word/little-word flags
@@ -2742,13 +2699,13 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, u32 posROE, P(i6
                       LL != 0, CFCARRY((LL & (i == 0) & (line==0) & (me == 0)) ? -2 : 0), biglit0, biglit1, &carry[i], &roundMax, &carryMax);
 
     // Generate weight shifts and frac_bits for next pair
-    m31_combo_counter += m31_combo_bigstep;
-    m31_weight_shift = adjust_m31_weight_shift(m31_weight_shift);
-    m61_combo_counter += m61_combo_bigstep;
-    m61_weight_shift = adjust_m61_weight_shift(m61_weight_shift);
+    CF_HI32_STEP(m31_combo_bigstep, m61_combo_bigstep);
   }
-  m31_combo_counter = m31_starting_combo_counter;     // Restore starting counter for applying weights after carry propagation
-  m61_combo_counter = m61_starting_combo_counter;
+  // Restart the counters for the second loop, recomputed (see the GF31 kernels)
+  m31_combo_counter = comboFracBits(word_index) + make_u64(word_index * m31_bigword_weight_shift_minus1 + NTT_FWD_SHIFT(31), 0xFFFFFFFF);
+  m31_weight_shift = m31_weight_shift % 31;
+  m61_combo_counter = comboFracBits(word_index) + make_u64(word_index * m61_bigword_weight_shift_minus1 + NTT_FWD_SHIFT(61), 0xFFFFFFFF);
+  m61_weight_shift = m61_weight_shift % 61;
 
   // Write out our carries for the last line in this group. Only groups 0 to H/WMUL-1 need to write carries out.
   // Group H/WMUL is a duplicate of group 0 (producing the same results) so we don't care about that group writing out,
@@ -2871,8 +2828,8 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, u32 posROE, P(i6
     u32 ntwE = 0;
     if (NTT_WEIGHT_TABLE) { ntwE = ntwLoad2(nttWeights, ntwIdx, i, ntwKept[i]); }
 #if PFA
-    m31_combo_counter = pfaComboI(lowMe, i, line, 31, m31_bigword_weight_shift_minus1, 0);
-    m61_combo_counter = pfaComboI(lowMe, i, line, 61, m61_bigword_weight_shift_minus1, 0);
+    m31_combo_counter = pfaComboI(lowMe, i, line, 31, m31_bigword_weight_shift_minus1, NTT_FWD_SHIFT(31));
+    m61_combo_counter = pfaComboI(lowMe, i, line, 61, m61_bigword_weight_shift_minus1, NTT_FWD_SHIFT(61));
 #endif
     // Calculate inverse weights
     bool wrap = NTT_WEIGHT_TABLE ? (ntwE & NTW_WRAP) != 0 : frac_bits > base_frac_bits;
@@ -2885,18 +2842,15 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, u32 posROE, P(i6
 #endif
     // Generate the second weight shifts
     u32 m31_weight_shift0 = m31_weight_shift;
-    m31_combo_counter += m31_combo_step;
-    m31_weight_shift = adjust_m31_weight_shift(m31_weight_shift);
-    u32 m31_weight_shift1 = m31_weight_shift;
     u32 m61_weight_shift0 = m61_weight_shift;
-    m61_combo_counter += m61_combo_step;
-    m61_weight_shift = adjust_m61_weight_shift(m61_weight_shift);
+    CF_HI32_STEP(m31_combo_step, m61_combo_step);
+    u32 m31_weight_shift1 = m31_weight_shift;
     u32 m61_weight_shift1 = m61_weight_shift;
     // Generate big-word/little-word flag, propagate final carry
     bool biglit0 = frac_bits <= FRAC_BPW_HI;
     if (NTT_WEIGHT_TABLE) {
-      m31_weight_shift0 = ntwShl31(ntwE, 0, log2_NWORDS + 1); m31_weight_shift1 = ntwShl31(ntwE, 1, log2_NWORDS + 1);
-      m61_weight_shift0 = ntwShl61(ntwE, 0, log2_NWORDS + 1); m61_weight_shift1 = ntwShl61(ntwE, 1, log2_NWORDS + 1);
+      m31_weight_shift0 = ntwShr31(ntwE, 0); m31_weight_shift1 = ntwShr31(ntwE, 1);
+      m61_weight_shift0 = ntwShr61(ntwE, 0); m61_weight_shift1 = ntwShr61(ntwE, 1);
       biglit0 = ntwE & NTW_BIG0;
     }
     wu[i] = carryFinal(wu[i], carry[i], biglit0);
@@ -2906,10 +2860,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, u32 posROE, P(i6
     u61[i] = U2(shl(make_Z61(wu[i].x), m61_weight_shift0), shl(make_Z61(wu[i].y), m61_weight_shift1));
 
     // Generate weight shifts and frac_bits for next pair
-    m31_combo_counter += m31_combo_bigstep;
-    m31_weight_shift = adjust_m31_weight_shift(m31_weight_shift);
-    m61_combo_counter += m61_combo_bigstep;
-    m61_weight_shift = adjust_m61_weight_shift(m61_weight_shift);
+    CF_HI32_STEP(m31_combo_bigstep, m61_combo_bigstep);
   }
 
   // To save a few F32 ops we do the first butterfly of the radix-4 or radix-8 step here using FMA to apply half of the weights (see FFT64 above).

@@ -401,19 +401,6 @@ u32 pfaFpTailTrigBase(u32 line) { return (line / PFA_TW * PFA_L + PFA * (line % 
 #define MIDDLE_IN_INDEX(i, y)   (i)
 #endif
 
-// 2 is a primitive q-th root of unity mod Mq, so the NWORDS-th root of two used by the IBDWT weights is 2^(NWORDS^-1 mod q).
-// For a power-of-two NWORDS that is 2^(2^(q-1) / NWORDS) as 2^(q-1) == 1 mod q.  With PFA, NWORDS is PFA times a power of two
-// and the host passes PFA_RINV61 = PFA^-1 mod 61 and PFA_RINV31 = PFA^-1 mod 31.
-#if PFA
-#define LOG2_ROOT_TWO61 ((u32) (((((u64) 1 << 60) / (NWORDS / PFA)) % 61) * PFA_RINV61 % 61))
-#define LOG2_ROOT_TWO31 ((u32) (((((u64) 1 << 30) / (NWORDS / PFA)) % 31) * PFA_RINV31 % 31))
-#else
-#define LOG2_ROOT_TWO61 ((u32) ((((u64) 1 << 60) / NWORDS) % 61))
-#define LOG2_ROOT_TWO31 ((u32) ((((u64) 1 << 30) / NWORDS) % 31))
-#endif
-// log2 of MIDDLE's share of the NTT's output scale.  With PFA the factor PFA is removed in fftMiddleOut, see pfaTwiddleInv, leaving PFA_M2.
-#define LOG2_MIDDLE_NTT (PFA ? (MIDDLE / PFA == 8 ? 3 : MIDDLE / PFA == 4 ? 2 : MIDDLE / PFA == 2 ? 1 : 0) : MIDDLE == 1 ? 0 : MIDDLE == 2 ? 1 : MIDDLE == 4 ? 2 : MIDDLE == 8 ? 3 : 4)
-
 // The host sets NO_FP64 for devices without cl_khr_fp64 (e.g. Mesa rusticl on AMD).  Such devices can still run the FFT types
 // that have no FP64 data (M31+M61, M61, and the FP32 hybrids).  All uses of double must then be compiled out.
 #if !defined(NO_FP64)
@@ -1281,12 +1268,16 @@ void dependentLaunchWait() {
 
 // carryFused of the NTT types (all but FFT64 and FFT32) reads its weight shifts and big-word flags from a table (see weight.cl):
 // 1 = one table of NWORDS / 2 entries kept in registers between the two weight loops, 2 = the same table reloaded for the second
-// loop, 3 = a second table of NWORDS / 2 entries for the second loop.
+// loop.  Both loops use the same shifts (see weight.cl).
 #ifndef NTT_WEIGHT_TABLE
 #define NTT_WEIGHT_TABLE 0
 #endif
-#if NTT_WEIGHT_TABLE < 0 || NTT_WEIGHT_TABLE > 3
-#error NTT_WEIGHT_TABLE must be 0, 1, 2 or 3
+#if NTT_WEIGHT_TABLE == 3                // Was a second table for the second loop, which no longer needs one:  taken as 2
+#undef NTT_WEIGHT_TABLE
+#define NTT_WEIGHT_TABLE 2
+#endif
+#if NTT_WEIGHT_TABLE < 0 || NTT_WEIGHT_TABLE > 2
+#error NTT_WEIGHT_TABLE must be 0, 1 or 2
 #endif
 
 // With INPLACE the middle kernels transpose TILE x TILE tiles, and the in-place memory layout (see middle.cl) is built from them.

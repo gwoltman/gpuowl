@@ -95,9 +95,12 @@ float invWeightM132(u32 N, u64 E, u32 H, u32 line, u32 col, u32 rep) {
 }
 
 // NTT_WEIGHT_TABLE: carryFused's weight shifts and flags, one u32 per pair of words at line * W + column, laid out as weight.cl
-// describes.  mode 3 appends a second table for the second (forward weight) loop.  The FP32 wrap flags and, without PFA, the
-// big-word flags repeat the kernels' own frac_bits arithmetic, so the table gives exactly what the kernels would compute.
-vector<u32> nttWeightTable(FFTConfig fft, u64 E, u32 W, u32 H, u32 nW, bool nvidiaOpenCL, int mode) {
+// describes.  The FP32 wrap flags and, without PFA, the big-word flags repeat the kernels' own frac_bits arithmetic, so the table
+// gives exactly what the kernels would compute.
+// A word's weight is 2^k (k its rotation below).  The unnormalized NTT round trip multiplies by 2^e (2 * NWORDS), so the inverse weight
+// would be 2^-(k + e).  The forward weights are instead 2^(k - e):  a product of two transforms then carries 2^-2e, and the inverse
+// weight is 2^-(k - e), the forward one's inverse.  So both of carryFused's loops use the one shift u = k - e mod q, shr by u then shl by u.
+vector<u32> nttWeightTable(FFTConfig fft, u64 E, u32 W, u32 H, u32 nW, bool nvidiaOpenCL) {
   u32 const N = 2u * W * H;
   u32 const groupWidth = W / nW;
   bool const has31 = fft.NTT_GF31, has61 = fft.NTT_GF61, wraps = fft.FFT_FP32;
@@ -105,10 +108,9 @@ vector<u32> nttWeightTable(FFTConfig fft, u64 E, u32 W, u32 H, u32 nW, bool nvid
   u32 const BH = H / R, L = W * BH, rem = u32(E % N);
   auto inverse = [](u32 a, u32 q) { for (u32 x = 1; x < q; ++x) { if (u64(a) * x % q == 1) { return x; } } throw "NTT weight inverse missing"; };
   u32 const linv = R == 1 ? 0 : inverse(L % R, R), r31 = inverse(N % 31, 31), r61 = inverse(N % 61, 61);
-  u32 const e = std::countr_zero(N / R) + 1;    // carryFused's log2_NWORDS + 1
+  u32 const e = std::countr_zero(N / R) + 1;    // NTT_LOG2_2N, log2 of 2 * NWORDS without PFA's odd factor
   auto ceilPart = [&](u32 word) { u64 v = u64(word) * rem; return v / N + (v % N != 0); };
   auto rotation = [&](u32 word, u32 q, u32 inv) { return u32((ceilPart(word) % q + q - u64(word % q) * (rem % q) * inv % q) % q); };
-  auto adjust = [](u32 v, u32 q) { return v > q ? v - q : v; };     // adjust_m31/m61_weight_shift
 
   // FRAC_BPW_HI / FRAC_BPW_LO and fracBits as in clDefines and weight.cl
   u64 const bpw = (u64((u64(E % N) << 32) / N) << 32) + (((u64(E % N) << 32) % N) << 32) / N - 1;
@@ -116,7 +118,7 @@ vector<u32> nttWeightTable(FFTConfig fft, u64 E, u32 W, u32 H, u32 nW, bool nvid
   bool const pow2 = !(N & (N - 1));
   auto fracBits = [&](u32 i) { return pow2 ? i * (hi + 1) - 1 : i * hi + u32((u64(i) * lo) >> 32) - 1; };
 
-  vector<u32> table(mode == 3 ? N : N / 2);
+  vector<u32> table(N / 2);
   for (u32 line = 0; line < H; ++line) {
     for (u32 x = 0; x < W; ++x) {
       u32 const a = x * BH + line % BH;
@@ -137,20 +139,12 @@ vector<u32> nttWeightTable(FFTConfig fft, u64 E, u32 W, u32 H, u32 nW, bool nvid
         big1 = ceilPart(word + 2) > ceilPart(word + 1);
         if (wraps) { wrap = fracBits(word) > fracBits(2 * x * BH); wrap1 = fracBits(word) + hi > hi; }    // pfaWeightsOf's tests
       }
-      // Shifts as shr amounts: the inverse weight (with log2_NWORDS + 1) in the first loop, the weight in the second
-      u32 const k31[2] = {has31 ? rotation(word, 31, r31) : 0, has31 ? rotation(word + 1, 31, r31) : 0};
-      u32 const k61[2] = {has61 ? rotation(word, 61, r61) : 0, has61 ? rotation(word + 1, 61, r61) : 0};
-      u32 inv31[2], fwd31[2], inv61[2], fwd61[2];
-      for (u32 w = 0; w < 2; ++w) {
-        inv31[w] = has31 ? adjust(k31[w] + e, 31) : 0; fwd31[w] = has31 ? 31 - k31[w] : 0;
-        inv61[w] = has61 ? adjust(k61[w] + e, 61) : 0; fwd61[w] = has61 ? 61 - k61[w] : 0;
-      }
-      u32 const flags = (u32(big0) << 10) | (u32(wrap) << 12) | (u32(wrap1) << 13);
-      u32 first = inv31[0] | (inv31[1] << 5) | flags | (u32(big1) << 11) | (inv61[0] << 14) | (inv61[1] << 26);
-      if (mode != 3 && !has61) { first |= (fwd31[0] << 14) | (fwd31[1] << 27); }
-      if (mode != 3 && !has31) { first |= (fwd61[0] << 20) | fwd61[1]; }
-      table[line * W + x] = first;
-      if (mode == 3) { table[N / 2 + line * W + x] = fwd31[0] | (fwd31[1] << 5) | flags | (fwd61[0] << 14) | (fwd61[1] << 26); }
+      // The shared shift u = k - e mod q of each word (see above)
+      auto shift = [&](u32 w, u32 q, u32 inv) { return (rotation(word + w, q, inv) + q - e % q) % q; };
+      u32 const u31[2] = {has31 ? shift(0, 31, r31) : 0, has31 ? shift(1, 31, r31) : 0};
+      u32 const u61[2] = {has61 ? shift(0, 61, r61) : 0, has61 ? shift(1, 61, r61) : 0};
+      u32 const flags = (u32(big0) << 10) | (u32(big1) << 11) | (u32(wrap) << 12) | (u32(wrap1) << 13);
+      table[line * W + x] = u31[0] | (u31[1] << 5) | flags | (u61[0] << 14) | (u61[1] << 26);
     }
   }
   return table;
@@ -270,7 +264,7 @@ Weights genWeights(FFTConfig fft, u64 E, u32 W, u32 H, u32 nW, bool nvidiaGpu, i
 #else
     bool const nvidiaOpenCL = nvidiaGpu;
 #endif
-    vector<u32> const table = nttWeightTable(fft, E, W, H, nW, nvidiaOpenCL, nttTable);
+    vector<u32> const table = nttWeightTable(fft, E, W, H, nW, nvidiaOpenCL);
     size_t const start = weightsIF.size();
     weightsIF.resize(start + (table.size() + 1) / 2);
     memcpy(weightsIF.data() + start, table.data(), table.size() * sizeof(u32));
@@ -479,7 +473,7 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
                             };
   // These keys may be undocumented in help because they are either deprecated, experimental, or developer-only.
   initializer_list<string> const hiddenKeys = {
-                              "NTT_WEIGHT_TABLE",       // NTT types: carryFused's weight shifts from a table, 1-3 (see base.cl), set by -tune
+                              "NTT_WEIGHT_TABLE",       // NTT types: carryFused's weight shifts from a table, 1-2 (see base.cl), set by -tune
                               "TILE64","TILE32",        // INPLACE: transpose tile size 8 or 16 for FP64 and GF61 / FP32 and GF31 (see base.cl), set by -tune
                               "ROWPAD","BLKPAD","MIDPAD", // INPLACE=3: the layout's pads in bytes (see middle.cl).  No better values than the
                                                           // defaults found on RTX 5080, TITAN V and Radeon Pro VII production FFTs

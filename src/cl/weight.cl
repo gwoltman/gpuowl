@@ -1,7 +1,31 @@
 // Copyright (C) Mihai Preda and George Woltman
 
 #define STEP (NWORDS - (EXP % NWORDS))
+
 // bool isBigWord(u32 extra) { return extra < NWORDS - STEP; }
+
+// 2 is a primitive q-th root of unity mod Mq, so the NWORDS-th root of two used by the IBDWT weights is 2^(NWORDS^-1 mod q).
+// For a power-of-two NWORDS that is 2^(2^(q-1) / NWORDS) as 2^(q-1) == 1 mod q.  With PFA, NWORDS is PFA times a power of two
+// and the host passes PFA_RINV61 = PFA^-1 mod 61 and PFA_RINV31 = PFA^-1 mod 31.
+#if PFA
+#define LOG2_ROOT_TWO61 ((u32) (((((u64) 1 << 60) / (NWORDS / PFA)) % 61) * PFA_RINV61 % 61))
+#define LOG2_ROOT_TWO31 ((u32) (((((u64) 1 << 30) / (NWORDS / PFA)) % 31) * PFA_RINV31 % 31))
+#else
+#define LOG2_ROOT_TWO61 ((u32) ((((u64) 1 << 60) / NWORDS) % 61))
+#define LOG2_ROOT_TWO31 ((u32) ((((u64) 1 << 30) / NWORDS) % 31))
+#endif
+// log2 of MIDDLE's share of the NTT's output scale.  With PFA the factor PFA is removed in fftMiddleOut, see pfaTwiddleInv, leaving PFA_M2.
+#define LOG2_MIDDLE_NTT (PFA ? (MIDDLE / PFA == 8 ? 3 : MIDDLE / PFA == 4 ? 2 : MIDDLE / PFA == 2 ? 1 : 0) : MIDDLE == 1 ? 0 : MIDDLE == 2 ? 1 : MIDDLE == 4 ? 2 : MIDDLE == 8 ? 3 : 4)
+// log2 of 2 * NWORDS:  the unnormalized NTT round trip multiplies by 2 * NWORDS (without PFA's odd factor, which fftMiddleOut divides out),
+// which the inverse weight shifts remove.
+#define NTT_LOG2_POW2(x) ((x) == 256 ? 8 : (x) == 512 ? 9 : (x) == 1024 ? 10 : (x) == 2048 ? 11 : 12)
+#define NTT_LOG2_2N (NTT_LOG2_POW2(WIDTH) + LOG2_MIDDLE_NTT + NTT_LOG2_POW2(SMALL_HEIGHT) + 2)
+// The NTT weight shifts:  the weight 2^k of a word is applied as shl by k + NTT_FWD_SHIFT(q) and removed as shr by k + NTT_INV_SHIFT(q).
+// With NTT_WEIGHT_TABLE both are k - NTT_LOG2_2N, so that one shift serves both of carryFused's loops (see nttWeightTable in Gpu.cpp).
+// Without it the forward weights are the stock 2^k, which the counters compute faster (4:512:8:512 carryFused on an RTX 5080 121 us
+// vs 142, for reasons not found in the SASS).
+#define NTT_FWD_SHIFT(q) (NTT_WEIGHT_TABLE ? (q) - NTT_LOG2_2N : 0)
+#define NTT_INV_SHIFT(q) (NTT_WEIGHT_TABLE ? (q) - NTT_LOG2_2N : NTT_LOG2_2N)
 
 // Determine the fractional-bits-per-word for a given FFT word.  The fracbits value is (word * STEP % NWORDS) / NWORDS.
 // The fracbits value is multiplied by 2^32 and truncated to make an integer.  Fracbits can be used to determine weights and big-vs-little-word flags.
@@ -226,22 +250,38 @@ u32 adjust_m61_weight_shift (u32 weight_shift) {
 
 #endif
 
+#if NTT_GF31 && NTT_GF61
+// One step of the two weight counters of carryFused for M31+M61 and FP32+M31+M61 (low word frac_bits, high word the shift).
+// The two counters' low words (frac_bits) are always equal, so only GF31's is kept:  each step adds the low word once and both
+// shifts add their high word plus its carry (4:512:8:512 carryFused on an RTX 5080 119.5 us vs 121.7)
+#if ENABLE_PTX_CF_HI32 && HAS_PTX >= 200
+// The carry as a PTX carry chain:  the frac_bits add sets the carry and both shift adds read it (addc leaves it unchanged).
+// Fewest instructions (1 + 2 per step), but on an RTX 5080 the C version below is faster:  4:512:8:512 carryFused 120.6 us vs 119.5.
+// Off by default; define ENABLE_PTX_CF_HI32 to try it.
+#define CF_HI32_STEP(s31, s61) { u32 lo_ = (u32) (s31), h31_ = (u32) ((s31) >> 32), h61_ = (u32) ((s61) >> 32); \
+    __asm("add.cc.u32 %0, %0, %3;\n\taddc.u32 %1, %1, %4;\n\taddc.u32 %2, %2, %5;" \
+          : "+r"(frac_bits), "+r"(m31_weight_shift), "+r"(m61_weight_shift) : "r"(lo_), "r"(h31_), "r"(h61_)); \
+    m31_weight_shift = adjust_m31_weight_shift(m31_weight_shift); m61_weight_shift = adjust_m61_weight_shift(m61_weight_shift); }
+#else
+#define CF_HI32_STEP(s31, s61) { u32 c = frac_bits > ~(u32) (s31); frac_bits += (u32) (s31); \
+    m31_weight_shift = adjust_m31_weight_shift(m31_weight_shift + (u32) ((s31) >> 32) + c); \
+    m61_weight_shift = adjust_m61_weight_shift(m61_weight_shift + (u32) ((s61) >> 32) + c); }
+#endif
+#endif
+
 /**************************************************************************/
 /*      NTT_WEIGHT_TABLE: carryFused's per-pair weight shifts and flags   */
 /**************************************************************************/
 
 // genWeights builds one u32 per pair of words, at line * WIDTH + column (column lowMe + i * G_W, so adjacent lanes read adjacent
-// words).  The FP hybrids keep it after their FP weights in THREAD_WEIGHTS, the others get it as an argument.  The entry for the
-// first (inverse weight) loop holds:
-//   bits  0-4,  5-9    GF31 inverse weight shifts of the pair's two words, as shr amounts with log2_NWORDS + 1 included
+// words).  The FP hybrids keep it after their FP weights in THREAD_WEIGHTS, the others get it as an argument.  The entry holds:
+//   bits  0-4,  5-9    GF31 weight shifts of the pair's two words
 //   bits 14-19, 26-31  the same for GF61 (the top field needs no mask, the bottom one no shift)
 //   bits 10, 11        the big-word flags of the two words
 //   bits 12, 13        the FP32 hybrids' weight wrap flags: frac_bits > base_frac_bits and frac_bits + FRAC_BPW_HI > FRAC_BPW_HI
 //                      (with PFA pfaWeightsOf's two tests)
-// The second (forward weight) loop's shr amounts are, with NTT_WEIGHT_TABLE == 3, in a second table of entries laid out the same way
-// (flags included).  Otherwise the one-NTT types keep them in the spare bits (GF31: bits 14-18 and 27-31, GF61: bits 20-25 and 0-5),
-// and with both GF31 and GF61, which leave too few spare bits, they are derived: a word's two shr amounts add up to
-// log2_NWORDS + 1 mod q.
+// A word's shift u = k - NTT_LOG2_2N mod q serves both loops:  the first (inverse weight) shifts right by u, the second (forward
+// weight) left by u (see nttWeightTable in Gpu.cpp).
 #define NTW_BIG0  (1u << 10)
 #define NTW_BIG1  (1u << 11)
 #define NTW_WRAP  (1u << 12)
@@ -255,7 +295,6 @@ u32 ntwLoad1(NttWtTab tab, u32 idx, u32 i) { return tab[idx + i * G_W]; }
 // The second loop's entry for pair i.  With NTT_WEIGHT_TABLE == 2 the caller hides idx from the optimizer so that this is a reload.
 // With 1 the first loop's entry was kept; it is hidden too, so that the compiler decodes it again instead of keeping its fields.
 u32 ntwLoad2(NttWtTab tab, u32 idx, u32 i, u32 kept) {
-  if (NTT_WEIGHT_TABLE == 3) { return tab[BIG_HEIGHT * WIDTH + idx + i * G_W]; }
   if (NTT_WEIGHT_TABLE == 2) { return tab[idx + i * G_W]; }
   OPAQUE(kept);
   return kept;
@@ -263,23 +302,10 @@ u32 ntwLoad2(NttWtTab tab, u32 idx, u32 i, u32 kept) {
 
 #if NTT_GF31
 u32 ntwShr31(u32 e, u32 word) { return word ? ntwField(e, 5, 5) : ntwField(e, 0, 5); }
-
-// The second loop's weight shift as the shl amount the kernels use (shl(x, k) is shr(x, 31 - k), which the compiler folds)
-u32 ntwShl31(u32 e, u32 word, u32 log2_nwords_plus1) {
-  if (NTT_WEIGHT_TABLE == 3) { return 31 - ntwShr31(e, word); }
-  if (!NTT_GF61) { return 31 - (word ? ntwField(e, 27, 5) : ntwField(e, 14, 5)); }
-  return optional_mod(ntwShr31(e, word) + 31 - log2_nwords_plus1, 31);
-}
 #endif
 
 #if NTT_GF61
 u32 ntwShr61(u32 e, u32 word) { return word ? ntwField(e, 26, 6) : ntwField(e, 14, 6); }
-
-u32 ntwShl61(u32 e, u32 word, u32 log2_nwords_plus1) {
-  if (NTT_WEIGHT_TABLE == 3) { return 61 - ntwShr61(e, word); }
-  if (!NTT_GF31) { return 61 - (word ? ntwField(e, 0, 6) : ntwField(e, 20, 6)); }
-  return optional_mod(ntwShr61(e, word) + 61 - log2_nwords_plus1, 61);
-}
 #endif
 
 #if PFA
