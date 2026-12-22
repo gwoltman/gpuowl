@@ -1583,29 +1583,29 @@ Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, boo
 
   if (fft.FFT_FP64 || fft.FFT_FP32) {                         // The FP versions take bufWeight arguments
     kfftP.setFixedArgs(2, bufTrigW, bufWeights);
-    for (Kernel* k : {&kCarryA, &kCarryAROE, &kCarryM, &kCarryMROE, &kCarryLL}) { k->setFixedArgs(3, bufCarry, bufWeights); }
-    for (Kernel* k : {&kCarryA, &kCarryM, &kCarryLL}) { k->setFixedArgs(5, bufStatsCarry); }
-    for (Kernel* k : {&kCarryAROE, &kCarryMROE})      { k->setFixedArgs(5, bufROE); }
-    for (Kernel* k : {&kCarryFused, &kCarryFusedROE, &kCarryFusedMul, &kCarryFusedMulROE, &kCarryFusedLL}) {
-      k->setFixedArgs(3, bufCarry, bufReady, bufTrigW, bufConstWeights, bufWeights);
-    }
-    for (Kernel* k : {&kCarryFusedROE, &kCarryFusedMulROE})           { k->setFixedArgs(8, bufROE); }
-    for (Kernel* k : {&kCarryFused, &kCarryFusedMul, &kCarryFusedLL}) { k->setFixedArgs(8, bufStatsCarry); }
-  } else {
-    kfftP.setFixedArgs(2, bufTrigW);
-    for (Kernel* k : {&kCarryA, &kCarryAROE, &kCarryM, &kCarryMROE, &kCarryLL}) { k->setFixedArgs(3, bufCarry); }
+    for (Kernel* k : {&kCarryA, &kCarryAROE, &kCarryM, &kCarryMROE, &kCarryLL}) { k->setFixedArgs(2, bufCarry, bufWeights); }
     for (Kernel* k : {&kCarryA, &kCarryM, &kCarryLL}) { k->setFixedArgs(4, bufStatsCarry); }
     for (Kernel* k : {&kCarryAROE, &kCarryMROE})      { k->setFixedArgs(4, bufROE); }
     for (Kernel* k : {&kCarryFused, &kCarryFusedROE, &kCarryFusedMul, &kCarryFusedMulROE, &kCarryFusedLL}) {
-      k->setFixedArgs(3, bufCarry, bufReady, bufTrigW);
+      k->setFixedArgs(2, bufCarry, bufReady, bufTrigW, bufConstWeights, bufWeights);
     }
-    for (Kernel* k : {&kCarryFusedROE, &kCarryFusedMulROE}) { k->setFixedArgs(6, bufROE); }
-    for (Kernel* k : {&kCarryFused, &kCarryFusedMul, &kCarryFusedLL}) { k->setFixedArgs(6, bufStatsCarry); }
+    for (Kernel* k : {&kCarryFusedROE, &kCarryFusedMulROE})           { k->setFixedArgs(7, bufROE); }
+    for (Kernel* k : {&kCarryFused, &kCarryFusedMul, &kCarryFusedLL}) { k->setFixedArgs(7, bufStatsCarry); }
+  } else {
+    kfftP.setFixedArgs(2, bufTrigW);
+    for (Kernel* k : {&kCarryA, &kCarryAROE, &kCarryM, &kCarryMROE, &kCarryLL}) { k->setFixedArgs(2, bufCarry); }
+    for (Kernel* k : {&kCarryA, &kCarryM, &kCarryLL}) { k->setFixedArgs(3, bufStatsCarry); }
+    for (Kernel* k : {&kCarryAROE, &kCarryMROE})      { k->setFixedArgs(3, bufROE); }
+    for (Kernel* k : {&kCarryFused, &kCarryFusedROE, &kCarryFusedMul, &kCarryFusedMulROE, &kCarryFusedLL}) {
+      k->setFixedArgs(2, bufCarry, bufReady, bufTrigW);
+    }
+    for (Kernel* k : {&kCarryFusedROE, &kCarryFusedMulROE}) { k->setFixedArgs(5, bufROE); }
+    for (Kernel* k : {&kCarryFused, &kCarryFusedMul, &kCarryFusedLL}) { k->setFixedArgs(5, bufStatsCarry); }
   }
 
   // The NTT-only types' carryFused takes the NTT weight table as an argument (the FP hybrids find it in their FP weights)
   if (!fft.FFT_FP64 && !fft.FFT_FP32) {
-    for (Kernel* k : {&kCarryFused, &kCarryFusedROE, &kCarryFusedMul, &kCarryFusedMulROE, &kCarryFusedLL}) { k->setFixedArgs(7, bufWeights); }
+    for (Kernel* k : {&kCarryFused, &kCarryFusedROE, &kCarryFusedMul, &kCarryFusedMulROE, &kCarryFusedLL}) { k->setFixedArgs(6, bufWeights); }
   }
 
   carryB.setFixedArgs(1, bufCarry);
@@ -2287,18 +2287,19 @@ void Gpu::fftW(Buffer<double>& out, Buffer<double>& in) {
 
 void Gpu::carryA(Buffer<Word>& out, Buffer<double>& in) {
   assert(roePos <= ROE_SIZE);
-  roePos < wantROE ? kCarryAROE(out, in, roePos++)
-                   : kCarryA(out, in, updateCarryPos(1 << 2));
+  if (roePos < wantROE) { kCarryAROE(out, in); roePos++; }
+  else { kCarryA(out, in); updateCarryPos(1 << 2); }
 }
 
 void Gpu::carryM(Buffer<Word>& out, Buffer<double>& in) {
   assert(roePos <= ROE_SIZE);
-  roePos < wantROE ? kCarryMROE(out, in, roePos++)
-                   : kCarryM(out, in, updateCarryPos(1 << 3));
+  if (roePos < wantROE) { kCarryMROE(out, in); roePos++; }
+  else { kCarryM(out, in); updateCarryPos(1 << 3); }
 }
 
 void Gpu::carryLL(Buffer<Word>& out, Buffer<double>& in) {
-  kCarryLL(out, in, updateCarryPos(1 << 2));
+  kCarryLL(out, in);
+  updateCarryPos(1 << 2);
 }
 
 void Gpu::carryFused(Buffer<double>& buf) {
@@ -2308,8 +2309,8 @@ void Gpu::carryFused(Buffer<double>& buf) {
   Buffer<double> const *in = &buf;
   Buffer<double> const *out = in_place ? &buf : &buf3;
   assert(roePos <= ROE_SIZE);
-  roePos < wantROE ? kCarryFusedROE(*out, *in, roePos++)
-                   : kCarryFused(*out, *in, updateCarryPos(1 << 0));
+  if (roePos < wantROE) { kCarryFusedROE(*out, *in); roePos++; }
+  else { kCarryFused(*out, *in); updateCarryPos(1 << 0); }
 }
 
 void Gpu::carryFusedMul(Buffer<double>& buf) {
@@ -2319,8 +2320,8 @@ void Gpu::carryFusedMul(Buffer<double>& buf) {
   Buffer<double> const *in = &buf;
   Buffer<double> const *out = in_place ? &buf : &buf3;
   assert(roePos <= ROE_SIZE);
-  roePos < wantROE ? kCarryFusedMulROE(*out, *in, roePos++)
-                   : kCarryFusedMul(*out, *in, updateCarryPos(1 << 1));
+  if (roePos < wantROE) { kCarryFusedMulROE(*out, *in); roePos++; }
+  else { kCarryFusedMul(*out, *in); updateCarryPos(1 << 1); }
 }
 
 void Gpu::carryFusedLL(Buffer<double>& buf) {
@@ -2329,7 +2330,8 @@ void Gpu::carryFusedLL(Buffer<double>& buf) {
   // Like fftP, if not in place write the output to the scratch buffer
   Buffer<double> const *in = &buf;
   Buffer<double> const *out = in_place ? &buf : &buf3;
-  kCarryFusedLL(*out, *in, updateCarryPos(1 << 0));
+  kCarryFusedLL(*out, *in);
+  updateCarryPos(1 << 0);
 }
 
 
@@ -2355,8 +2357,8 @@ void Gpu::measureTransferSpeed() {
 }
 #endif
 
-u32 Gpu::updateCarryPos(u32 bit) {
-  return (statsBits & bit) && (carryPos < CARRY_SIZE) ? carryPos++ : carryPos;
+void Gpu::updateCarryPos(u32 bit) {
+  if ((statsBits & bit) && carryPos < CARRY_SIZE) { carryPos++; }
 }
 
 vector<Buffer<Word>> Gpu::makeBufVector(u32 size) {

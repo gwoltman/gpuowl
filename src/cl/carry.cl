@@ -17,7 +17,7 @@
 // Carry propagation with optional MUL-3, over CARRY_LEN words.
 // Input arrives with real and imaginary values swapped and weighted.
 
-KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, BigTab THREAD_WEIGHTS, P(uint) bufROE) {
+KERNEL(G_W) carry(P(Word2) out, CP(T2) in, P(CarryABM) carryOut, BigTab THREAD_WEIGHTS, P(uint) bufROE) {
   u32 g  = get_group_id(0);
   u32 me = get_local_id(0);
   u32 gx = g % NW;
@@ -56,10 +56,10 @@ KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, Big
 
 #if ROE
   local u32 lds[G_W];
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, roundMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, roundMax);
 #elif (STATS & (1 << (2 + MUL3)))
   local u32 lds[G_W];
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, carryMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, carryMax);
 #endif
 }
 
@@ -73,7 +73,7 @@ KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, Big
 // Carry propagation with optional MUL-3, over CARRY_LEN words.
 // Input arrives with real and imaginary values swapped and weighted.
 
-KERNEL(G_W) carry(P(Word2) out, CP(F2) in, u32 posROE, P(CarryABM) carryOut, BigTabFP32 THREAD_WEIGHTS, P(uint) bufROE) {
+KERNEL(G_W) carry(P(Word2) out, CP(F2) in, P(CarryABM) carryOut, BigTabFP32 THREAD_WEIGHTS, P(uint) bufROE) {
   u32 g  = get_group_id(0);
   u32 me = get_local_id(0);
   u32 gx = g % NW;
@@ -115,10 +115,10 @@ KERNEL(G_W) carry(P(Word2) out, CP(F2) in, u32 posROE, P(CarryABM) carryOut, Big
 
 #if ROE
   local u32 lds[G_W];
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, roundMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, roundMax);
 #elif (STATS & (1 << (2 + MUL3)))
   local u32 lds[G_W];
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, carryMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, carryMax);
 #endif
 }
 
@@ -129,7 +129,7 @@ KERNEL(G_W) carry(P(Word2) out, CP(F2) in, u32 posROE, P(CarryABM) carryOut, Big
 
 #elif FFT_TYPE == FFT31
 
-KERNEL(G_W) carry(P(Word2) out, CP(GF31) in, u32 posROE, P(CarryABM) carryOut, P(uint) bufROE) {
+KERNEL(G_W) carry(P(Word2) out, CP(GF31) in, P(CarryABM) carryOut, P(uint) bufROE) {
   u32 g  = get_group_id(0);
   u32 me = get_local_id(0);
   u32 gx = g % NW;
@@ -191,10 +191,10 @@ KERNEL(G_W) carry(P(Word2) out, CP(GF31) in, u32 posROE, P(CarryABM) carryOut, P
 #if ROE
   local u32 lds[G_W];
   float fltRoundMax = (float) roundMax / (float) M31;      // For speed, roundoff was computed as 32-bit integer.  Convert to float.
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, fltRoundMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, fltRoundMax);
 #elif (STATS & (1 << (2 + MUL3)))
   local u32 lds[G_W];
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, carryMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, carryMax);
 #endif
 }
 
@@ -205,7 +205,7 @@ KERNEL(G_W) carry(P(Word2) out, CP(GF31) in, u32 posROE, P(CarryABM) carryOut, P
 
 #elif FFT_TYPE == FFT61
 
-KERNEL(G_W) carry(P(Word2) out, CP(GF61) in, u32 posROE, P(CarryABM) carryOut, P(uint) bufROE) {
+KERNEL(G_W) carry(P(Word2) out, CP(GF61) in, P(CarryABM) carryOut, P(uint) bufROE) {
   u32 g  = get_group_id(0);
   u32 me = get_local_id(0);
   u32 gx = g % NW;
@@ -268,10 +268,10 @@ KERNEL(G_W) carry(P(Word2) out, CP(GF61) in, u32 posROE, P(CarryABM) carryOut, P
 #if ROE
   local u32 lds[G_W];
   float fltRoundMax = (float) roundMax / (float) (M61 >> 32);      // For speed, roundoff was computed as 32-bit integer.  Convert to float.
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, fltRoundMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, fltRoundMax);
 #elif (STATS & (1 << (2 + MUL3)))
   local u32 lds[G_W];
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, carryMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, carryMax);
 #endif
 }
 
@@ -282,7 +282,7 @@ KERNEL(G_W) carry(P(Word2) out, CP(GF61) in, u32 posROE, P(CarryABM) carryOut, P
 
 #elif FFT_TYPE == FFT6431
 
-KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, BigTab THREAD_WEIGHTS, P(uint) bufROE) {
+KERNEL(G_W) carry(P(Word2) out, CP(T2) in, P(CarryABM) carryOut, BigTab THREAD_WEIGHTS, P(uint) bufROE) {
   u32 g  = get_group_id(0);
   u32 me = get_local_id(0);
   u32 gx = g % NW;
@@ -351,10 +351,10 @@ KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, Big
 
 #if ROE
   local u32 lds[G_W];
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, roundMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, roundMax);
 #elif (STATS & (1 << (2 + MUL3)))
   local u32 lds[G_W];
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, carryMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, carryMax);
 #endif
 }
 
@@ -365,7 +365,7 @@ KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, Big
 
 #elif FFT_TYPE == FFT3231
 
-KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, BigTabFP32 THREAD_WEIGHTS, P(uint) bufROE) {
+KERNEL(G_W) carry(P(Word2) out, CP(T2) in, P(CarryABM) carryOut, BigTabFP32 THREAD_WEIGHTS, P(uint) bufROE) {
   u32 g  = get_group_id(0);
   u32 me = get_local_id(0);
   u32 gx = g % NW;
@@ -439,10 +439,10 @@ KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, Big
 
 #if ROE
   local u32 lds[G_W];
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, roundMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, roundMax);
 #elif (STATS & (1 << (2 + MUL3)))
   local u32 lds[G_W];
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, carryMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, carryMax);
 #endif
 }
 
@@ -453,7 +453,7 @@ KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, Big
 
 #elif FFT_TYPE == FFT3261
 
-KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, BigTabFP32 THREAD_WEIGHTS, P(uint) bufROE) {
+KERNEL(G_W) carry(P(Word2) out, CP(T2) in, P(CarryABM) carryOut, BigTabFP32 THREAD_WEIGHTS, P(uint) bufROE) {
   u32 g  = get_group_id(0);
   u32 me = get_local_id(0);
   u32 gx = g % NW;
@@ -528,10 +528,10 @@ KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, Big
 
 #if ROE
   local u32 lds[G_W];
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, roundMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, roundMax);
 #elif (STATS & (1 << (2 + MUL3)))
   local u32 lds[G_W];
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, carryMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, carryMax);
 #endif
 }
 
@@ -542,7 +542,7 @@ KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, Big
 
 #elif FFT_TYPE == FFT3161
 
-KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, P(uint) bufROE) {
+KERNEL(G_W) carry(P(Word2) out, CP(T2) in, P(CarryABM) carryOut, P(uint) bufROE) {
   u32 g  = get_group_id(0);
   u32 me = get_local_id(0);
   u32 gx = g % NW;
@@ -622,10 +622,10 @@ KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, P(u
 #if ROE
   local u32 lds[G_W];
   float fltRoundMax = (float) roundMax / (float) 0x1FFFFFFF;      // For speed, roundoff was computed as 32-bit integer.  Convert to float.
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, fltRoundMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, fltRoundMax);
 #elif (STATS & (1 << (2 + MUL3)))
   local u32 lds[G_W];
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, carryMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, carryMax);
 #endif
 }
 
@@ -636,7 +636,7 @@ KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, P(u
 
 #elif FFT_TYPE == FFT323161
 
-KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, BigTabFP32 THREAD_WEIGHTS, P(uint) bufROE) {
+KERNEL(G_W) carry(P(Word2) out, CP(T2) in, P(CarryABM) carryOut, BigTabFP32 THREAD_WEIGHTS, P(uint) bufROE) {
   u32 g  = get_group_id(0);
   u32 me = get_local_id(0);
   u32 gx = g % NW;
@@ -727,10 +727,10 @@ KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, Big
 
 #if ROE
   local u32 lds[G_W];
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, roundMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, roundMax);
 #elif (STATS & (1 << (2 + MUL3)))
   local u32 lds[G_W];
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, carryMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, carryMax);
 #endif
 }
 
