@@ -223,6 +223,7 @@ typedef union {
 #define CL_INVALID_ARG_SIZE               -51
 #define CL_INVALID_KERNEL_ARGS            -52
 #define CL_INVALID_WORK_GROUP_SIZE        -54
+#define CL_INVALID_EVENT_WAIT_LIST        -57
 #define CL_INVALID_GLOBAL_WORK_SIZE       -63
 #define CL_INVALID_OPERATION              -59
 #define CL_INVALID_COMPILER_OPTIONS       -66

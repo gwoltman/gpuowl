@@ -59,13 +59,13 @@ static const char* OPENCL_PRE_H = R"pre(
 #define M_SQRT1_2_F 0.70710678118654752440f
 #endif
 
-#define get_local_id(d)            ((uint)(_mtl_wi.lid))
+#define get_local_id(d)            ((uint)((d) == 0 ? _mtl_wi.lid : _mtl_wi.lid1))
 #define get_group_id(d)            ((uint)((d) == 0 ? _mtl_wi.gid0 : _mtl_wi.gid1))
-#define get_local_size(d)          ((uint)((d) == 0 ? _mtl_wi.lsz0 : 1u))
+#define get_local_size(d)          ((uint)((d) == 0 ? _mtl_wi.lsz0 : _mtl_wi.lsz1))
 #define get_enqueued_local_size(d) get_local_size(d)
-#define get_global_id(d)           ((uint)(_mtl_wi.ggid0))
-#define get_global_size(d)         ((uint)(_mtl_wi.gsz0))
-#define get_num_groups(d)          ((uint)(_mtl_wi.numg0))
+#define get_global_id(d)           ((uint)((d) == 0 ? _mtl_wi.ggid0 : _mtl_wi.ggid1))
+#define get_global_size(d)         ((uint)((d) == 0 ? _mtl_wi.gsz0 : _mtl_wi.gsz1))
+#define get_num_groups(d)          ((uint)((d) == 0 ? _mtl_wi.numg0 : _mtl_wi.numg1))
 
 #define barrier(flags)             ocl_barrier(flags)
 #define mem_fence(flags)           ocl_mem_fence(flags)
@@ -178,7 +178,7 @@ template <typename Src> inline uint   as_uint(Src v)   { return as_type<uint>(v)
 
 // Increase this when a change to the code below changes the MSL it produces: cached kernels of another version are not used.
 // The two headers above need no increase, their text is part of the id.
-static constexpr int TRANSLATOR_VERSION = 2;
+static constexpr int TRANSLATOR_VERSION = 3;
 
 static uint64_t fnv1a64(std::string_view s) {
   uint64_t h = 14695981039346656037ULL;
@@ -233,7 +233,48 @@ static std::string preCleanOpenCL(const std::string& src) {
       if (trimmed.starts_with("kernel __attribute__")) {
         size_t vpos = line.find("void ");
         if (vpos != std::string::npos) {
-          out << "__MTL_KERNEL__(64) " << line.substr(vpos) << "\n";
+          std::string wgExpr = "64";
+          size_t rpos = line.find("reqd_work_group_size");
+          if (rpos != std::string::npos && rpos < vpos) {
+            size_t openP = line.find('(', rpos + 20);
+            if (openP != std::string::npos && openP < vpos) {
+              int depth = 1;
+              size_t p = openP + 1;
+              while (p < vpos && depth > 0) {
+                if (line[p] == '(') ++depth;
+                else if (line[p] == ')') --depth;
+                ++p;
+              }
+              if (depth == 0) {
+                std::string_view args(line.data() + openP + 1, (p - 1) - (openP + 1));
+                std::string prod;
+                int ad = 0;
+                size_t seg = 0;
+                auto appendDim = [&](std::string_view d) {
+                  size_t a = 0, b = d.size();
+                  while (a < b && std::isspace((unsigned char)d[a])) ++a;
+                  while (b > a && std::isspace((unsigned char)d[b - 1])) --b;
+                  if (a < b) {
+                    if (!prod.empty()) prod += " * ";
+                    prod += "(";
+                    prod.append(d.substr(a, b - a));
+                    prod += ")";
+                  }
+                };
+                for (size_t k = 0; k < args.size(); ++k) {
+                  if (args[k] == '(') ++ad;
+                  else if (args[k] == ')') --ad;
+                  else if (args[k] == ',' && ad == 0) {
+                    appendDim(args.substr(seg, k - seg));
+                    seg = k + 1;
+                  }
+                }
+                appendDim(args.substr(seg));
+                if (!prod.empty()) wgExpr = std::move(prod);
+              }
+            }
+          }
+          out << "__MTL_KERNEL__(" << wgExpr << ") " << line.substr(vpos) << "\n";
           continue;
         }
       }
@@ -492,11 +533,19 @@ static std::string cleanTokensForMSL(const std::string& s) {
   replaceAll(out, "const constant ", "constant ");
   replaceAll(out, "volatile threadgroup ", "threadgroup ");
   replaceAll(out, "threadgroup volatile ", "threadgroup ");
-  // Fold literal dimension checks from OPENCL_PRE_H so unused dimensions (e.g. gid1) are not referenced.
+  // Fold literal dimension checks from OPENCL_PRE_H so unused dimensions (e.g. dim 1 in 1D kernels) are not referenced.
+  replaceAll(out, "(0) == 0 ? _mtl_wi.lid : _mtl_wi.lid1", "_mtl_wi.lid");
+  replaceAll(out, "(1) == 0 ? _mtl_wi.lid : _mtl_wi.lid1", "_mtl_wi.lid1");
   replaceAll(out, "(0) == 0 ? _mtl_wi.gid0 : _mtl_wi.gid1", "_mtl_wi.gid0");
   replaceAll(out, "(1) == 0 ? _mtl_wi.gid0 : _mtl_wi.gid1", "_mtl_wi.gid1");
-  replaceAll(out, "(0) == 0 ? _mtl_wi.lsz0 : 1u", "_mtl_wi.lsz0");
-  replaceAll(out, "(1) == 0 ? _mtl_wi.lsz0 : 1u", "1u");
+  replaceAll(out, "(0) == 0 ? _mtl_wi.lsz0 : _mtl_wi.lsz1", "_mtl_wi.lsz0");
+  replaceAll(out, "(1) == 0 ? _mtl_wi.lsz0 : _mtl_wi.lsz1", "_mtl_wi.lsz1");
+  replaceAll(out, "(0) == 0 ? _mtl_wi.ggid0 : _mtl_wi.ggid1", "_mtl_wi.ggid0");
+  replaceAll(out, "(1) == 0 ? _mtl_wi.ggid0 : _mtl_wi.ggid1", "_mtl_wi.ggid1");
+  replaceAll(out, "(0) == 0 ? _mtl_wi.gsz0 : _mtl_wi.gsz1", "_mtl_wi.gsz0");
+  replaceAll(out, "(1) == 0 ? _mtl_wi.gsz0 : _mtl_wi.gsz1", "_mtl_wi.gsz1");
+  replaceAll(out, "(0) == 0 ? _mtl_wi.numg0 : _mtl_wi.numg1", "_mtl_wi.numg0");
+  replaceAll(out, "(1) == 0 ? _mtl_wi.numg0 : _mtl_wi.numg1", "_mtl_wi.numg1");
   return out;
 }
 
@@ -518,26 +567,36 @@ static bool containsIdentifier(std::string_view body, std::string_view ident) {
   return false;
 }
 
-enum WiBit : uint8_t {
+enum WiBit : uint16_t {
   WI_LID   = 1 << 0,
-  WI_LSZ0  = 1 << 1,
-  WI_GID0  = 1 << 2,
-  WI_GID1  = 1 << 3,
-  WI_GSZ0  = 1 << 4,
-  WI_GGID0 = 1 << 5,
-  WI_NUMG0 = 1 << 6,
+  WI_LID1  = 1 << 1,
+  WI_LSZ0  = 1 << 2,
+  WI_LSZ1  = 1 << 3,
+  WI_GID0  = 1 << 4,
+  WI_GID1  = 1 << 5,
+  WI_GSZ0  = 1 << 6,
+  WI_GSZ1  = 1 << 7,
+  WI_GGID0 = 1 << 8,
+  WI_GGID1 = 1 << 9,
+  WI_NUMG0 = 1 << 10,
+  WI_NUMG1 = 1 << 11,
 };
 
-static uint8_t scanWiMask(std::string_view body) {
-  uint8_t mask = 0;
+static uint16_t scanWiMask(std::string_view body) {
+  uint16_t mask = 0;
   if (body.find("_mtl_wi") == std::string_view::npos) return 0;
   if (containsIdentifier(body, "_mtl_wi.lid"))   mask |= WI_LID;
+  if (containsIdentifier(body, "_mtl_wi.lid1"))  mask |= WI_LID1;
   if (containsIdentifier(body, "_mtl_wi.lsz0"))  mask |= WI_LSZ0;
+  if (containsIdentifier(body, "_mtl_wi.lsz1"))  mask |= WI_LSZ1;
   if (containsIdentifier(body, "_mtl_wi.gid0"))  mask |= WI_GID0;
   if (containsIdentifier(body, "_mtl_wi.gid1"))  mask |= WI_GID1;
   if (containsIdentifier(body, "_mtl_wi.gsz0"))  mask |= WI_GSZ0;
+  if (containsIdentifier(body, "_mtl_wi.gsz1"))  mask |= WI_GSZ1;
   if (containsIdentifier(body, "_mtl_wi.ggid0")) mask |= WI_GGID0;
+  if (containsIdentifier(body, "_mtl_wi.ggid1")) mask |= WI_GGID1;
   if (containsIdentifier(body, "_mtl_wi.numg0")) mask |= WI_NUMG0;
+  if (containsIdentifier(body, "_mtl_wi.numg1")) mask |= WI_NUMG1;
   return mask;
 }
 
@@ -907,10 +966,10 @@ static MetalTranslatedProgram translateFlatC(const std::string& flatSrc) {
   }
 
   // Fixed-point pass: track which _mtl_wi fields each helper function transitively uses
-  std::unordered_map<std::string, uint8_t, TransparentStringHash, std::equal_to<>> funcWiMask;
+  std::unordered_map<std::string, uint16_t, TransparentStringHash, std::equal_to<>> funcWiMask;
   for (const auto& it : items) {
     if (it.kind == TopItem::FUNC) {
-      if (uint8_t m = scanWiMask(it.body)) funcWiMask[it.name] |= m;
+      if (uint16_t m = scanWiMask(it.body)) funcWiMask[it.name] |= m;
     }
   }
   bool changed = true;
@@ -918,9 +977,9 @@ static MetalTranslatedProgram translateFlatC(const std::string& flatSrc) {
     changed = false;
     for (const auto& it : items) {
       if (it.kind == TopItem::FUNC) {
-        uint8_t cur = 0;
+        uint16_t cur = 0;
         if (auto f = funcWiMask.find(it.name); f != funcWiMask.end()) cur = f->second;
-        uint8_t next = cur;
+        uint16_t next = cur;
         for (const auto& [callee, cmask] : funcWiMask) {
           if ((cmask & ~next) && callsFunction(it.body, callee)) {
             next |= cmask;
@@ -934,17 +993,17 @@ static MetalTranslatedProgram translateFlatC(const std::string& flatSrc) {
     }
   }
   StringSet needsWi;
-  uint8_t unitWiMask = 0;
+  uint16_t unitWiMask = 0;
   for (const auto& [fname, mask] : funcWiMask) {
     if (mask) {
       needsWi.insert(fname);
       unitWiMask |= mask;
     }
   }
-  std::vector<uint8_t> kernelWiMasks(items.size(), 0);
+  std::vector<uint16_t> kernelWiMasks(items.size(), 0);
   for (size_t idx = 0; idx < items.size(); ++idx) {
     if (items[idx].kind == TopItem::KERNEL) {
-      uint8_t kMask = scanWiMask(items[idx].body);
+      uint16_t kMask = scanWiMask(items[idx].body);
       for (const auto& [callee, cmask] : funcWiMask) {
         if ((cmask & ~kMask) && callsFunction(items[idx].body, callee)) {
           kMask |= cmask;
@@ -1000,15 +1059,20 @@ static MetalTranslatedProgram translateFlatC(const std::string& flatSrc) {
   std::ostringstream out;
   out << OPENCL_COMPAT_METAL_H << "\n";
   if (unitWiMask) {
-    // Emit only the fields referenced in this translation unit; lid and lsz0 fit in ushort (wgSize <= 1024).
+    // Emit only the fields referenced in this translation unit; lid and lsz fit in ushort (wgSize <= 1024).
     out << "struct _MtlWorkItem {\n";
     if (unitWiMask & WI_LID)   out << "  ushort lid;\n";
+    if (unitWiMask & WI_LID1)  out << "  ushort lid1;\n";
     if (unitWiMask & WI_LSZ0)  out << "  ushort lsz0;\n";
+    if (unitWiMask & WI_LSZ1)  out << "  ushort lsz1;\n";
     if (unitWiMask & WI_GID0)  out << "  uint gid0;\n";
     if (unitWiMask & WI_GID1)  out << "  uint gid1;\n";
     if (unitWiMask & WI_GSZ0)  out << "  uint gsz0;\n";
+    if (unitWiMask & WI_GSZ1)  out << "  uint gsz1;\n";
     if (unitWiMask & WI_GGID0) out << "  uint ggid0;\n";
+    if (unitWiMask & WI_GGID1) out << "  uint ggid1;\n";
     if (unitWiMask & WI_NUMG0) out << "  uint numg0;\n";
+    if (unitWiMask & WI_NUMG1) out << "  uint numg1;\n";
     out << "};\n\n";
   }
 
@@ -1068,20 +1132,25 @@ static MetalTranslatedProgram translateFlatC(const std::string& flatSrc) {
 
       result.kernelBufMasks[it.name] = bufMask;
       result.kernelNumArgs[it.name] = int(plist.size());
-      uint8_t const kMask = kernelWiMasks[itemIdx];
+      uint16_t const kMask = kernelWiMasks[itemIdx];
       bool hasParam = !plist.empty();
       auto addStageIn = [&](const char* decl) {
         if (hasParam) kparams << ", ";
         kparams << decl;
         hasParam = true;
       };
-      if (kMask & WI_LID)        addStageIn("ushort _mtl_lid [[thread_position_in_threadgroup]]");
-      if (kMask & WI_LSZ0)       addStageIn("ushort _mtl_lsz [[threads_per_threadgroup]]");
+      if (kMask & WI_LID1)       addStageIn("ushort2 _mtl_lid [[thread_position_in_threadgroup]]");
+      else if (kMask & WI_LID)   addStageIn("ushort _mtl_lid [[thread_position_in_threadgroup]]");
+      if (kMask & WI_LSZ1)       addStageIn("ushort2 _mtl_lsz [[threads_per_threadgroup]]");
+      else if (kMask & WI_LSZ0)  addStageIn("ushort _mtl_lsz [[threads_per_threadgroup]]");
       if (kMask & WI_GID1)       addStageIn("uint2 _mtl_gid [[threadgroup_position_in_grid]]");
       else if (kMask & WI_GID0)  addStageIn("uint _mtl_gid [[threadgroup_position_in_grid]]");
-      if (kMask & WI_GSZ0)       addStageIn("uint _mtl_gsz [[threads_per_grid]]");
-      if (kMask & WI_GGID0)      addStageIn("uint _mtl_ggid [[thread_position_in_grid]]");
-      if (kMask & WI_NUMG0)      addStageIn("uint _mtl_numg [[threadgroups_per_grid]]");
+      if (kMask & WI_GSZ1)       addStageIn("uint2 _mtl_gsz [[threads_per_grid]]");
+      else if (kMask & WI_GSZ0)  addStageIn("uint _mtl_gsz [[threads_per_grid]]");
+      if (kMask & WI_GGID1)      addStageIn("uint2 _mtl_ggid [[thread_position_in_grid]]");
+      else if (kMask & WI_GGID0) addStageIn("uint _mtl_ggid [[thread_position_in_grid]]");
+      if (kMask & WI_NUMG1)      addStageIn("uint2 _mtl_numg [[threadgroups_per_grid]]");
+      else if (kMask & WI_NUMG0) addStageIn("uint _mtl_numg [[threadgroups_per_grid]]");
 
       std::string b = qualifyBodyPointers(it.body, pointerTypedefs);
       b = rewriteCallsInRange(b, needsWi);
@@ -1095,13 +1164,18 @@ static MetalTranslatedProgram translateFlatC(const std::string& flatSrc) {
           out << val;
           firstField = false;
         };
-        if (unitWiMask & WI_LID)   addField((kMask & WI_LID)   ? "_mtl_lid"  : "0");
-        if (unitWiMask & WI_LSZ0)  addField((kMask & WI_LSZ0)  ? "_mtl_lsz"  : "0");
-        if (unitWiMask & WI_GID0)  addField((kMask & WI_GID1)  ? "_mtl_gid.x" : (kMask & WI_GID0) ? "_mtl_gid" : "0");
-        if (unitWiMask & WI_GID1)  addField((kMask & WI_GID1)  ? "_mtl_gid.y" : "0");
-        if (unitWiMask & WI_GSZ0)  addField((kMask & WI_GSZ0)  ? "_mtl_gsz"  : "0");
-        if (unitWiMask & WI_GGID0) addField((kMask & WI_GGID0) ? "_mtl_ggid" : "0");
-        if (unitWiMask & WI_NUMG0) addField((kMask & WI_NUMG0) ? "_mtl_numg" : "0");
+        if (unitWiMask & WI_LID)   addField((kMask & WI_LID1)  ? "_mtl_lid.x"  : (kMask & WI_LID)   ? "_mtl_lid"  : "0");
+        if (unitWiMask & WI_LID1)  addField((kMask & WI_LID1)  ? "_mtl_lid.y"  : "0");
+        if (unitWiMask & WI_LSZ0)  addField((kMask & WI_LSZ1)  ? "_mtl_lsz.x"  : (kMask & WI_LSZ0)  ? "_mtl_lsz"  : "0");
+        if (unitWiMask & WI_LSZ1)  addField((kMask & WI_LSZ1)  ? "_mtl_lsz.y"  : "0");
+        if (unitWiMask & WI_GID0)  addField((kMask & WI_GID1)  ? "_mtl_gid.x"  : (kMask & WI_GID0)  ? "_mtl_gid"  : "0");
+        if (unitWiMask & WI_GID1)  addField((kMask & WI_GID1)  ? "_mtl_gid.y"  : "0");
+        if (unitWiMask & WI_GSZ0)  addField((kMask & WI_GSZ1)  ? "_mtl_gsz.x"  : (kMask & WI_GSZ0)  ? "_mtl_gsz"  : "0");
+        if (unitWiMask & WI_GSZ1)  addField((kMask & WI_GSZ1)  ? "_mtl_gsz.y"  : "0");
+        if (unitWiMask & WI_GGID0) addField((kMask & WI_GGID1) ? "_mtl_ggid.x" : (kMask & WI_GGID0) ? "_mtl_ggid" : "0");
+        if (unitWiMask & WI_GGID1) addField((kMask & WI_GGID1) ? "_mtl_ggid.y" : "0");
+        if (unitWiMask & WI_NUMG0) addField((kMask & WI_NUMG1) ? "_mtl_numg.x" : (kMask & WI_NUMG0) ? "_mtl_numg" : "0");
+        if (unitWiMask & WI_NUMG1) addField((kMask & WI_NUMG1) ? "_mtl_numg.y" : "0");
         out << "};\n";
       }
       out << kprologue.str()

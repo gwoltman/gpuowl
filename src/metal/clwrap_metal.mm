@@ -564,15 +564,22 @@ int clGetDeviceIDs(cl_platform_id, cl_device_type, unsigned num, cl_device_id* d
 cl_context clCreateContext(const intptr_t*, unsigned nDevices, const cl_device_id* devices,
                            void (*)(const char*, const void*, size_t, void*), void*, int* err) {
   @autoreleasepool {
-    if (!devices || nDevices == 0) { if (err) *err = CL_INVALID_DEVICE; return nullptr; }
+    if (!devices || nDevices == 0 || !devices[0] || !devices[0]->mtlDevice) {
+      if (err) *err = CL_INVALID_DEVICE;
+      return nullptr;
+    }
     id<MTLDevice> dev = (__bridge id<MTLDevice>)devices[0]->mtlDevice;
     if (!fillPipelines(dev)) { if (err) *err = CL_BUILD_PROGRAM_FAILURE; return nullptr; }
+    id<MTLBuffer> dummy = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    id<MTLCommandQueue> iq = dummy ? [dev newCommandQueue] : nil;
+    if (!dummy || !iq) {
+      if (err) *err = CL_OUT_OF_RESOURCES;
+      return nullptr;
+    }
+    memset([dummy contents], 0, 64);
     auto* ctx = new _cl_context;
     ctx->dev = devices[0];
-    id<MTLBuffer> dummy = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
-    memset([dummy contents], 0, 64);
     ctx->dummyBuf = (__bridge_retained void*)dummy;
-    id<MTLCommandQueue> iq = [dev newCommandQueue];
     ctx->initQueue = (__bridge_retained void*)iq;
     if (err) *err = CL_SUCCESS;
     return ctx;
@@ -891,16 +898,22 @@ int clReleaseMemObject(cl_mem buf) {
 cl_command_queue clCreateCommandQueueWithProperties(cl_context ctx, cl_device_id devId,
                                                     const cl_queue_properties* props, int* err) {
   @autoreleasepool {
-    id<MTLDevice> dev = (__bridge id<MTLDevice>)(devId ? devId->mtlDevice : ctx->dev->mtlDevice);
+    cl_device_id targetDev = devId ? devId : (ctx ? ctx->dev : nullptr);
+    if (!ctx || !targetDev || !targetDev->mtlDevice) {
+      if (err) *err = !ctx ? CL_INVALID_CONTEXT : CL_INVALID_DEVICE;
+      return nullptr;
+    }
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)targetDev->mtlDevice;
     id<MTLCommandQueue> mq = [dev newCommandQueueWithMaxCommandBufferCount:256];
-    if (!mq) { if (err) *err = CL_OUT_OF_RESOURCES; return nullptr; }
+    id<MTLEvent> sharedEv = mq ? [dev newEvent] : nil;
+    dispatch_group_t grp = sharedEv ? dispatch_group_create() : nil;
+    if (!mq || !sharedEv || !grp) { if (err) *err = CL_OUT_OF_RESOURCES; return nullptr; }
 
     auto* q = new _cl_command_queue;
     q->context = ctx;
     q->mtlQueue = (__bridge_retained void*)mq;
-    id<MTLEvent> sharedEv = [dev newEvent];
     q->sharedMtlEvent = (__bridge_retained void*)sharedEv;
-    q->group = dispatch_group_create();
+    q->group = grp;
     if (props) {
       for (int i = 0; props[i]; i += 2) {
         if (props[i] == CL_QUEUE_PROPERTIES && (props[i + 1] & CL_QUEUE_PROFILING_ENABLE)) {
@@ -939,10 +952,17 @@ int clReleaseCommandQueue(cl_command_queue q) {
   return CL_SUCCESS;
 }
 
+static int enqueueWaitList(cl_command_queue q, unsigned nWaits, const cl_event* waits) {
+  if ((nWaits > 0 && !waits) || (nWaits == 0 && waits != nullptr)) [[unlikely]] return CL_INVALID_EVENT_WAIT_LIST;
+  if (nWaits == 0) [[likely]] return CL_SUCCESS;
+  return clEnqueueMarkerWithWaitList(q, nWaits, waits, nullptr);
+}
+
 int clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, unsigned workDim,
                            const size_t*, const size_t* globalSize, const size_t* localSize,
-                           unsigned, const cl_event*, cl_event* event) {
+                           unsigned nWaits, const cl_event* waits, cl_event* event) {
   if (!q || !k || !globalSize || workDim == 0 || workDim > 2) [[unlikely]] return CL_INVALID_VALUE;
+  if (int const werr = enqueueWaitList(q, nWaits, waits); werr != CL_SUCCESS) [[unlikely]] return werr;
   @autoreleasepool {
     std::lock_guard<std::mutex> lk(q->mtx);
 
@@ -1000,8 +1020,9 @@ int clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, unsigned workDim,
 
 int clEnqueueReadBuffer(cl_command_queue q, cl_mem buf, cl_bool blocking,
                         size_t offset, size_t size, void* ptr,
-                        unsigned, const cl_event*, cl_event* event) {
+                        unsigned nWaits, const cl_event* waits, cl_event* event) {
   if (!q || !buf || !ptr || size == 0 || !inBounds(buf, offset, size)) return CL_INVALID_VALUE;
+  if (int const werr = enqueueWaitList(q, nWaits, waits); werr != CL_SUCCESS) [[unlikely]] return werr;
   @autoreleasepool {
     id<MTLBuffer> mb = (__bridge id<MTLBuffer>)buf->mtlBuffer;
     if (!buf->isPrivate && blocking) {
@@ -1038,8 +1059,9 @@ int clEnqueueReadBuffer(cl_command_queue q, cl_mem buf, cl_bool blocking,
 
 int clEnqueueWriteBuffer(cl_command_queue q, cl_mem buf, cl_bool blocking,
                          size_t offset, size_t size, const void* ptr,
-                         unsigned, const cl_event*, cl_event* event) {
+                         unsigned nWaits, const cl_event* waits, cl_event* event) {
   if (!q || !buf || !ptr || size == 0 || !inBounds(buf, offset, size)) return CL_INVALID_VALUE;
+  if (int const werr = enqueueWaitList(q, nWaits, waits); werr != CL_SUCCESS) [[unlikely]] return werr;
   @autoreleasepool {
     id<MTLBuffer> mb = (__bridge id<MTLBuffer>)buf->mtlBuffer;
 
@@ -1071,8 +1093,9 @@ int clEnqueueWriteBuffer(cl_command_queue q, cl_mem buf, cl_bool blocking,
 
 int clEnqueueCopyBuffer(cl_command_queue q, cl_mem src, cl_mem dst,
                         size_t srcOffset, size_t dstOffset, size_t size,
-                        unsigned, const cl_event*, cl_event* event) {
+                        unsigned nWaits, const cl_event* waits, cl_event* event) {
   if (!q || !src || !dst || size == 0 || !inBounds(src, srcOffset, size) || !inBounds(dst, dstOffset, size)) return CL_INVALID_VALUE;
+  if (int const werr = enqueueWaitList(q, nWaits, waits); werr != CL_SUCCESS) [[unlikely]] return werr;
   @autoreleasepool {
     std::lock_guard<std::mutex> lk(q->mtx);
     splitForProfiling(q);
@@ -1090,12 +1113,20 @@ int clEnqueueCopyBuffer(cl_command_queue q, cl_mem src, cl_mem dst,
 
 int clEnqueueFillBuffer(cl_command_queue q, cl_mem buf, const void* pattern,
                         size_t patternSize, size_t offset, size_t size,
-                        unsigned, const cl_event*, cl_event* event) {
+                        unsigned nWaits, const cl_event* waits, cl_event* event) {
   if (!q || !buf || !pattern || !inBounds(buf, offset, size)) return CL_INVALID_VALUE;
   if (patternSize != 1 && patternSize != 4 && patternSize != 8) return CL_INVALID_VALUE;
   if (offset % patternSize != 0 || size % patternSize != 0) return CL_INVALID_VALUE;
+  if (int const werr = enqueueWaitList(q, nWaits, waits); werr != CL_SUCCESS) [[unlikely]] return werr;
   if (size == 0) {
-    if (event) *event = newCompleteEvent(q->profiling, CL_COMMAND_FILL_BUFFER);
+    if (event) {
+      if (nWaits > 0) {
+        std::lock_guard<std::mutex> lk(q->mtx);
+        *event = newPendingEvent(q, CL_COMMAND_FILL_BUFFER);
+      } else {
+        *event = newCompleteEvent(q->profiling, CL_COMMAND_FILL_BUFFER);
+      }
+    }
     return CL_SUCCESS;
   }
   @autoreleasepool {
@@ -1132,25 +1163,28 @@ int clEnqueueFillBuffer(cl_command_queue q, cl_mem buf, const void* pattern,
 }
 
 void* clEnqueueMapBuffer(cl_command_queue q, cl_mem buf, cl_bool blocking, cl_map_flags,
-                         size_t offset, size_t size, unsigned, const cl_event*, cl_event* event, int* err) {
+                         size_t offset, size_t size, unsigned nWaits, const cl_event* waits, cl_event* event, int* err) {
   if (event) *event = nullptr;
   if (!buf || !buf->mtlBuffer || buf->isPrivate || size == 0 || !inBounds(buf, offset, size)) {
     if (err) *err = CL_INVALID_VALUE;
     return nullptr;
   }
+  if (int const werr = enqueueWaitList(q, nWaits, waits); werr != CL_SUCCESS) { if (err) *err = werr; return nullptr; }
   if (int const rc = blocking ? clFinish(q) : CL_SUCCESS; rc != CL_SUCCESS) { if (err) *err = rc; return nullptr; }
   id<MTLBuffer> mb = (__bridge id<MTLBuffer>)buf->mtlBuffer;
   if (err) *err = CL_SUCCESS;
   return static_cast<char*>([mb contents]) + offset;
 }
 
-int clEnqueueUnmapMemObject(cl_command_queue, cl_mem, void*, unsigned, const cl_event*, cl_event* event) {
+int clEnqueueUnmapMemObject(cl_command_queue q, cl_mem, void*, unsigned nWaits, const cl_event* waits, cl_event* event) {
   if (event) *event = nullptr;
+  if (int const werr = enqueueWaitList(q, nWaits, waits); werr != CL_SUCCESS) return werr;
   return CL_SUCCESS;
 }
 
 int clEnqueueMarkerWithWaitList(cl_command_queue q, unsigned nWaits, const cl_event* waits, cl_event* event) {
   if (!q) return CL_INVALID_VALUE;
+  if ((nWaits > 0 && !waits) || (nWaits == 0 && waits != nullptr)) return CL_INVALID_EVENT_WAIT_LIST;
   if (nWaits > 0 && waits) {
     for (unsigned i = 0; i < nWaits; ++i) {
       // Each pending event retains its ownerQueue.  Another queue can wait only for a marker, which signals an MTLEvent.
