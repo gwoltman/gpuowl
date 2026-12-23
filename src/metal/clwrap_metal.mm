@@ -725,7 +725,7 @@ cl_kernel clCreateKernel(cl_program prog, const char* name, int* err) {
                                                                            error:&nsErr];
     if (!pso) {
       fprintf(stderr, "Metal pipeline creation failed for '%s': %s\n",
-              name, nsErr ? [[nsErr localizedDescription] UTF8String] : "?");
+              name, nsErr ? [[nsErr description] UTF8String] : "?");     // with the error's domain, code and details
       if (err) *err = CL_INVALID_KERNEL;
       return nullptr;
     }
