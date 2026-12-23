@@ -43,6 +43,7 @@ struct _cl_command_queue {
   unsigned pendingDispatches{0};
   bool profiling{false};
   std::atomic<int> error{CL_SUCCESS};   // the first failure of a command buffer; the queue reports it from then on
+  std::vector<cl_command_queue> sources;   // the queues this one waited for, each retained until this one is released
 
   // Active compute encoder binding cache
   void* lastPso{nullptr};
@@ -68,6 +69,12 @@ static void releaseEvent(cl_event ev) {
       delete ev;
     }
   }
+}
+
+// Keeps the first error
+static void setQueueError(_cl_command_queue* q, int err) {
+  int none = CL_SUCCESS;
+  q->error.compare_exchange_strong(none, err, std::memory_order_acq_rel);
 }
 
 static void enqueuePendingEvent(_cl_command_queue* q, cl_event ev) {
@@ -116,6 +123,23 @@ static dispatch_group_t commitAndGetGroup(cl_command_queue q, bool split) {
   }
 }
 
+// The queues whose failure can have spoiled the work of q: those it waited for, those they waited for, and so on.  Retained.
+static std::vector<cl_command_queue> retainSources(cl_command_queue q) {
+  std::vector<cl_command_queue> found;
+  auto const addSourcesOf = [&](cl_command_queue from) {
+    std::lock_guard<std::mutex> lk(from->mtx);
+    for (cl_command_queue s : from->sources) {
+      if (s != q && std::find(found.begin(), found.end(), s) == found.end()) {
+        retainQueue(s);
+        found.push_back(s);
+      }
+    }
+  };
+  addSourcesOf(q);
+  for (size_t i = 0; i < found.size(); ++i) { addSourcesOf(found[i]); }
+  return found;
+}
+
 // Waits for the work queued so far, on every queue: the command buffers do not retain what they use.  Not clFinish, which waits for
 // a moment when the queue is empty: with -workers that may be minutes away on another worker's queue, as that one keeps queueing.
 static void drainActiveQueues() {
@@ -153,14 +177,19 @@ static MTLCompileOptions* makeCompileOptions() {
   return opts;
 }
 
-static std::mutex g_fillMtx;
-static id<MTLComputePipelineState> g_fillPso1 = nil;
-static id<MTLComputePipelineState> g_fillPso4 = nil;
-static id<MTLComputePipelineState> g_fillPso8 = nil;
+struct FillPipelines {
+  id<MTLComputePipelineState> pso1 = nil;
+  id<MTLComputePipelineState> pso4 = nil;
+  id<MTLComputePipelineState> pso8 = nil;
+};
 
-static bool ensureFillPipelines(id<MTLDevice> dev) {
-  std::lock_guard<std::mutex> lk(g_fillMtx);
-  if (g_fillPso1 && g_fillPso4 && g_fillPso8) return true;
+// The fill kernels for a device, compiled at the first call for it.  Null if that fails.
+static const FillPipelines* fillPipelines(id<MTLDevice> dev) {
+  static std::mutex mtx;
+  static std::unordered_map<void*, FillPipelines> cache;   // keyed by the bridged id<MTLDevice>
+  std::lock_guard<std::mutex> lk(mtx);
+  void* const key = (__bridge void*)dev;
+  if (auto it = cache.find(key); it != cache.end()) return &it->second;
   NSString* src =
     @"#include <metal_stdlib>\n"
      "using namespace metal;\n"
@@ -171,16 +200,17 @@ static bool ensureFillPipelines(id<MTLDevice> dev) {
   id<MTLLibrary> lib = [dev newLibraryWithSource:src options:makeCompileOptions() error:&err];
   if (!lib) {
     fprintf(stderr, "Metal fill kernels failed to compile: %s\n", err ? [[err localizedDescription] UTF8String] : "?");
-    return false;
+    return nullptr;
   }
-  g_fillPso1 = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"fill1"] error:&err];
-  g_fillPso4 = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"fill4"] error:&err];
-  g_fillPso8 = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"fill8"] error:&err];
-  if (!g_fillPso1 || !g_fillPso4 || !g_fillPso8) {
+  FillPipelines fill;
+  fill.pso1 = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"fill1"] error:&err];
+  fill.pso4 = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"fill4"] error:&err];
+  fill.pso8 = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"fill8"] error:&err];
+  if (!fill.pso1 || !fill.pso4 || !fill.pso8) {
     fprintf(stderr, "Metal fill pipeline creation failed: %s\n", err ? [[err localizedDescription] UTF8String] : "?");
-    return false;
+    return nullptr;
   }
-  return true;
+  return &cache.emplace(key, fill).first->second;
 }
 
 // Runs a fill kernel over n elements.  Whole threadgroups, not dispatchThreads: that needs nonuniform threadgroups, which Apple's
@@ -214,11 +244,18 @@ static void enumerateDevices() {
   });
 }
 
+// ensureCmdBuf, ensureComputeEnc and newBlitEnc return nil if Metal has none to give.  Messages to nil do nothing, so the caller must
+// return an error, before it makes an event that would never complete.  The queue reports the error from then on.
 static id<MTLCommandBuffer> ensureCmdBuf(_cl_command_queue* q) {
   if (!q->activeCmdBuf) [[unlikely]] {
     id<MTLCommandQueue> mq = (__bridge id<MTLCommandQueue>)q->mtlQueue;
     id<MTLCommandBuffer> cb = [mq commandBufferWithUnretainedReferences];
     if (!cb) [[unlikely]] cb = [mq commandBuffer];
+    if (!cb) [[unlikely]] {
+      fprintf(stderr, "Metal: can't create a command buffer\n");
+      setQueueError(q, CL_OUT_OF_RESOURCES);
+      return nil;
+    }
     q->activeCmdBuf = (__bridge_retained void*)cb;
   }
   return (__bridge id<MTLCommandBuffer>)q->activeCmdBuf;
@@ -236,11 +273,29 @@ static void endComputeEnc(_cl_command_queue* q) {
 static id<MTLComputeCommandEncoder> ensureComputeEnc(_cl_command_queue* q) {
   if (!q->activeCompEnc) [[unlikely]] {
     id<MTLCommandBuffer> cb = ensureCmdBuf(q);
+    if (!cb) [[unlikely]] return nil;
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    if (!enc) [[unlikely]] {
+      fprintf(stderr, "Metal: can't create a compute encoder\n");
+      setQueueError(q, CL_OUT_OF_RESOURCES);
+      return nil;
+    }
     q->activeCompEnc = (__bridge_retained void*)enc;
     resetEncoderCache(q);
   }
   return (__bridge id<MTLComputeCommandEncoder>)q->activeCompEnc;
+}
+
+static id<MTLBlitCommandEncoder> newBlitEnc(_cl_command_queue* q) {
+  endComputeEnc(q);
+  id<MTLCommandBuffer> cb = ensureCmdBuf(q);
+  if (!cb) [[unlikely]] return nil;
+  id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+  if (!blit) [[unlikely]] {
+    fprintf(stderr, "Metal: can't create a blit encoder\n");
+    setQueueError(q, CL_OUT_OF_RESOURCES);
+  }
+  return blit;
 }
 
 static void commitQueueUnlocked(_cl_command_queue* q) {
@@ -261,7 +316,7 @@ static void commitQueueUnlocked(_cl_command_queue* q) {
     if ([completed status] == MTLCommandBufferStatusError) {
       fprintf(stderr, "Metal CommandBuffer Error: %s\n",
               [completed error] ? [[[completed error] localizedDescription] UTF8String] : "?");
-      q->error.store(CL_OUT_OF_RESOURCES, std::memory_order_release);
+      setQueueError(q, CL_OUT_OF_RESOURCES);
     }
     int const st = q->error.load(std::memory_order_acquire);    // CL_SUCCESS is CL_COMPLETE
     double const secs = q->profiling ? [completed GPUEndTime] - [completed GPUStartTime] : 0;
@@ -320,7 +375,7 @@ static bool inBounds(cl_mem buf, size_t offset, size_t size) { return offset <= 
 
 // The first line of a cached kernel.  It names the translator that made it: the cache key covers the OpenCL source, not the translator.
 static const std::string& cacheMagic() {
-  static const std::string magic = "PRPLL-METAL-V2 " + metalTranslatorId() + "\n";
+  static const std::string magic = "PRPLL-METAL-V3 " + metalTranslatorId() + "\n";
   return magic;
 }
 
@@ -331,7 +386,9 @@ static std::string serializeProgram(const _cl_program* p) {
   for (const auto& [kname, wg] : p->kernelWgSizes) {
     uint64_t mask = 0;
     if (auto it = p->kernelBufMasks.find(kname); it != p->kernelBufMasks.end()) mask = it->second;
-    oss << kname << " " << wg << " " << mask << "\n";
+    int numArgs = 0;
+    if (auto it = p->kernelNumArgs.find(kname); it != p->kernelNumArgs.end()) numArgs = it->second;
+    oss << kname << " " << wg << " " << mask << " " << numArgs << "\n";
   }
   oss << p->mslSource;
   return oss.str();
@@ -362,18 +419,25 @@ static bool deserializeProgram(_cl_program* p, std::string_view blob) {
     if (sp1 == std::string_view::npos) return false;
     size_t sp2 = line.find(' ', sp1 + 1);
     if (sp2 == std::string_view::npos) return false;
+    size_t sp3 = line.find(' ', sp2 + 1);
+    if (sp3 == std::string_view::npos) return false;
 
     std::string_view kname = line.substr(0, sp1);
     std::string_view wgSv  = line.substr(sp1 + 1, sp2 - sp1 - 1);
-    std::string_view mskSv = line.substr(sp2 + 1);
+    std::string_view mskSv = line.substr(sp2 + 1, sp3 - sp2 - 1);
+    std::string_view numSv = line.substr(sp3 + 1);
 
     int wg = 256;
     uint64_t mask = 0;
+    int numArgs = 0;
     if (std::from_chars(wgSv.data(), wgSv.data() + wgSv.size(), wg).ec != std::errc{}) return false;
     if (std::from_chars(mskSv.data(), mskSv.data() + mskSv.size(), mask).ec != std::errc{}) return false;
+    if (std::from_chars(numSv.data(), numSv.data() + numSv.size(), numArgs).ec != std::errc{}) return false;
+    if (numArgs < 0 || numArgs > _cl_kernel::MAX_ARGS) return false;
 
     std::string key(kname);
     p->kernelWgSizes[key] = wg;
+    p->kernelNumArgs[key] = numArgs;
     p->kernelBufMasks[std::move(key)] = mask;
   }
 
@@ -481,7 +545,7 @@ cl_context clCreateContext(const intptr_t*, unsigned nDevices, const cl_device_i
   @autoreleasepool {
     if (!devices || nDevices == 0) { if (err) *err = CL_INVALID_DEVICE; return nullptr; }
     id<MTLDevice> dev = (__bridge id<MTLDevice>)devices[0]->mtlDevice;
-    if (!ensureFillPipelines(dev)) { if (err) *err = CL_BUILD_PROGRAM_FAILURE; return nullptr; }
+    if (!fillPipelines(dev)) { if (err) *err = CL_BUILD_PROGRAM_FAILURE; return nullptr; }
     auto* ctx = new _cl_context;
     ctx->dev = devices[0];
     id<MTLBuffer> dummy = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
@@ -558,6 +622,7 @@ int clCompileProgram(cl_program prog, unsigned, const cl_device_id*, const char*
     prog->mslSource = std::move(res.mslSource);
     prog->kernelWgSizes = std::move(res.kernelWgSizes);
     prog->kernelBufMasks = std::move(res.kernelBufMasks);
+    prog->kernelNumArgs = std::move(res.kernelNumArgs);
     return buildMetalLibrary(prog);
   } catch (const std::exception& e) {
     prog->buildLog = e.what();
@@ -579,6 +644,7 @@ cl_program clLinkProgram(cl_context ctx, unsigned, const cl_device_id*, const ch
     linked->buildOptions = progs[0]->buildOptions;
     linked->kernelWgSizes = progs[0]->kernelWgSizes;
     linked->kernelBufMasks = progs[0]->kernelBufMasks;
+    linked->kernelNumArgs = progs[0]->kernelNumArgs;
     id<MTLLibrary> lib = (__bridge id<MTLLibrary>)progs[0]->mtlLibrary;
     linked->mtlLibrary = (__bridge_retained void*)lib;
     linked->compiled = true;
@@ -669,8 +735,11 @@ cl_kernel clCreateKernel(cl_program prog, const char* name, int* err) {
     if (auto it = prog->kernelWgSizes.find(name); it != prog->kernelWgSizes.end()) {
       k->reqWorkGroupSize = it->second;
     }
-    if (auto it = prog->kernelBufMasks.find(name); it != prog->kernelBufMasks.end()) {
-      k->bufferArgMask = it->second;
+    auto const mask = prog->kernelBufMasks.find(name);
+    auto const num = prog->kernelNumArgs.find(name);
+    if (mask != prog->kernelBufMasks.end() && num != prog->kernelNumArgs.end()) {
+      k->bufferArgMask = mask->second;
+      k->numArgs = num->second;
       k->hasBufMask = true;
     }
     if (err) *err = CL_SUCCESS;
@@ -691,7 +760,10 @@ int clReleaseKernel(cl_kernel k) {
 
 int clSetKernelArg(cl_kernel k, unsigned pos, size_t size, const void* value) {
   if (!k || pos >= _cl_kernel::MAX_ARGS) return CL_INVALID_ARG_INDEX;
-  if (int(pos) >= k->numArgs) k->numArgs = int(pos) + 1;
+  if (int(pos) >= k->numArgs) {
+    if (k->hasBufMask) return CL_INVALID_ARG_INDEX;
+    k->numArgs = int(pos) + 1;
+  }
 
   auto& slot = k->args[pos];
   bool isBufParam = ((k->bufferArgMask >> pos) & 1ULL) != 0;
@@ -749,7 +821,7 @@ cl_mem clCreateBuffer(cl_context ctx, cl_mem_flags flags, size_t size, void* hos
         [blit endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        if ([cb status] == MTLCommandBufferStatusError) {
+        if (!blit || [cb status] != MTLCommandBufferStatusCompleted) {    // also if cb is nil
           fprintf(stderr, "Metal buffer upload failed: %s\n", [cb error] ? [[[cb error] localizedDescription] UTF8String] : "?");
           if (err) *err = CL_OUT_OF_RESOURCES;
           return nullptr;
@@ -830,6 +902,11 @@ int clReleaseCommandQueue(cl_command_queue q) {
       g_activeQueues.erase(q);
     }
     clFinish(q);
+    std::vector<cl_command_queue> sources; {
+      std::lock_guard<std::mutex> lk(q->mtx);
+      sources.swap(q->sources);
+    }
+    for (cl_command_queue s : sources) { releaseQueue(s); }    // two queues that waited for each other would keep each other
     releaseQueue(q);
   }
   return CL_SUCCESS;
@@ -862,6 +939,7 @@ int clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, unsigned workDim,
 
     splitForProfiling(q);
     id<MTLComputeCommandEncoder> enc = ensureComputeEnc(q);
+    if (!enc) [[unlikely]] return CL_OUT_OF_RESOURCES;
     if (q->lastPso != k->pso) {
       [enc setComputePipelineState:pso];
       q->lastPso = k->pso;
@@ -906,13 +984,13 @@ int clEnqueueReadBuffer(cl_command_queue q, cl_mem buf, cl_bool blocking,
         id<MTLDevice> dev = (__bridge id<MTLDevice>)q->context->dev->mtlDevice;
         id<MTLBuffer> stage = newStagingBuffer(dev, nullptr, size);
         if (!stage) return CL_MEM_OBJECT_ALLOCATION_FAILURE;
-        endComputeEnc(q);
-        id<MTLBlitCommandEncoder> blit = [ensureCmdBuf(q) blitCommandEncoder];
+        id<MTLBlitCommandEncoder> blit = newBlitEnc(q);
+        if (!blit) [[unlikely]] return CL_OUT_OF_RESOURCES;
         [blit copyFromBuffer:mb sourceOffset:offset toBuffer:stage destinationOffset:0 size:size];
         [blit endEncoding];
         q->pendingCallbacks.emplace_back([stage, size, ptr]() { memcpy(ptr, [stage contents], size); });
       } else {
-        ensureCmdBuf(q);
+        if (!ensureCmdBuf(q)) [[unlikely]] return CL_OUT_OF_RESOURCES;
         q->pendingCallbacks.emplace_back([mb, offset, size, ptr]() {
           memcpy(ptr, static_cast<const char*>([mb contents]) + offset, size);
         });
@@ -944,8 +1022,8 @@ int clEnqueueWriteBuffer(cl_command_queue q, cl_mem buf, cl_bool blocking,
     {
       std::lock_guard<std::mutex> lk(q->mtx);
       splitForProfiling(q);
-      endComputeEnc(q);
-      id<MTLBlitCommandEncoder> blit = [ensureCmdBuf(q) blitCommandEncoder];
+      id<MTLBlitCommandEncoder> blit = newBlitEnc(q);
+      if (!blit) [[unlikely]] return CL_OUT_OF_RESOURCES;
       [blit copyFromBuffer:stage sourceOffset:0 toBuffer:mb destinationOffset:offset size:size];
       [blit endEncoding];
       // The command buffer does not retain the staging buffer.  Blocking writes need this too: ARC may release a local after its last use.
@@ -964,8 +1042,8 @@ int clEnqueueCopyBuffer(cl_command_queue q, cl_mem src, cl_mem dst,
   @autoreleasepool {
     std::lock_guard<std::mutex> lk(q->mtx);
     splitForProfiling(q);
-    endComputeEnc(q);
-    id<MTLBlitCommandEncoder> blit = [ensureCmdBuf(q) blitCommandEncoder];
+    id<MTLBlitCommandEncoder> blit = newBlitEnc(q);
+    if (!blit) [[unlikely]] return CL_OUT_OF_RESOURCES;
     [blit copyFromBuffer:(__bridge id<MTLBuffer>)src->mtlBuffer sourceOffset:srcOffset
                 toBuffer:(__bridge id<MTLBuffer>)dst->mtlBuffer destinationOffset:dstOffset
                     size:size];
@@ -985,33 +1063,36 @@ int clEnqueueFillBuffer(cl_command_queue q, cl_mem buf, const void* pattern,
     return CL_SUCCESS;
   }
   @autoreleasepool {
+    const FillPipelines* const fill = fillPipelines((__bridge id<MTLDevice>)q->context->dev->mtlDevice);
+    if (!fill) return CL_OUT_OF_RESOURCES;
     std::lock_guard<std::mutex> lk(q->mtx);
     splitForProfiling(q);
     id<MTLComputeCommandEncoder> enc = ensureComputeEnc(q);
+    if (!enc) [[unlikely]] return CL_OUT_OF_RESOURCES;
     id<MTLBuffer> mb = (__bridge id<MTLBuffer>)buf->mtlBuffer;
     resetEncoderCache(q);
 
     if (patternSize == 8 && size % 8 == 0) {
       uint32_t n = uint32_t(size / 8);
-      [enc setComputePipelineState:g_fillPso8];
+      [enc setComputePipelineState:fill->pso8];
       [enc setBuffer:mb offset:offset atIndex:0];
       [enc setBytes:pattern length:8 atIndex:1];
       [enc setBytes:&n length:4 atIndex:2];
-      dispatchFill(enc, g_fillPso8, n);
+      dispatchFill(enc, fill->pso8, n);
     } else if (patternSize == 4 && size % 4 == 0) {
       uint32_t n = uint32_t(size / 4);
-      [enc setComputePipelineState:g_fillPso4];
+      [enc setComputePipelineState:fill->pso4];
       [enc setBuffer:mb offset:offset atIndex:0];
       [enc setBytes:pattern length:4 atIndex:1];
       [enc setBytes:&n length:4 atIndex:2];
-      dispatchFill(enc, g_fillPso4, n);
+      dispatchFill(enc, fill->pso4, n);
     } else if (patternSize == 1) {
       uint32_t n = uint32_t(size);
-      [enc setComputePipelineState:g_fillPso1];
+      [enc setComputePipelineState:fill->pso1];
       [enc setBuffer:mb offset:offset atIndex:0];
       [enc setBytes:pattern length:1 atIndex:1];
       [enc setBytes:&n length:4 atIndex:2];
-      dispatchFill(enc, g_fillPso1, n);
+      dispatchFill(enc, fill->pso1, n);
     } else {
       return CL_INVALID_VALUE;
     }
@@ -1053,8 +1134,19 @@ int clEnqueueMarkerWithWaitList(cl_command_queue q, unsigned nWaits, const cl_ev
     if (nWaits > 0 && waits) {
       endComputeEnc(q);
       id<MTLCommandBuffer> cb = ensureCmdBuf(q);
+      if (!cb) [[unlikely]] return CL_OUT_OF_RESOURCES;
       for (unsigned i = 0; i < nWaits; ++i) {
-        if (waits[i] && waits[i]->mtlEvent && waits[i]->status.load(std::memory_order_acquire) == CL_RUNNING) {
+        if (!waits[i]) continue;
+        int const st = waits[i]->status.load(std::memory_order_acquire);
+        if (st < 0) {
+          setQueueError(q, st);        // what follows on this queue uses the failed command's results
+        } else if (st == CL_RUNNING && waits[i]->mtlEvent) {
+          // It can still fail, which only its own queue will know: clFinish asks that one too
+          cl_command_queue const source = waits[i]->ownerQueue;
+          if (source != q && std::find(q->sources.begin(), q->sources.end(), source) == q->sources.end()) {
+            retainQueue(source);
+            q->sources.push_back(source);
+          }
           [cb encodeWaitForEvent:(__bridge id<MTLEvent>)waits[i]->mtlEvent value:waits[i]->signalVal];
         }
       }
@@ -1064,6 +1156,7 @@ int clEnqueueMarkerWithWaitList(cl_command_queue q, unsigned nWaits, const cl_ev
       id<MTLEvent> me = (__bridge id<MTLEvent>)q->sharedMtlEvent;
       endComputeEnc(q);
       id<MTLCommandBuffer> cb = ensureCmdBuf(q);
+      if (!cb) [[unlikely]] return CL_OUT_OF_RESOURCES;
       [cb encodeSignalEvent:me value:val];
       cl_event ev = newPendingEvent(q, CL_COMMAND_MARKER);
       ev->mtlEvent = (__bridge_retained void*)me;
@@ -1086,6 +1179,12 @@ int clFlush(cl_command_queue q) {
 int clFinish(cl_command_queue q) {
   if (!q) return CL_SUCCESS;
   dispatch_group_wait(commitAndGetGroup(q, false), DISPATCH_TIME_FOREVER);
+  // The commands of other queues that this one waited for have run, but it may not be known yet whether they failed
+  for (cl_command_queue s : retainSources(q)) {
+    dispatch_group_wait(commitAndGetGroup(s, true), DISPATCH_TIME_FOREVER);
+    if (int const err = s->error.load(std::memory_order_acquire); err != CL_SUCCESS) { setQueueError(q, err); }
+    releaseQueue(s);
+  }
   return q->error.load(std::memory_order_acquire);
 }
 
@@ -1184,7 +1283,7 @@ int clGetDeviceInfo(cl_device_id d, cl_device_info info, size_t size, void* valu
       return CL_SUCCESS;
     }
     case CL_DEVICE_GLOBAL_MEM_CACHE_SIZE: {
-      u64 l2 = 16ULL * 1024 * 1024;
+      u64 l2 = 0;    // Metal can't tell.  Not a guess: -tune would skip timings based on it.
       if (sizeRet) *sizeRet = sizeof(l2);
       if (value && size >= sizeof(l2)) memcpy(value, &l2, sizeof(l2));
       return CL_SUCCESS;

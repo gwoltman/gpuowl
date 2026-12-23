@@ -85,7 +85,7 @@ string getBdfFromDevice(cl_device_id id) {
   try {
     GET_INFO(id, CL_DEVICE_TOPOLOGY_AMD, top);
     snprintf(topology, sizeof(topology), "%02x:%02x.%x",
-             (unsigned) (unsigned char) top.pcie.bus, (unsigned) top.pcie.device, (unsigned) top.pcie.function);
+             (unsigned) (unsigned char) top.pcie.bus, (unsigned) (unsigned char) top.pcie.device, (unsigned) top.pcie.function);
   } catch (const gpu_error& err) {
   }
   return topology;

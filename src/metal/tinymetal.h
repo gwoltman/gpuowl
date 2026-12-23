@@ -45,6 +45,7 @@ struct _cl_program {
   std::string buildLog;
   std::map<std::string, int, std::less<>> kernelWgSizes;
   std::map<std::string, uint64_t, std::less<>> kernelBufMasks;
+  std::map<std::string, int, std::less<>> kernelNumArgs;
   void* mtlLibrary{}; // bridged id<MTLLibrary>
   bool compiled{false};
 };
@@ -56,7 +57,7 @@ struct _cl_kernel {
   int numArgs{0};
   int reqWorkGroupSize{256};
   uint64_t bufferArgMask{0};
-  bool hasBufMask{false};
+  bool hasBufMask{false};   // bufferArgMask and numArgs are the kernel's own; else numArgs counts the args set so far
 
   static constexpr int MAX_ARGS = 32;
   struct ArgSlot {

@@ -997,6 +997,7 @@ static MetalTranslatedProgram translateFlatC(const std::string& flatSrc) {
       }
 
       result.kernelBufMasks[it.name] = bufMask;
+      result.kernelNumArgs[it.name] = int(plist.size());
       if (!plist.empty()) kparams << ", ";
       kparams << "uint2 _mtl_lid [[thread_position_in_threadgroup]], "
               << "uint2 _mtl_gid [[threadgroup_position_in_grid]], "
@@ -1024,7 +1025,8 @@ static MetalTranslatedProgram translateFlatC(const std::string& flatSrc) {
 namespace {
 struct TempDir {
   fs::path path;
-  TempDir() {
+  TempDir() { create(); }
+  void create() {
     std::string name = (fs::temp_directory_path() / "prpll_mtl_XXXXXX").string();
     if (!mkdtemp(name.data())) { throw std::runtime_error("Can't create the temporary directory " + name + ": " + strerror(errno)); }
     path = name;
@@ -1068,10 +1070,13 @@ MetalTranslatedProgram compileOpenCLToMSL(
       }
     });
   }
-  static TempDir const tempDir;
-  const fs::path& baseDir = tempDir.path;
+  static TempDir tempDir;
+  fs::path baseDir;
   {
     std::lock_guard<std::mutex> lk(dirMutex);
+    // A run can last for weeks, and something may have cleaned up the temporary files since the last compile
+    if (!fs::is_directory(tempDir.path)) { tempDir.create(); }
+    baseDir = tempDir.path;
     if (fs::path const pre = baseDir / "opencl_pre.h"; !fs::exists(pre)) { writeFile(pre, OPENCL_PRE_H); }
     for (const auto& [hName, hSrc] : headers) {
       fs::path hp = baseDir / hName;

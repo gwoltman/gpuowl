@@ -432,6 +432,12 @@ jobs:
         cd build-debug-metal
         rm -f -- *.o
         ./prpll -h
+    - name: Compare carryFused with long carry on the GPU
+      # carryFused needs a memory fence that works across threadgroups, which only a run on a real Apple GPU can show.  The Intel
+      # runner has no such GPU.
+      if: ${{ !cancelled() && runner.arch == 'ARM64' }}
+      timeout-minutes: 20
+      run: bash test/metal_carry.sh build-debug-metal/prpll
     - uses: actions/upload-artifact@v7
       if: always()
       with:
