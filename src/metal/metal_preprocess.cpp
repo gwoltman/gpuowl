@@ -2,25 +2,29 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <csignal>
-#include <sys/wait.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <mutex>
+#include <poll.h>
 #include <ranges>
+#include <spawn.h>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
-#include <unistd.h>
+
+extern "C" char** environ;
 
 namespace fs = std::filesystem;
 
@@ -1138,18 +1142,237 @@ static void writeFile(const fs::path& path, std::string_view text) {
   }
 }
 
+namespace {
+struct ScopedFd {
+  int fd{-1};
+  ScopedFd() = default;
+  ~ScopedFd() { close(); }
+  ScopedFd(const ScopedFd&) = delete;
+  ScopedFd& operator=(const ScopedFd&) = delete;
+  void close() {
+    if (fd >= 0) {
+      ::close(fd);
+      fd = -1;
+    }
+  }
+};
+
+struct SpawnActions {
+  posix_spawn_file_actions_t raw{};
+  bool valid{false};
+  SpawnActions() {
+    if (int err = posix_spawn_file_actions_init(&raw); err != 0) {
+      throw std::runtime_error(std::string("posix_spawn_file_actions_init failed: ") + strerror(err));
+    }
+    valid = true;
+  }
+  ~SpawnActions() { if (valid) posix_spawn_file_actions_destroy(&raw); }
+  SpawnActions(const SpawnActions&) = delete;
+  SpawnActions& operator=(const SpawnActions&) = delete;
+};
+
+struct SpawnAttr {
+  posix_spawnattr_t raw{};
+  bool valid{false};
+  SpawnAttr() {
+    if (int err = posix_spawnattr_init(&raw); err != 0) {
+      throw std::runtime_error(std::string("posix_spawnattr_init failed: ") + strerror(err));
+    }
+    valid = true;
+  }
+  ~SpawnAttr() { if (valid) posix_spawnattr_destroy(&raw); }
+  SpawnAttr(const SpawnAttr&) = delete;
+  SpawnAttr& operator=(const SpawnAttr&) = delete;
+};
+} // namespace
+
+static void makeCloexecPipe(ScopedFd& rd, ScopedFd& wr) {
+  int fds[2];
+  if (::pipe(fds) != 0) {
+    throw std::runtime_error(std::string("pipe() failed: ") + strerror(errno));
+  }
+  rd.fd = fds[0];
+  wr.fd = fds[1];
+  ::fcntl(rd.fd, F_SETFD, FD_CLOEXEC);
+  ::fcntl(wr.fd, F_SETFD, FD_CLOEXEC);
+}
+
+static bool hasXcodeCLT() {
+  SpawnActions actions;
+  SpawnAttr attr;
+  posix_spawn_file_actions_addopen(&actions.raw, STDIN_FILENO,  "/dev/null", O_RDONLY, 0);
+  posix_spawn_file_actions_addopen(&actions.raw, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+  posix_spawn_file_actions_addopen(&actions.raw, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+#ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
+  posix_spawnattr_setflags(&attr.raw, POSIX_SPAWN_CLOEXEC_DEFAULT);
+#endif
+  char prog[] = "/usr/bin/xcode-select";
+  char arg1[] = "-p";
+  char* argv[] = {prog, arg1, nullptr};
+  pid_t pid = -1;
+  if (posix_spawn(&pid, prog, &actions.raw, &attr.raw, argv, environ) != 0) {
+    return false;
+  }
+  int status = 0;
+  while (::waitpid(pid, &status, 0) < 0) {
+    if (errno != EINTR) return false;
+  }
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+// Spawns clang directly without /bin/sh or temporary files, streaming cleaned source over stdin and reading stdout/stderr via poll().
+static std::string runClangPreprocess(std::vector<std::string>& args, std::string_view input) {
+  ScopedFd inRd, inWr, outRd, outWr, errRd, errWr;
+  makeCloexecPipe(inRd, inWr);
+  makeCloexecPipe(outRd, outWr);
+  makeCloexecPipe(errRd, errWr);
+
+  SpawnActions actions;
+  SpawnAttr attr;
+  auto checkSpawn = [](const char* what, int err) {
+    if (err != 0) throw std::runtime_error(std::string(what) + " failed: " + strerror(err));
+  };
+  checkSpawn("posix_spawn_file_actions_adddup2(stdin)",  posix_spawn_file_actions_adddup2(&actions.raw, inRd.fd, STDIN_FILENO));
+  checkSpawn("posix_spawn_file_actions_adddup2(stdout)", posix_spawn_file_actions_adddup2(&actions.raw, outWr.fd, STDOUT_FILENO));
+  checkSpawn("posix_spawn_file_actions_adddup2(stderr)", posix_spawn_file_actions_adddup2(&actions.raw, errWr.fd, STDERR_FILENO));
+#ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
+  // Atomically close every FD not targeted by file_actions above, preventing concurrent compile threads from leaking pipe FDs.
+  checkSpawn("posix_spawnattr_setflags", posix_spawnattr_setflags(&attr.raw, POSIX_SPAWN_CLOEXEC_DEFAULT));
+#endif
+
+  std::vector<char*> argv;
+  argv.reserve(args.size() + 1);
+  for (auto& a : args) argv.push_back(a.data());
+  argv.push_back(nullptr);
+
+  pid_t pid = -1;
+  checkSpawn("posix_spawn(/usr/bin/clang)", posix_spawn(&pid, args[0].c_str(), &actions.raw, &attr.raw, argv.data(), environ));
+
+  inRd.close();
+  outWr.close();
+  errWr.close();
+
+  auto setNonBlock = [](int fd) {
+    int fl = ::fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) ::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+  };
+  if (input.empty()) {
+    inWr.close();
+  } else {
+#ifdef F_SETNOSIGPIPE
+    ::fcntl(inWr.fd, F_SETNOSIGPIPE, 1);
+#endif
+    setNonBlock(inWr.fd);
+  }
+  setNonBlock(outRd.fd);
+  setNonBlock(errRd.fd);
+
+  std::string outText;
+  std::string errText;
+  outText.reserve(std::max<size_t>(input.size() * 2, 65536));
+
+  size_t inOff = 0;
+  char buf[16384];
+  int pollErr = 0;
+
+  auto drainRead = [&](ScopedFd& fd, std::string& dst, short revents) {
+    if (revents & (POLLIN | POLLHUP | POLLERR)) {
+      while (true) {
+        ssize_t n = ::read(fd.fd, buf, sizeof(buf));
+        if (n > 0) {
+          dst.append(buf, size_t(n));
+        } else if (n == 0) {
+          fd.close();
+          break;
+        } else if (errno == EINTR) {
+          continue;
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+          break;
+        } else {
+          fd.close();
+          break;
+        }
+      }
+    } else if (revents & POLLNVAL) {
+      fd.close();
+    }
+  };
+
+  while (inWr.fd >= 0 || outRd.fd >= 0 || errRd.fd >= 0) {
+    struct pollfd pfds[3];
+    nfds_t nfds = 0;
+    int inIdx = -1, outIdx = -1, errIdx = -1;
+    if (inWr.fd >= 0)  { inIdx  = int(nfds); pfds[nfds++] = {inWr.fd,  POLLOUT, 0}; }
+    if (outRd.fd >= 0) { outIdx = int(nfds); pfds[nfds++] = {outRd.fd, POLLIN,  0}; }
+    if (errRd.fd >= 0) { errIdx = int(nfds); pfds[nfds++] = {errRd.fd, POLLIN,  0}; }
+
+    int rc = ::poll(pfds, nfds, -1);
+    if (rc < 0) {
+      if (errno == EINTR) continue;
+      pollErr = errno;
+      inWr.close();
+      outRd.close();
+      errRd.close();
+      break;
+    }
+
+    if (inIdx >= 0) {
+      short rev = pfds[inIdx].revents;
+      if (rev & (POLLERR | POLLHUP | POLLNVAL)) {
+        inWr.close();
+      } else if (rev & POLLOUT) {
+        while (inOff < input.size()) {
+          ssize_t n = ::write(inWr.fd, input.data() + inOff, input.size() - inOff);
+          if (n > 0) {
+            inOff += size_t(n);
+          } else if (n < 0 && errno == EINTR) {
+            continue;
+          } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            break;
+          } else {
+            inWr.close();
+            break;
+          }
+        }
+        if (inWr.fd >= 0 && inOff >= input.size()) {
+          inWr.close();
+        }
+      }
+    }
+    if (outIdx >= 0) drainRead(outRd, outText, pfds[outIdx].revents);
+    if (errIdx >= 0) drainRead(errRd, errText, pfds[errIdx].revents);
+  }
+
+  int status = 0;
+  while (::waitpid(pid, &status, 0) < 0) {
+    if (errno != EINTR) {
+      throw std::runtime_error(std::string("waitpid() failed: ") + strerror(errno));
+    }
+  }
+  if (pollErr != 0) {
+    throw std::runtime_error(std::string("poll() failed during clang -E: ") + strerror(pollErr));
+  }
+  if ((WIFSIGNALED(status) && WTERMSIG(status) == SIGINT) ||
+      (WIFEXITED(status) && WEXITSTATUS(status) == 130)) {
+    throw std::runtime_error("Interrupted by SIGINT");
+  }
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    throw std::runtime_error("clang -E preprocessing failed:\n" + errText);
+  }
+  return outText;
+}
+
 MetalTranslatedProgram compileOpenCLToMSL(
     const std::string& mainSource,
     const std::string& options,
     const std::vector<std::pair<std::string, std::string>>& headers)
 {
   static std::mutex dirMutex;
-  static std::atomic<uint64_t> jobId{0};
 
   {
     static std::once_flag cltCheckOnce;
     std::call_once(cltCheckOnce, [] {
-      if (std::system("/usr/bin/xcode-select -p >/dev/null 2>&1") != 0) {
+      if (!hasXcodeCLT()) {
         fprintf(stderr,
                 "\nError: Apple Command Line Tools (clang) are required to run the Metal build of PRPLL.\n"
                 "Install them by running:\n\n"
@@ -1176,57 +1399,30 @@ MetalTranslatedProgram compileOpenCLToMSL(
     }
   }
 
-  uint64_t id = ++jobId;
-  fs::path inFile  = baseDir / ("in_" + std::to_string(id) + ".c");
-  fs::path outFile = baseDir / ("out_" + std::to_string(id) + ".i");
-  fs::path errFile = baseDir / ("err_" + std::to_string(id) + ".txt");
+  std::string cleanedMain = preCleanOpenCL(mainSource);
 
-  writeFile(inFile, preCleanOpenCL(mainSource));
-
-  std::ostringstream cmd;
-  cmd << "/usr/bin/clang -E -P -x c -nostdinc -w "
-      << "-U__SIZEOF_INT128__ -DNO_INT128=1 -DMETAL_BACKEND=1 -DNO_ASM=1 "
-      << "-I\"" << baseDir.string() << "\" "
-      << "-include \"" << (baseDir / "opencl_pre.h").string() << "\" ";
+  std::vector<std::string> argv = {
+    "/usr/bin/clang", "-E", "-P", "-x", "c", "-nostdinc", "-w",
+    "-U__SIZEOF_INT128__", "-DNO_INT128=1", "-DMETAL_BACKEND=1", "-DNO_ASM=1",
+    "-I", baseDir.string(),
+    "-include", (baseDir / "opencl_pre.h").string(),
+  };
 
   std::istringstream iss(options);
   std::string tok;
   while (iss >> tok) {
-    if (tok.starts_with("-D")) {
-      cmd << "'" << tok << "' ";
+    if (tok == "-D") {
+      std::string next;
+      if (iss >> next) {
+        argv.push_back(std::move(tok));
+        argv.push_back(std::move(next));
+      }
+    } else if (tok.starts_with("-D")) {
+      argv.push_back(std::move(tok));
     }
   }
-  cmd << "\"" << inFile.string() << "\" -o \"" << outFile.string() << "\" 2>\"" << errFile.string() << "\"";
+  argv.push_back("-");
 
-  int rc = std::system(cmd.str().c_str());
-  if (rc != 0 && ((WIFSIGNALED(rc) && WTERMSIG(rc) == SIGINT) ||
-                  (WIFEXITED(rc) && WEXITSTATUS(rc) == 130))) {
-    std::error_code ec;
-    fs::remove(inFile, ec);
-    fs::remove(outFile, ec);
-    fs::remove(errFile, ec);
-    std::raise(SIGINT);
-    throw std::runtime_error("Interrupted by SIGINT");
-  }
-  std::string preprocessed;
-  if (rc == 0) {
-    std::ifstream of(outFile);
-    std::ostringstream ss;
-    ss << of.rdbuf();
-    preprocessed = ss.str();
-  } else {
-    std::ifstream ef(errFile);
-    std::ostringstream ss;
-    ss << ef.rdbuf();
-    std::error_code ec;
-    fs::remove(inFile, ec); fs::remove(outFile, ec); fs::remove(errFile, ec);
-    throw std::runtime_error("clang -E preprocessing failed:\n" + ss.str());
-  }
-
-  std::error_code ec;
-  fs::remove(inFile, ec);
-  fs::remove(outFile, ec);
-  fs::remove(errFile, ec);
-
+  std::string preprocessed = runClangPreprocess(argv, cleanedMain);
   return translateFlatC(preprocessed);
 }
