@@ -22,7 +22,7 @@ LIMIT=150                   # seconds for a run.  macOS has no timeout command, 
 if [ ! -x "$PRPLL" ]; then echo "::error::$PRPLL not found"; exit 1; fi
 PRPLL=$(cd "$(dirname "$PRPLL")" && pwd)/$(basename "$PRPLL")
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+trap 'cd / && rm -rf "$WORK"' EXIT
 
 echo "Chip: $(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unknown)"
 fails=0
@@ -57,6 +57,7 @@ check() {
   else
     echo "PASS  $kind  $*: $res"
   fi
+  cd "$WORK" || exit 1
 }
 
 # FFT types with different number types and carry sizes, and one line per threadgroup (WMUL=1), which has the most hand-offs

@@ -185,9 +185,17 @@ template <typename Src> inline uint   as_uint(Src v)   { return as_type<uint>(v)
 // The two headers above need no increase, their text is part of the id.
 static constexpr int TRANSLATOR_VERSION = 1;
 
+static uint64_t fnv1a64(std::string_view s) {
+  uint64_t h = 14695981039346656037ULL;
+  for (unsigned char c : s) {
+    h ^= c;
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
 std::string metalTranslatorId() {
-  std::hash<std::string_view> const hash;
-  return std::to_string(TRANSLATOR_VERSION) + '-' + std::to_string(hash(OPENCL_PRE_H)) + '-' + std::to_string(hash(OPENCL_COMPAT_METAL_H));
+  return std::to_string(TRANSLATOR_VERSION) + '-' + std::to_string(fnv1a64(OPENCL_PRE_H)) + '-' + std::to_string(fnv1a64(OPENCL_COMPAT_METAL_H));
 }
 
 static void replaceAll(std::string& s, std::string_view from, std::string_view to) {

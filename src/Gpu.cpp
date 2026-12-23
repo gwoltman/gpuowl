@@ -1543,8 +1543,11 @@ Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, boo
   // Apple's compiler may reject a kernel for one GPU that it accepts for another.  Find out now, while long carry can still be chosen.
   if (!useLongCarry) {
     try {
+      kCarryFused.prefetch();
+      kCarryFusedMul.prefetch();
       kCarryFused.load();
-    } catch (const std::exception& e) {
+      kCarryFusedMul.load();
+    } catch (const std::runtime_error& e) {
       log("Metal: carryFused can't be built for this GPU (%s); using long carry\n", e.what());
       useLongCarry = true;
     }

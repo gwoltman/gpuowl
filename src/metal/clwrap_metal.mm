@@ -198,11 +198,21 @@ static const FillPipelines* fillPipelines(id<MTLDevice> dev) {
     return nullptr;
   }
   FillPipelines fill;
-  fill.pso1 = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"fill1"] error:&err];
-  fill.pso4 = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"fill4"] error:&err];
-  fill.pso8 = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"fill8"] error:&err];
-  if (!fill.pso1 || !fill.pso4 || !fill.pso8) {
-    fprintf(stderr, "Metal fill pipeline creation failed: %s\n", err ? [[err localizedDescription] UTF8String] : "?");
+  auto makePso = [&](NSString* fnName) -> id<MTLComputePipelineState> {
+    id<MTLFunction> fn = [lib newFunctionWithName:fnName];
+    if (!fn) {
+      fprintf(stderr, "Metal fill function '%s' not found\n", [fnName UTF8String]);
+      return nil;
+    }
+    NSError* psoErr = nil;
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&psoErr];
+    if (!pso) {
+      fprintf(stderr, "Metal fill pipeline '%s' creation failed: %s\n",
+              [fnName UTF8String], psoErr ? [[psoErr localizedDescription] UTF8String] : "?");
+    }
+    return pso;
+  };
+  if (!(fill.pso1 = makePso(@"fill1")) || !(fill.pso4 = makePso(@"fill4")) || !(fill.pso8 = makePso(@"fill8"))) {
     return nullptr;
   }
   return &cache.emplace(key, fill).first->second;
@@ -1122,9 +1132,12 @@ int clEnqueueFillBuffer(cl_command_queue q, cl_mem buf, const void* pattern,
 }
 
 void* clEnqueueMapBuffer(cl_command_queue q, cl_mem buf, cl_bool blocking, cl_map_flags,
-                         size_t offset, size_t, unsigned, const cl_event*, cl_event* event, int* err) {
+                         size_t offset, size_t size, unsigned, const cl_event*, cl_event* event, int* err) {
   if (event) *event = nullptr;
-  if (!buf || !buf->mtlBuffer || buf->isPrivate) { if (err) *err = CL_INVALID_VALUE; return nullptr; }
+  if (!buf || !buf->mtlBuffer || buf->isPrivate || size == 0 || !inBounds(buf, offset, size)) {
+    if (err) *err = CL_INVALID_VALUE;
+    return nullptr;
+  }
   if (int const rc = blocking ? clFinish(q) : CL_SUCCESS; rc != CL_SUCCESS) { if (err) *err = rc; return nullptr; }
   id<MTLBuffer> mb = (__bridge id<MTLBuffer>)buf->mtlBuffer;
   if (err) *err = CL_SUCCESS;
