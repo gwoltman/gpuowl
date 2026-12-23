@@ -55,6 +55,20 @@ static void resetEncoderCache(_cl_command_queue* q) {
   memset(q->lastBuf, 0, sizeof(q->lastBuf));
 }
 
+static void retainContext(cl_context ctx) {
+  if (ctx) ctx->refCount.fetch_add(1, std::memory_order_relaxed);
+}
+
+static void releaseContext(cl_context ctx) {
+  if (ctx && ctx->refCount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+    @autoreleasepool {
+      if (ctx->dummyBuf)  { id<MTLBuffer> b = (__bridge_transfer id<MTLBuffer>)ctx->dummyBuf; (void)b; }
+      if (ctx->initQueue) { id<MTLCommandQueue> q = (__bridge_transfer id<MTLCommandQueue>)ctx->initQueue; (void)q; }
+      delete ctx;
+    }
+  }
+}
+
 static void retainQueue(cl_command_queue q);
 static void releaseQueue(cl_command_queue q);
 
@@ -106,7 +120,9 @@ static void releaseQueue(cl_command_queue q) {
     @autoreleasepool {
       if (q->sharedMtlEvent) { id<MTLEvent> ev = (__bridge_transfer id<MTLEvent>)q->sharedMtlEvent; (void)ev; }
       if (q->mtlQueue) { id<MTLCommandQueue> mq = (__bridge_transfer id<MTLCommandQueue>)q->mtlQueue; (void)mq; }
+      cl_context const ctx = q->context;
       delete q;
+      releaseContext(ctx);
     }
   }
 }
@@ -587,21 +603,24 @@ cl_context clCreateContext(const intptr_t*, unsigned nDevices, const cl_device_i
 }
 
 int clReleaseContext(cl_context ctx) {
-  @autoreleasepool {
-    if (ctx) {
-      if (ctx->dummyBuf)  { id<MTLBuffer> b = (__bridge_transfer id<MTLBuffer>)ctx->dummyBuf; (void)b; }
-      if (ctx->initQueue) { id<MTLCommandQueue> q = (__bridge_transfer id<MTLCommandQueue>)ctx->initQueue; (void)q; }
-      delete ctx;
-    }
-    return CL_SUCCESS;
-  }
+  releaseContext(ctx);
+  return CL_SUCCESS;
 }
 
 cl_program clCreateProgramWithSource(cl_context ctx, unsigned count, const char** strings,
                                      const size_t* lengths, int* err) {
+  if (!ctx) { if (err) *err = CL_INVALID_CONTEXT; return nullptr; }
+  if (count == 0 || !strings) { if (err) *err = CL_INVALID_VALUE; return nullptr; }
   auto* p = new _cl_program;
+  retainContext(ctx);
   p->context = ctx;
   for (unsigned i = 0; i < count; ++i) {
+    if (!strings[i]) {
+      releaseContext(ctx);
+      delete p;
+      if (err) *err = CL_INVALID_VALUE;
+      return nullptr;
+    }
     if (lengths && lengths[i]) p->source.append(strings[i], lengths[i]);
     else p->source.append(strings[i]);
   }
@@ -611,25 +630,24 @@ cl_program clCreateProgramWithSource(cl_context ctx, unsigned count, const char*
 
 cl_program clCreateProgramWithBinary(cl_context ctx, unsigned, const cl_device_id*, const size_t* lengths,
                                      const unsigned char** binaries, int* binaryStatus, int* err) {
-  auto* p = new _cl_program;
-  p->context = ctx;
-  if (lengths && binaries && lengths[0] > 0) {
-    std::string_view blob(reinterpret_cast<const char*>(binaries[0]), lengths[0]);
-    if (!deserializeProgram(p, blob)) {
-      if (binaryStatus) binaryStatus[0] = CL_INVALID_BINARY;
-      if (err) *err = CL_INVALID_BINARY;
-      delete p;
-      return nullptr;
-    }
-    int rc = buildMetalLibrary(p);
-    if (rc != CL_SUCCESS) {
-      if (binaryStatus) binaryStatus[0] = CL_INVALID_BINARY;
-      if (err) *err = CL_INVALID_BINARY;
-      delete p;
-      return nullptr;
-    }
-    if (binaryStatus) binaryStatus[0] = CL_SUCCESS;
+  if (!ctx) { if (err) *err = CL_INVALID_CONTEXT; return nullptr; }
+  if (!lengths || !binaries || !binaries[0] || lengths[0] == 0) {
+    if (binaryStatus) binaryStatus[0] = CL_INVALID_VALUE;
+    if (err) *err = CL_INVALID_VALUE;
+    return nullptr;
   }
+  auto* p = new _cl_program;
+  retainContext(ctx);
+  p->context = ctx;
+  std::string_view blob(reinterpret_cast<const char*>(binaries[0]), lengths[0]);
+  if (!deserializeProgram(p, blob) || buildMetalLibrary(p) != CL_SUCCESS) {
+    if (binaryStatus) binaryStatus[0] = CL_INVALID_BINARY;
+    if (err) *err = CL_INVALID_BINARY;
+    releaseContext(ctx);
+    delete p;
+    return nullptr;
+  }
+  if (binaryStatus) binaryStatus[0] = CL_SUCCESS;
   if (err) *err = CL_SUCCESS;
   return p;
 }
@@ -662,11 +680,13 @@ cl_program clLinkProgram(cl_context ctx, unsigned, const cl_device_id*, const ch
                          unsigned nProgs, const cl_program* progs,
                          void (*)(cl_program, void*), void*, int* err) {
   @autoreleasepool {
+    if (!ctx) { if (err) *err = CL_INVALID_CONTEXT; return nullptr; }
     if (!progs || nProgs == 0 || !progs[0] || !progs[0]->mtlLibrary) {
       if (err) *err = CL_LINK_PROGRAM_FAILURE;
       return nullptr;
     }
     auto* linked = new _cl_program;
+    retainContext(ctx);
     linked->context = ctx;
     linked->mslSource = progs[0]->mslSource;
     linked->buildOptions = progs[0]->buildOptions;
@@ -693,7 +713,9 @@ int clReleaseProgram(cl_program p) {
   @autoreleasepool {
     if (p) {
       if (p->mtlLibrary) { id<MTLLibrary> lib = (__bridge_transfer id<MTLLibrary>)p->mtlLibrary; (void)lib; }
+      cl_context const ctx = p->context;
       delete p;
+      releaseContext(ctx);
     }
     return CL_SUCCESS;
   }
@@ -834,12 +856,18 @@ int clSetKernelArg(cl_kernel k, unsigned pos, size_t size, const void* value) {
 
 cl_mem clCreateBuffer(cl_context ctx, cl_mem_flags flags, size_t size, void* hostPtr, int* err) {
   @autoreleasepool {
+    if (!ctx || !ctx->dev || !ctx->dev->mtlDevice) { if (err) *err = CL_INVALID_CONTEXT; return nullptr; }
+    bool const wantsHostPtr = (flags & (CL_MEM_COPY_HOST_PTR | CL_MEM_USE_HOST_PTR)) != 0;
+    if ((wantsHostPtr && !hostPtr) || (!wantsHostPtr && hostPtr)) {
+      if (err) *err = CL_INVALID_HOST_PTR;
+      return nullptr;
+    }
     id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx->dev->mtlDevice;
     size_t allocSz = std::max<size_t>(size, 16);
     bool hostMapped = (flags & (CL_MEM_ALLOC_HOST_PTR | CL_MEM_USE_HOST_PTR)) != 0;
     bool usePrivate = !hostMapped;
 
-    bool const copy = (flags & CL_MEM_COPY_HOST_PTR) && hostPtr && size > 0;
+    bool const copy = wantsHostPtr && size > 0;
     id<MTLBuffer> mb = nil;
     if (!usePrivate) {
       mb = newStagingBuffer(dev, copy ? hostPtr : nullptr, size);
@@ -910,6 +938,7 @@ cl_command_queue clCreateCommandQueueWithProperties(cl_context ctx, cl_device_id
     if (!mq || !sharedEv || !grp) { if (err) *err = CL_OUT_OF_RESOURCES; return nullptr; }
 
     auto* q = new _cl_command_queue;
+    retainContext(ctx);
     q->context = ctx;
     q->mtlQueue = (__bridge_retained void*)mq;
     q->sharedMtlEvent = (__bridge_retained void*)sharedEv;

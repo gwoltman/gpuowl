@@ -19,6 +19,7 @@ struct _cl_device_id {
 using cl_device_id = _cl_device_id*;
 
 struct _cl_context {
+  std::atomic<int> refCount{1};
   cl_device_id dev{};
   void* dummyBuf{};  // 64-byte shared MTLBuffer bound when a kernel buffer arg is null
   void* initQueue{}; // bridged id<MTLCommandQueue> for one-time Private buffer uploads
@@ -212,6 +213,7 @@ typedef union {
 #define CL_INVALID_VALUE                  -30
 #define CL_INVALID_DEVICE                 -33
 #define CL_INVALID_CONTEXT                -34
+#define CL_INVALID_HOST_PTR               -37
 #define CL_INVALID_MEM_OBJECT             -38
 #define CL_INVALID_BINARY                 -42
 #define CL_INVALID_BUILD_OPTIONS          -43
