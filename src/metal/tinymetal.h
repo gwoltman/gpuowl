@@ -75,6 +75,7 @@ struct _cl_event {
   std::atomic<int> refCount{1};
   std::atomic<int> status{0}; // CL_COMPLETE=0, CL_RUNNING=1
   cl_command_queue ownerQueue{nullptr};
+  bool hasTimings{false};
   u64 endNs{0};               // with a profiling queue, the GPU time of the command (its start counts as 0)
   u32 commandType{0};
   void* mtlEvent{}; // bridged id<MTLEvent> for cross-queue sync

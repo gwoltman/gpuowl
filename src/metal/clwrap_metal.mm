@@ -43,7 +43,7 @@ struct _cl_command_queue {
   unsigned pendingDispatches{0};
   bool profiling{false};
   std::atomic<int> error{CL_SUCCESS};   // the first failure of a command buffer; the queue reports it from then on
-  std::vector<cl_command_queue> sources;   // the queues this one waited for, each retained until this one is released
+  std::unordered_map<cl_command_queue, cl_event> waitedEvents; // latest waited cross-queue marker per source queue, retained
 
   // Active compute encoder binding cache
   void* lastPso{nullptr};
@@ -111,14 +111,16 @@ static void releaseQueue(cl_command_queue q) {
   }
 }
 
-// Commits what is queued and returns the group that empties once all the work committed so far is done.  With split, later work goes
-// into a new group, which empties only after this one does.
+// Commits what is queued and returns the group that empties once all the work committed so far is done.  With split, returns nil if
+// the group is already empty (so later work on q cannot race into it before the caller waits); otherwise later work goes into a new
+// group that empties only after this one does.
 static dispatch_group_t commitAndGetGroup(cl_command_queue q, bool split) {
   @autoreleasepool {
     std::lock_guard<std::mutex> lk(q->mtx);
     commitQueueUnlocked(q);
     dispatch_group_t const grp = q->group;
-    if (split && dispatch_group_wait(grp, DISPATCH_TIME_NOW) != 0) {
+    if (split) {
+      if (dispatch_group_wait(grp, DISPATCH_TIME_NOW) == 0) return nil;
       dispatch_group_t const next = dispatch_group_create();
       dispatch_group_enter(next);
       dispatch_group_notify(grp, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{ dispatch_group_leave(next); });
@@ -128,21 +130,9 @@ static dispatch_group_t commitAndGetGroup(cl_command_queue q, bool split) {
   }
 }
 
-// The queues whose failure can have spoiled the work of q: those it waited for, those they waited for, and so on.  Retained.
-static std::vector<cl_command_queue> retainSources(cl_command_queue q) {
-  std::vector<cl_command_queue> found;
-  auto const addSourcesOf = [&](cl_command_queue from) {
-    std::lock_guard<std::mutex> lk(from->mtx);
-    for (cl_command_queue s : from->sources) {
-      if (s != q && std::find(found.begin(), found.end(), s) == found.end()) {
-        retainQueue(s);
-        found.push_back(s);
-      }
-    }
-  };
-  addSourcesOf(q);
-  for (size_t i = 0; i < found.size(); ++i) { addSourcesOf(found[i]); }
-  return found;
+static void waitCommitted(cl_command_queue q, bool split) {
+  dispatch_group_t const grp = commitAndGetGroup(q, split);
+  if (grp) dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
 }
 
 // Waits for the work queued so far, on every queue: the command buffers do not retain what they use.  Not clFinish, which waits for
@@ -157,7 +147,7 @@ static void drainActiveQueues() {
     }
   }
   for (cl_command_queue q : queues) {
-    dispatch_group_wait(commitAndGetGroup(q, true), DISPATCH_TIME_FOREVER);
+    waitCommitted(q, true);
     releaseQueue(q);
   }
 }
@@ -358,14 +348,16 @@ static cl_event newPendingEvent(_cl_command_queue* q, u32 commandType) {
   auto* ev = new _cl_event;
   retainQueue(q);
   ev->ownerQueue = q;
+  ev->hasTimings = q->profiling;
   ev->status.store(CL_RUNNING, std::memory_order_relaxed);
   ev->commandType = commandType;
   enqueuePendingEvent(q, ev);
   return ev;
 }
 
-static cl_event newCompleteEvent(u32 commandType) {
+static cl_event newCompleteEvent(bool hasTimings, u32 commandType) {
   auto* ev = new _cl_event;
+  ev->hasTimings = hasTimings;
   ev->status.store(CL_COMPLETE, std::memory_order_relaxed);
   ev->commandType = commandType;
   return ev;
@@ -927,11 +919,11 @@ int clReleaseCommandQueue(cl_command_queue q) {
       g_activeQueues.erase(q);
     }
     clFinish(q);
-    std::vector<cl_command_queue> sources; {
+    std::unordered_map<cl_command_queue, cl_event> waited; {
       std::lock_guard<std::mutex> lk(q->mtx);
-      sources.swap(q->sources);
+      waited.swap(q->waitedEvents);
     }
-    for (cl_command_queue s : sources) { releaseQueue(s); }    // two queues that waited for each other would keep each other
+    for (auto& [_, ev] : waited) { releaseEvent(ev); }    // break any cross-queue reference cycle via events
     releaseQueue(q);
   }
   return CL_SUCCESS;
@@ -1002,6 +994,12 @@ int clEnqueueReadBuffer(cl_command_queue q, cl_mem buf, cl_bool blocking,
   if (!q || !buf || !ptr || size == 0 || !inBounds(buf, offset, size)) return CL_INVALID_VALUE;
   @autoreleasepool {
     id<MTLBuffer> mb = (__bridge id<MTLBuffer>)buf->mtlBuffer;
+    if (!buf->isPrivate && blocking) {
+      if (int const err = clFinish(q); err != CL_SUCCESS) return err;
+      memcpy(ptr, static_cast<const char*>([mb contents]) + offset, size);
+      if (event) *event = newCompleteEvent(q->profiling, CL_COMMAND_READ_BUFFER);
+      return CL_SUCCESS;
+    }
     {
       std::lock_guard<std::mutex> lk(q->mtx);
       splitForProfiling(q);
@@ -1038,7 +1036,7 @@ int clEnqueueWriteBuffer(cl_command_queue q, cl_mem buf, cl_bool blocking,
     if (!buf->isPrivate && blocking) {
       if (int const err = clFinish(q); err != CL_SUCCESS) return err;
       memcpy(static_cast<char*>([mb contents]) + offset, ptr, size);
-      if (event) *event = newCompleteEvent(CL_COMMAND_WRITE_BUFFER);
+      if (event) *event = newCompleteEvent(q->profiling, CL_COMMAND_WRITE_BUFFER);
       return CL_SUCCESS;
     }
 
@@ -1087,7 +1085,7 @@ int clEnqueueFillBuffer(cl_command_queue q, cl_mem buf, const void* pattern,
   if (patternSize != 1 && patternSize != 4 && patternSize != 8) return CL_INVALID_VALUE;
   if (offset % patternSize != 0 || size % patternSize != 0) return CL_INVALID_VALUE;
   if (size == 0) {
-    if (event) *event = newCompleteEvent(CL_COMMAND_FILL_BUFFER);
+    if (event) *event = newCompleteEvent(q->profiling, CL_COMMAND_FILL_BUFFER);
     return CL_SUCCESS;
   }
   @autoreleasepool {
@@ -1166,9 +1164,16 @@ int clEnqueueMarkerWithWaitList(cl_command_queue q, unsigned nWaits, const cl_ev
           // uncommitted command buffer as the matching signal is invalid in Metal.
           cl_command_queue const source = waits[i]->ownerQueue;
           if (source && source != q) {
-            if (std::find(q->sources.begin(), q->sources.end(), source) == q->sources.end()) {
-              retainQueue(source);
-              q->sources.push_back(source);
+            // Keep only the latest waited marker per source queue: since source is in-order and its error is sticky,
+            // waiting on the latest marker checks all earlier ones without stalling future work on source.
+            retainEvent(waits[i]);
+            if (auto it = q->waitedEvents.find(source); it != q->waitedEvents.end()) {
+              int const prevSt = it->second->status.load(std::memory_order_acquire);
+              if (prevSt < 0) setQueueError(q, prevSt);
+              releaseEvent(it->second);
+              it->second = waits[i];
+            } else {
+              q->waitedEvents.emplace(source, waits[i]);
             }
             [cb encodeWaitForEvent:(__bridge id<MTLEvent>)waits[i]->mtlEvent value:waits[i]->signalVal];
           }
@@ -1202,12 +1207,32 @@ int clFlush(cl_command_queue q) {
 
 int clFinish(cl_command_queue q) {
   if (!q) return CL_SUCCESS;
-  dispatch_group_wait(commitAndGetGroup(q, false), DISPATCH_TIME_FOREVER);
-  // The commands of other queues that this one waited for have run, but it may not be known yet whether they failed
-  for (cl_command_queue s : retainSources(q)) {
-    dispatch_group_wait(commitAndGetGroup(s, true), DISPATCH_TIME_FOREVER);
-    if (int const err = s->error.load(std::memory_order_acquire); err != CL_SUCCESS) { setQueueError(q, err); }
-    releaseQueue(s);
+  waitCommitted(q, false);
+  // The markers of other queues that this one waited for have signalled on the GPU, but their CPU completion handlers
+  // may not have written their error status yet.  Wait only on those specific events (never flushing or stalling future
+  // work on other queues) and clear q->waitedEvents once checked.
+  std::vector<cl_event> toCheck;
+  {
+    std::lock_guard<std::mutex> lk(q->mtx);
+    toCheck.reserve(q->waitedEvents.size());
+    for (auto& [_, ev] : q->waitedEvents) toCheck.push_back(ev);
+    q->waitedEvents.clear();
+  }
+  std::unordered_set<cl_command_queue> visited{q};
+  for (size_t i = 0; i < toCheck.size(); ++i) {
+    cl_event const ev = toCheck[i];
+    while (ev->status.load(std::memory_order_acquire) == CL_RUNNING) {
+      ev->status.wait(CL_RUNNING, std::memory_order_acquire);
+    }
+    if (int const st = ev->status.load(std::memory_order_acquire); st < 0) { setQueueError(q, st); }
+    if (cl_command_queue const src = ev->ownerQueue; src && visited.insert(src).second) {
+      std::lock_guard<std::mutex> lk(src->mtx);
+      for (auto& [_, upstream] : src->waitedEvents) {
+        retainEvent(upstream);
+        toCheck.push_back(upstream);
+      }
+    }
+    releaseEvent(ev);
   }
   return q->error.load(std::memory_order_acquire);
 }
@@ -1248,7 +1273,7 @@ int clGetEventInfo(cl_event ev, cl_event_info info, size_t size, void* value, si
 }
 
 int clGetEventProfilingInfo(cl_event ev, cl_profiling_info info, size_t size, void* value, size_t* sizeRet) {
-  if (!ev || ev->status.load(std::memory_order_acquire) != CL_COMPLETE) return CL_PROFILING_INFO_NOT_AVAILABLE;
+  if (!ev || !ev->hasTimings || ev->status.load(std::memory_order_acquire) != CL_COMPLETE) return CL_PROFILING_INFO_NOT_AVAILABLE;
   u64 ts = (info == CL_PROFILING_COMMAND_END || info == CL_PROFILING_COMMAND_COMPLETE) ? ev->endNs : 0;
   if (sizeRet) *sizeRet = sizeof(u64);
   if (value && size >= sizeof(u64)) memcpy(value, &ts, sizeof(u64));
