@@ -42,6 +42,7 @@ struct _cl_program {
   cl_context context{};
   std::string source;
   std::string mslSource;
+  std::string cachedBinary;
   std::string buildOptions;
   std::string buildLog;
   std::map<std::string, int, std::less<>> kernelWgSizes;

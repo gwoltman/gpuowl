@@ -417,18 +417,29 @@ static const std::string& cacheMagic() {
 }
 
 static std::string serializeProgram(const _cl_program* p) {
-  std::ostringstream oss;
-  oss << cacheMagic();
-  oss << p->kernelWgSizes.size() << "\n";
+  std::ostringstream hdr;
+  hdr << cacheMagic();
+  hdr << p->kernelWgSizes.size() << "\n";
   for (const auto& [kname, wg] : p->kernelWgSizes) {
     uint64_t mask = 0;
     if (auto it = p->kernelBufMasks.find(kname); it != p->kernelBufMasks.end()) mask = it->second;
     int numArgs = 0;
     if (auto it = p->kernelNumArgs.find(kname); it != p->kernelNumArgs.end()) numArgs = it->second;
-    oss << kname << " " << wg << " " << mask << " " << numArgs << "\n";
+    hdr << kname << " " << wg << " " << mask << " " << numArgs << "\n";
   }
-  oss << p->mslSource;
-  return oss.str();
+  std::string const header = hdr.str();
+  std::string out;
+  out.reserve(header.size() + p->mslSource.size());
+  out.append(header);
+  out.append(p->mslSource);
+  return out;
+}
+
+static const std::string& getSerializedProgram(_cl_program* p) {
+  if (p->cachedBinary.empty()) {
+    p->cachedBinary = serializeProgram(p);
+  }
+  return p->cachedBinary;
 }
 
 static bool deserializeProgram(_cl_program* p, std::string_view blob) {
@@ -647,6 +658,7 @@ cl_program clCreateProgramWithBinary(cl_context ctx, unsigned, const cl_device_i
     delete p;
     return nullptr;
   }
+  p->cachedBinary.assign(blob.data(), blob.size());
   if (binaryStatus) binaryStatus[0] = CL_SUCCESS;
   if (err) *err = CL_SUCCESS;
   return p;
@@ -666,6 +678,7 @@ int clCompileProgram(cl_program prog, unsigned, const cl_device_id*, const char*
     prog->buildOptions = options ? options : "";
     auto res = compileOpenCLToMSL(prog->source, prog->buildOptions, hdrs);
     prog->mslSource = std::move(res.mslSource);
+    prog->cachedBinary.clear();
     prog->kernelWgSizes = std::move(res.kernelWgSizes);
     prog->kernelBufMasks = std::move(res.kernelBufMasks);
     prog->kernelNumArgs = std::move(res.kernelNumArgs);
@@ -689,6 +702,7 @@ cl_program clLinkProgram(cl_context ctx, unsigned, const cl_device_id*, const ch
     retainContext(ctx);
     linked->context = ctx;
     linked->mslSource = progs[0]->mslSource;
+    linked->cachedBinary = progs[0]->cachedBinary;
     linked->buildOptions = progs[0]->buildOptions;
     linked->kernelWgSizes = progs[0]->kernelWgSizes;
     linked->kernelBufMasks = progs[0]->kernelBufMasks;
@@ -734,12 +748,12 @@ int clGetProgramBuildInfo(cl_program prog, cl_device_id, cl_program_build_info i
 
 int clGetProgramInfo(cl_program prog, cl_program_info info, size_t size, void* value, size_t* sizeRet) {
   if (!prog) return CL_INVALID_PROGRAM;
-  std::string blob = serializeProgram(prog);
   if (info == CL_PROGRAM_BINARY_SIZES) {
-    size_t sz = blob.size();
+    size_t const sz = getSerializedProgram(prog).size();
     if (sizeRet) *sizeRet = sizeof(size_t);
     if (value && size >= sizeof(size_t)) memcpy(value, &sz, sizeof(size_t));
   } else if (info == CL_PROGRAM_BINARIES) {
+    const std::string& blob = getSerializedProgram(prog);
     if (sizeRet) *sizeRet = sizeof(unsigned char*);
     if (value && size >= sizeof(unsigned char*)) {
       auto* const* ptrs = (unsigned char**)value;
