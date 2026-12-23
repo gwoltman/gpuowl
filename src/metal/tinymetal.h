@@ -74,9 +74,7 @@ struct _cl_event {
   std::atomic<int> refCount{1};
   std::atomic<int> status{0}; // CL_COMPLETE=0, CL_RUNNING=1
   cl_command_queue ownerQueue{nullptr};
-  bool hasTimings{false};
-  u64 startNs{0};
-  u64 endNs{0};
+  u64 endNs{0};               // with a profiling queue, the GPU time of the command (its start counts as 0)
   u32 commandType{0};
   void* mtlEvent{}; // bridged id<MTLEvent> for cross-queue sync
   u64 signalVal{0};
@@ -206,6 +204,7 @@ typedef union {
 #define CL_OUT_OF_HOST_MEMORY             -6
 #define CL_PROFILING_INFO_NOT_AVAILABLE   -7
 #define CL_BUILD_PROGRAM_FAILURE          -11
+#define CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST -14
 #define CL_COMPILE_PROGRAM_FAILURE        -15
 #define CL_LINK_PROGRAM_FAILURE           -17
 #define CL_INVALID_VALUE                  -30
@@ -220,6 +219,7 @@ typedef union {
 #define CL_INVALID_ARG_INDEX              -49
 #define CL_INVALID_ARG_VALUE              -50
 #define CL_INVALID_ARG_SIZE               -51
+#define CL_INVALID_KERNEL_ARGS            -52
 #define CL_INVALID_WORK_GROUP_SIZE        -54
 #define CL_INVALID_GLOBAL_WORK_SIZE       -63
 #define CL_INVALID_OPERATION              -59

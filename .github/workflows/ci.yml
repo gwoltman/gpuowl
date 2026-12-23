@@ -425,6 +425,7 @@ jobs:
       if: ${{ !cancelled() }}
       env:
         CXX: clang++
+        MACOSX_DEPLOYMENT_TARGET: "11.0"
       run: |
         $CXX --version
         make DEBUG=1 METAL=1 BIN=build-debug-metal -j "$(sysctl -n hw.ncpu)"

@@ -13,6 +13,9 @@ struct MetalTranslatedProgram {
   std::map<std::string, uint64_t, std::less<>> kernelBufMasks;
 };
 
+// Identifies what turns OpenCL C into MSL.  A cached kernel made by a different one must not be used.
+std::string metalTranslatorId();
+
 MetalTranslatedProgram compileOpenCLToMSL(
     const std::string& mainSource,
     const std::string& options,

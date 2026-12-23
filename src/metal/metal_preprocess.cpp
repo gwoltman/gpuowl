@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <csignal>
 #include <sys/wait.h>
 #include <cstdio>
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <ranges>
 #include <sstream>
@@ -150,10 +152,16 @@ inline int ocl_atomic_max(device int* p, int v) {
   return atomic_fetch_max_explicit(reinterpret_cast<device atomic_int*>(p), v, memory_order_relaxed);
 }
 
+// MSL has only the weak form, which may fail although *p == cmp.  Returning cmp then would tell the caller that val was stored
+// (fftbase.cl takes a lock with this), so try again.
 inline int ocl_atomic_cmpxchg(threadgroup int* p, int cmp, int val) {
-  atomic_compare_exchange_weak_explicit(
-      reinterpret_cast<threadgroup atomic_int*>(p), &cmp, val, memory_order_relaxed, memory_order_relaxed);
-  return cmp;
+  int seen;
+  do {
+    seen = cmp;
+    if (atomic_compare_exchange_weak_explicit(
+            reinterpret_cast<threadgroup atomic_int*>(p), &seen, val, memory_order_relaxed, memory_order_relaxed)) { return cmp; }
+  } while (seen == cmp);
+  return seen;
 }
 
 inline uint  mul_hi(uint a, uint b)   { return mulhi(a, b); }
@@ -172,6 +180,15 @@ template <typename Src> inline float  as_float(Src v)  { return as_type<float>(v
 template <typename Src> inline int    as_int(Src v)    { return as_type<int>(v); }
 template <typename Src> inline uint   as_uint(Src v)   { return as_type<uint>(v); }
 )msl";
+
+// Increase this when a change to the code below changes the MSL it produces: cached kernels of another version are not used.
+// The two headers above need no increase, their text is part of the id.
+static constexpr int TRANSLATOR_VERSION = 1;
+
+std::string metalTranslatorId() {
+  std::hash<std::string_view> const hash;
+  return std::to_string(TRANSLATOR_VERSION) + '-' + std::to_string(hash(OPENCL_PRE_H)) + '-' + std::to_string(hash(OPENCL_COMPAT_METAL_H));
+}
 
 static void replaceAll(std::string& s, std::string_view from, std::string_view to) {
   size_t pos = 0;
@@ -338,7 +355,12 @@ namespace {
 static int evalConstExpr(std::string_view expr) {
   ConstEval ev{expr, 0};
   int64_t v = ev.parseTernary();
-  return v > 0 ? int(v) : 256;
+  ev.skipWs();
+  // Not a guess: with a wrong size the kernel would run and compute garbage
+  if (ev.p != expr.size() || v <= 0 || v > 65536) {
+    throw std::runtime_error("Can't evaluate the workgroup size '" + std::string(expr) + "'");
+  }
+  return int(v);
 }
 
 static bool isIdentChar(char c) {
@@ -997,13 +1019,40 @@ static MetalTranslatedProgram translateFlatC(const std::string& flatSrc) {
   return result;
 }
 
+// The directory for the files clang reads and writes, removed when the process exits.  A fresh one from mkdtemp:  a name made from
+// the PID can be left over from an earlier run, and its headers, perhaps of another version, would then be used as they are.
+namespace {
+struct TempDir {
+  fs::path path;
+  TempDir() {
+    std::string name = (fs::temp_directory_path() / "prpll_mtl_XXXXXX").string();
+    if (!mkdtemp(name.data())) { throw std::runtime_error("Can't create the temporary directory " + name + ": " + strerror(errno)); }
+    path = name;
+  }
+  ~TempDir() { std::error_code ec; fs::remove_all(path, ec); }
+  TempDir(const TempDir&) = delete;
+  TempDir& operator=(const TempDir&) = delete;
+};
+}
+
+// Throws if the file could not be written whole (e.g. a full disk): clang would read what is there.
+static void writeFile(const fs::path& path, std::string_view text) {
+  std::ofstream f(path, std::ios::binary);
+  f << text;
+  f.close();
+  if (!f) {
+    std::error_code ec;
+    fs::remove(path, ec);
+    throw std::runtime_error("Can't write " + path.string());
+  }
+}
+
 MetalTranslatedProgram compileOpenCLToMSL(
     const std::string& mainSource,
     const std::string& options,
     const std::vector<std::pair<std::string, std::string>>& headers)
 {
   static std::mutex dirMutex;
-  static fs::path baseDir;
   static std::atomic<uint64_t> jobId{0};
 
   {
@@ -1018,19 +1067,17 @@ MetalTranslatedProgram compileOpenCLToMSL(
         std::exit(1);
       }
     });
+  }
+  static TempDir const tempDir;
+  const fs::path& baseDir = tempDir.path;
+  {
     std::lock_guard<std::mutex> lk(dirMutex);
-    if (baseDir.empty()) {
-      baseDir = fs::temp_directory_path() / ("prpll_mtl_" + std::to_string(getpid()));
-      fs::create_directories(baseDir);
-      std::ofstream pre(baseDir / "opencl_pre.h");
-      pre << OPENCL_PRE_H;
-    }
+    if (fs::path const pre = baseDir / "opencl_pre.h"; !fs::exists(pre)) { writeFile(pre, OPENCL_PRE_H); }
     for (const auto& [hName, hSrc] : headers) {
       fs::path hp = baseDir / hName;
       if (!fs::exists(hp)) {
         fs::create_directories(hp.parent_path());
-        std::ofstream hf(hp);
-        hf << preCleanOpenCL(hSrc);
+        writeFile(hp, preCleanOpenCL(hSrc));
       }
     }
   }
@@ -1040,10 +1087,7 @@ MetalTranslatedProgram compileOpenCLToMSL(
   fs::path outFile = baseDir / ("out_" + std::to_string(id) + ".i");
   fs::path errFile = baseDir / ("err_" + std::to_string(id) + ".txt");
 
-  {
-    std::ofstream inf(inFile);
-    inf << preCleanOpenCL(mainSource);
-  }
+  writeFile(inFile, preCleanOpenCL(mainSource));
 
   std::ostringstream cmd;
   cmd << "/usr/bin/clang -E -P -x c -nostdinc -w "

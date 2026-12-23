@@ -43,7 +43,7 @@ ifeq ($(CUDA), 1)
 else ifeq ($(METAL), 1)
  BIN=build-metal
  CXX = clang++
- CUDAFLAGS = -DMETAL_BACKEND -Isrc/metal
+ CUDAFLAGS = -DMETAL_BACKEND -Isrc/metal -Werror=unguarded-availability-new
  CUDAOBJS = $(BIN)/clwrap_metal.o $(BIN)/metal_preprocess.o
  OPENCL_LIBS = -framework Metal -framework Foundation
 else
