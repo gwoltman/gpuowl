@@ -155,7 +155,7 @@ float OVERLOAD boundCarry(i64 c) {
 float OVERLOAD boundCarry(i96 c) { return ldexp(fabs((float) (i64) i96_hi64(c)), -32); }
 
 #if STATS || ROE
-void updateStats(local u32 *lds, u32 num_threads, u32 num_blocks, global uint *bufROE, u32 posROE, float roundMax) {
+void updateStats(local u32 *lds, u32 num_threads, u32 num_blocks, global uint *bufROE, float roundMax) {
   assert(roundMax >= 0);
   u32 me = get_local_id(0);
   u32 u32RoundMax = as_uint(roundMax);
@@ -182,10 +182,10 @@ void updateStats(local u32 *lds, u32 num_threads, u32 num_blocks, global uint *b
     num_threads /= 2;
   }
 
-  // The bufROE entry to update is stored in the first bufROE entry.  This value used to be passed into carryFused as an argument.
-  // CUDA graphs don't allow arguments to change.  Thus, calculating posROE and storing it in bufROE works better.
+  // The bufROE entry to update is stored in the first bufROE entry.  It is kept on the GPU rather than passed in as an argument
+  // because CUDA graphs don't allow arguments to change.
   if (me < num_threads) {
-    posROE = bufROE[0];
+    u32 posROE = bufROE[0];
     // The buffer holds STATS_SIZE samples.  The host resets the position only when it reads the samples, and the LL and
     // CERT loops never read the carry statistics, so once the buffer is full stop recording rather than write past it.
     if (posROE < STATS_SIZE) {

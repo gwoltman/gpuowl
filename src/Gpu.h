@@ -362,7 +362,7 @@ private:
   std::pair<RoeInfo, RoeInfo> readROE();
   RoeInfo readCarryStats();
 
-  u32 updateCarryPos(u32 bit);
+  void updateCarryPos(u32 bit);
 
   PRPState loadPRP(Saver<PRPState>& saver);
   std::optional<PRPState> loadPRPAt(u64 k);     // the savefile of iteration k, checked as loadPRP does; none if it isn't there or fails
