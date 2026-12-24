@@ -9,6 +9,7 @@
 #include <vector>
 #include <map>
 #include <atomic>
+#include <mutex>
 
 struct _cl_platform_id {};
 using cl_platform_id = _cl_platform_id*;
@@ -43,6 +44,7 @@ struct _cl_program {
   std::string source;
   std::string mslSource;
   std::string cachedBinary;
+  std::mutex binaryMtx;
   std::string buildOptions;
   std::string buildLog;
   std::map<std::string, int, std::less<>> kernelWgSizes;
@@ -227,8 +229,9 @@ typedef union {
 #define CL_INVALID_KERNEL_ARGS            -52
 #define CL_INVALID_WORK_GROUP_SIZE        -54
 #define CL_INVALID_EVENT_WAIT_LIST        -57
-#define CL_INVALID_GLOBAL_WORK_SIZE       -63
 #define CL_INVALID_OPERATION              -59
+#define CL_INVALID_BUFFER_SIZE            -61
+#define CL_INVALID_GLOBAL_WORK_SIZE       -63
 #define CL_INVALID_COMPILER_OPTIONS       -66
 #define CL_INVALID_LINKER_OPTIONS         -67
 

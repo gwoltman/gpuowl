@@ -136,7 +136,7 @@ static void removeFiles(const vector<fs::path>& files) {
 
 // Whether the AMD OpenCL runtime was asked, through the environment, to save its temporary files (see isCompilerTempName)
 static bool runtimeSavesTemps() {
-#ifdef CUDA_BACKEND
+#if defined(CUDA_BACKEND) || defined(METAL_BACKEND)
   return false;
 #else
   for (const char* var : {"AMD_OCL_BUILD_OPTIONS_APPEND", "AMD_OCL_LINK_OPTIONS_APPEND"}) {
@@ -232,7 +232,11 @@ KernelCompiler::KernelCompiler(const Args& args, const Context* context, const s
   if (!askedNoInt128 && isRusticl(deviceId)) { baseArgs += " -DNO_INT128=1"; }
 
   string const hw = getDriverVersion(deviceId) + ':' + getDeviceName(deviceId);
+#ifdef METAL_BACKEND
+  if (args.verbose) { log("Metal: %s, args %s\n", hw.c_str(), baseArgs.c_str()); }
+#else
   if (args.verbose) { log("OpenCL: %s, args %s\n", hw.c_str(), baseArgs.c_str()); }
+#endif
 
   SHA3 hasher;
   hasher.update(hw);

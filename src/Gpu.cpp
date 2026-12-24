@@ -540,6 +540,8 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
       // Not a -use key: the CUDA build reads it from the environment (clwrap_cuda.cpp)
 #if CUDA_BACKEND
       log("Warning: TRY_LDS_CARVEOUT is not a -use key; set it as an environment variable instead\n");
+#elif defined(METAL_BACKEND)
+      log("Warning: TRY_LDS_CARVEOUT is not a -use key; it is an environment variable of the CUDA build, and has no effect in this Metal build\n");
 #else
       log("Warning: TRY_LDS_CARVEOUT is not a -use key; it is an environment variable of the CUDA build, and has no effect in this OpenCL build\n");
 #endif
@@ -549,7 +551,9 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
     if (k == "TABMUL_CHAIN61" && v != "0" && v != "1") {
       log("Warning: -use TABMUL_CHAIN61=%s:  only 0 and 1 now.  The Karatsuba terms (2) and the scaled tables are CMUL61WHERE and CMUL61\n", v.c_str());
     }
-#if !CUDA_BACKEND
+#if defined(METAL_BACKEND)
+    if (isCudaOnly) { log("Note: -use %s has no effect in this Metal build (CUDA only)\n", k.c_str()); }
+#elif !CUDA_BACKEND
     if (isCudaOnly) { log("Note: -use %s has no effect in this OpenCL build (CUDA only)\n", k.c_str()); }
 #endif
     // Load/store types 2 and up are PTX cache hints; elsewhere they compile to plain loads and stores (see base.cl, and tune.cpp

@@ -453,11 +453,29 @@ static std::string serializeProgram(const _cl_program* p) {
   return out;
 }
 
-static const std::string& getSerializedProgram(_cl_program* p) {
+static std::string getSerializedProgram(_cl_program* p) {
+  std::lock_guard<std::mutex> lk(p->binaryMtx);
   if (p->cachedBinary.empty()) {
     p->cachedBinary = serializeProgram(p);
   }
   return p->cachedBinary;
+}
+
+static size_t getSerializedProgramSize(_cl_program* p) {
+  std::lock_guard<std::mutex> lk(p->binaryMtx);
+  if (p->cachedBinary.empty()) {
+    p->cachedBinary = serializeProgram(p);
+  }
+  return p->cachedBinary.size();
+}
+
+static int writeInfo(size_t size, void* value, size_t* sizeRet, const void* src, size_t len) {
+  if (sizeRet) *sizeRet = len;
+  if (value) {
+    if (size < len) return CL_INVALID_VALUE;
+    memcpy(value, src, len);
+  }
+  return CL_SUCCESS;
 }
 
 static bool deserializeProgram(_cl_program* p, std::string_view blob) {
@@ -696,7 +714,10 @@ int clCompileProgram(cl_program prog, unsigned, const cl_device_id*, const char*
     prog->buildOptions = options ? options : "";
     auto res = compileOpenCLToMSL(prog->source, prog->buildOptions, hdrs);
     prog->mslSource = std::move(res.mslSource);
-    prog->cachedBinary.clear();
+    {
+      std::lock_guard<std::mutex> lk(prog->binaryMtx);
+      prog->cachedBinary.clear();
+    }
     prog->kernelWgSizes = std::move(res.kernelWgSizes);
     prog->kernelBufMasks = std::move(res.kernelBufMasks);
     prog->kernelNumArgs = std::move(res.kernelNumArgs);
@@ -720,7 +741,10 @@ cl_program clLinkProgram(cl_context ctx, unsigned, const cl_device_id*, const ch
     retainContext(ctx);
     linked->context = ctx;
     linked->mslSource = progs[0]->mslSource;
-    linked->cachedBinary = progs[0]->cachedBinary;
+    {
+      std::lock_guard<std::mutex> lk(progs[0]->binaryMtx);
+      linked->cachedBinary = progs[0]->cachedBinary;
+    }
     linked->buildOptions = progs[0]->buildOptions;
     linked->kernelWgSizes = progs[0]->kernelWgSizes;
     linked->kernelBufMasks = progs[0]->kernelBufMasks;
@@ -757,28 +781,29 @@ int clGetProgramBuildInfo(cl_program prog, cl_device_id, cl_program_build_info i
                           size_t size, void* value, size_t* sizeRet) {
   if (!prog) return CL_INVALID_PROGRAM;
   if (info == CL_PROGRAM_BUILD_LOG) {
-    size_t len = prog->buildLog.size() + 1;
-    if (sizeRet) *sizeRet = len;
-    if (value && size >= len) memcpy(value, prog->buildLog.c_str(), len);
+    return writeInfo(size, value, sizeRet, prog->buildLog.c_str(), prog->buildLog.size() + 1);
   }
-  return CL_SUCCESS;
+  return CL_INVALID_VALUE;
 }
 
 int clGetProgramInfo(cl_program prog, cl_program_info info, size_t size, void* value, size_t* sizeRet) {
   if (!prog) return CL_INVALID_PROGRAM;
   if (info == CL_PROGRAM_BINARY_SIZES) {
-    size_t const sz = getSerializedProgram(prog).size();
-    if (sizeRet) *sizeRet = sizeof(size_t);
-    if (value && size >= sizeof(size_t)) memcpy(value, &sz, sizeof(size_t));
+    size_t const sz = getSerializedProgramSize(prog);
+    return writeInfo(size, value, sizeRet, &sz, sizeof(sz));
   } else if (info == CL_PROGRAM_BINARIES) {
-    const std::string& blob = getSerializedProgram(prog);
     if (sizeRet) *sizeRet = sizeof(unsigned char*);
-    if (value && size >= sizeof(unsigned char*)) {
+    if (value) {
+      if (size < sizeof(unsigned char*)) return CL_INVALID_VALUE;
       auto* const* ptrs = (unsigned char**)value;
-      if (ptrs[0]) memcpy(ptrs[0], blob.data(), blob.size());
+      if (ptrs[0]) {
+        std::string const blob = getSerializedProgram(prog);
+        memcpy(ptrs[0], blob.data(), blob.size());
+      }
     }
+    return CL_SUCCESS;
   }
-  return CL_SUCCESS;
+  return CL_INVALID_VALUE;
 }
 
 cl_kernel clCreateKernel(cl_program prog, const char* name, int* err) {
@@ -890,6 +915,7 @@ int clSetKernelArg(cl_kernel k, unsigned pos, size_t size, const void* value) {
 cl_mem clCreateBuffer(cl_context ctx, cl_mem_flags flags, size_t size, void* hostPtr, int* err) {
   @autoreleasepool {
     if (!ctx || !ctx->dev || !ctx->dev->mtlDevice) { if (err) *err = CL_INVALID_CONTEXT; return nullptr; }
+    if (size == 0) { if (err) *err = CL_INVALID_BUFFER_SIZE; return nullptr; }
     bool const wantsHostPtr = (flags & (CL_MEM_COPY_HOST_PTR | CL_MEM_USE_HOST_PTR)) != 0;
     if ((wantsHostPtr && !hostPtr) || (!wantsHostPtr && hostPtr)) {
       if (err) *err = CL_INVALID_HOST_PTR;
@@ -1400,23 +1426,24 @@ int clWaitForEvents(unsigned n, const cl_event* events) {
 int clGetEventInfo(cl_event ev, cl_event_info info, size_t size, void* value, size_t* sizeRet) {
   if (!ev) return CL_INVALID_VALUE;
   if (info == CL_EVENT_COMMAND_EXECUTION_STATUS) {
-    int st = ev->status.load(std::memory_order_acquire);
-    if (sizeRet) *sizeRet = sizeof(int);
-    if (value && size >= sizeof(int)) memcpy(value, &st, sizeof(int));
+    int const st = ev->status.load(std::memory_order_acquire);
+    return writeInfo(size, value, sizeRet, &st, sizeof(st));
   } else if (info == CL_EVENT_COMMAND_TYPE) {
-    u32 t = ev->commandType;
-    if (sizeRet) *sizeRet = sizeof(u32);
-    if (value && size >= sizeof(u32)) memcpy(value, &t, sizeof(u32));
+    u32 const t = ev->commandType;
+    return writeInfo(size, value, sizeRet, &t, sizeof(t));
   }
-  return CL_SUCCESS;
+  return CL_INVALID_VALUE;
 }
 
 int clGetEventProfilingInfo(cl_event ev, cl_profiling_info info, size_t size, void* value, size_t* sizeRet) {
   if (!ev || !ev->hasTimings || ev->status.load(std::memory_order_acquire) != CL_COMPLETE) return CL_PROFILING_INFO_NOT_AVAILABLE;
-  u64 ts = (info == CL_PROFILING_COMMAND_END || info == CL_PROFILING_COMMAND_COMPLETE) ? ev->endNs : 0;
-  if (sizeRet) *sizeRet = sizeof(u64);
-  if (value && size >= sizeof(u64)) memcpy(value, &ts, sizeof(u64));
-  return CL_SUCCESS;
+  u64 ts = 0;
+  if (info == CL_PROFILING_COMMAND_END || info == CL_PROFILING_COMMAND_COMPLETE) {
+    ts = ev->endNs;
+  } else if (info != CL_PROFILING_COMMAND_QUEUED && info != CL_PROFILING_COMMAND_SUBMIT && info != CL_PROFILING_COMMAND_START) {
+    return CL_INVALID_VALUE;
+  }
+  return writeInfo(size, value, sizeRet, &ts, sizeof(ts));
 }
 
 int clGetDeviceInfo(cl_device_id d, cl_device_info info, size_t size, void* value, size_t* sizeRet) {
@@ -1520,13 +1547,9 @@ int clGetPlatformInfo(cl_platform_id, cl_device_info info, size_t size, void* va
 int clGetCommandQueueInfo(cl_command_queue q, cl_command_queue_info info, size_t size, void* value, size_t* sizeRet) {
   if (!q) return CL_INVALID_VALUE;
   if (info == CL_QUEUE_CONTEXT) {
-    if (sizeRet) *sizeRet = sizeof(cl_context);
-    if (value && size >= sizeof(cl_context)) memcpy(value, &q->context, sizeof(cl_context));
-    return CL_SUCCESS;
+    return writeInfo(size, value, sizeRet, &q->context, sizeof(q->context));
   } else if (info == CL_QUEUE_DEVICE) {
-    if (sizeRet) *sizeRet = sizeof(cl_device_id);
-    if (value && size >= sizeof(cl_device_id)) memcpy(value, &q->device, sizeof(cl_device_id));
-    return CL_SUCCESS;
+    return writeInfo(size, value, sizeRet, &q->device, sizeof(q->device));
   }
   return CL_INVALID_VALUE;
 }
@@ -1534,26 +1557,23 @@ int clGetCommandQueueInfo(cl_command_queue q, cl_command_queue_info info, size_t
 int clGetKernelInfo(cl_kernel k, cl_kernel_info info, size_t size, void* value, size_t* sizeRet) {
   if (!k) return CL_INVALID_KERNEL;
   if (info == CL_KERNEL_NUM_ARGS) {
-    int n = k->numArgs;
-    if (sizeRet) *sizeRet = sizeof(n);
-    if (value && size >= sizeof(n)) memcpy(value, &n, sizeof(n));
+    int const n = k->numArgs;
+    return writeInfo(size, value, sizeRet, &n, sizeof(n));
   } else if (info == CL_KERNEL_ATTRIBUTES) {
-    const char* empty = "";
-    if (sizeRet) *sizeRet = 1;
-    if (value && size >= 1) memcpy(value, empty, 1);
+    const char empty[] = "";
+    return writeInfo(size, value, sizeRet, empty, sizeof(empty));
   }
-  return CL_SUCCESS;
+  return CL_INVALID_VALUE;
 }
 
-int clGetKernelArgInfo(cl_kernel, unsigned pos, cl_kernel_arg_info info, size_t size, void* value, size_t* sizeRet) {
+int clGetKernelArgInfo(cl_kernel k, unsigned pos, cl_kernel_arg_info info, size_t size, void* value, size_t* sizeRet) {
+  if (!k) return CL_INVALID_KERNEL;
   if (info == CL_KERNEL_ARG_NAME) {
     char buf[32];
     snprintf(buf, sizeof(buf), "arg%u", pos);
-    size_t len = strlen(buf) + 1;
-    if (sizeRet) *sizeRet = len;
-    if (value && size >= len) memcpy(value, buf, len);
+    return writeInfo(size, value, sizeRet, buf, strlen(buf) + 1);
   }
-  return CL_SUCCESS;
+  return CL_INVALID_VALUE;
 }
 
 int clGetKernelWorkGroupInfo(cl_kernel k, cl_device_id, cl_kernel_work_group_info info,
@@ -1562,19 +1582,16 @@ int clGetKernelWorkGroupInfo(cl_kernel k, cl_device_id, cl_kernel_work_group_inf
   @autoreleasepool {
     id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)k->pso;
     if (info == CL_KERNEL_COMPILE_WORK_GROUP_SIZE) {
-      size_t wgs[3] = {size_t(k->reqWorkGroupSize), 1, 1};
-      if (sizeRet) *sizeRet = sizeof(wgs);
-      if (value && size >= sizeof(wgs)) memcpy(value, wgs, sizeof(wgs));
+      size_t const wgs[3] = {size_t(k->reqWorkGroupSize), 1, 1};
+      return writeInfo(size, value, sizeRet, wgs, sizeof(wgs));
     } else if (info == CL_KERNEL_WORK_GROUP_SIZE) {
-      size_t maxT = [pso maxTotalThreadsPerThreadgroup];
-      if (sizeRet) *sizeRet = sizeof(maxT);
-      if (value && size >= sizeof(maxT)) memcpy(value, &maxT, sizeof(maxT));
+      size_t const maxT = [pso maxTotalThreadsPerThreadgroup];
+      return writeInfo(size, value, sizeRet, &maxT, sizeof(maxT));
     } else if (info == CL_KERNEL_PRIVATE_MEM_SIZE) {
-      u64 zero = 0;
-      if (sizeRet) *sizeRet = sizeof(zero);
-      if (value && size >= sizeof(zero)) memcpy(value, &zero, sizeof(zero));
+      u64 const zero = 0;
+      return writeInfo(size, value, sizeRet, &zero, sizeof(zero));
     }
-    return CL_SUCCESS;
+    return CL_INVALID_VALUE;
   }
 }
 
