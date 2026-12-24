@@ -820,6 +820,7 @@ cl_kernel clCreateKernel(cl_program prog, const char* name, int* err) {
     NSError* nsErr = nil;
     MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
     desc.computeFunction = fn;
+    desc.label = [NSString stringWithUTF8String:name];
     if (auto it = prog->kernelWgSizes.find(name); it != prog->kernelWgSizes.end() && it->second > 0) {
       desc.maxTotalThreadsPerThreadgroup = it->second;
       // A promise to the compiler, undefined behavior if false: a group of 32 is not a multiple of a 64-wide AMD SIMD-group
@@ -1079,6 +1080,11 @@ int clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel k, unsigned workDim,
     splitForProfiling(q);
     id<MTLComputeCommandEncoder> enc = ensureComputeEnc(q);
     if (!enc) [[unlikely]] return CL_OUT_OF_RESOURCES;
+    if (q->profiling) [[unlikely]] {      // -time gives each kernel its own command buffer:  name it for Instruments
+      NSString* const label = [NSString stringWithUTF8String:k->name.c_str()];
+      ((__bridge id<MTLCommandBuffer>)q->activeCmdBuf).label = label;
+      enc.label = label;
+    }
     if (q->lastPso != k->pso) {
       [enc setComputePipelineState:pso];
       q->lastPso = k->pso;
