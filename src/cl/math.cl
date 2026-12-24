@@ -379,6 +379,13 @@ u128 OVERLOAD mad64(u64 a, u64 b, u64 c) {
         : "=r"(rlo2.x), "=r"(rlo2.y), "=r"(rhi2.x), "=r"(rhi2.y)
         : "r"(a2.x), "r"(a2.y), "r"(b2.x), "r"(b2.y), "r"(c2.x), "r"(c2.y));
   return make_u128((u64)as_ulong(rhi2), (u64)as_ulong(rlo2));
+#elif METAL_BACKEND
+  u32 al = (u32) a, ah = (u32) (a >> 32), bl = (u32) b, bh = (u32) (b >> 32);
+  u64 ll = (u64) al * bl + (u32) c;
+  u64 lh = (u64) al * bh + ((ll >> 32) + (u32) (c >> 32));
+  u64 hl = (u64) ah * bl + (u32) lh;
+  u64 hh = (u64) ah * bh + ((lh >> 32) + (hl >> 32));
+  return make_u128(hh, (hl << 32) | (u32) ll);
 #else
   return add(mul64(a, b), make_u128(0, c));
 #endif
@@ -409,6 +416,14 @@ u128 OVERLOAD mad64(u64 a, u64 b, u128 c) {
         : "=r"(rlo2.x), "=r"(rlo2.y), "=r"(rhi2.x), "=r"(rhi2.y)
         : "r"(a2.x), "r"(a2.y), "r"(b2.x), "r"(b2.y), "r"(clo2.x), "r"(clo2.y), "r"(chi2.x), "r"(chi2.y));
   return make_u128((u64)as_ulong(rhi2), (u64)as_ulong(rlo2));
+#elif METAL_BACKEND
+  // No 64-bit compares:  each product has room for two more u32s, so c goes in with the partial products
+  u32 al = (u32) a, ah = (u32) (a >> 32), bl = (u32) b, bh = (u32) (b >> 32);
+  u64 ll = (u64) al * bl + (u32) u128_lo64(c);
+  u64 lh = (u64) al * bh + ((ll >> 32) + (u32) (u128_lo64(c) >> 32));
+  u64 hl = (u64) ah * bl + (u32) lh;
+  u64 hh = (u64) ah * bh + ((lh >> 32) + (hl >> 32)) + u128_hi64(c);
+  return make_u128(hh, (hl << 32) | (u32) ll);
 #else
   return add(mul64(a, b), c);
 #endif
@@ -418,6 +433,12 @@ u128 OVERLOAD mad64(u64 a, u64 b, u128 c) {
 u128 OVERLOAD mad64s(u64 a, u64 b, u64 c) {
 #if HAS_PTX
   return mad64(a, b, c);
+#elif METAL_BACKEND
+  u32 al = (u32) a, ah = (u32) (a >> 32), bl = (u32) b, bh = (u32) (b >> 32);
+  u64 ll = (u64) al * bl + (u32) c;
+  u64 mid = (u64) ah * bl + ((u64) al * bh + ((ll >> 32) + (u32) (c >> 32)));
+  u64 hh = (u64) ah * bh + (mid >> 32);
+  return make_u128(hh, (mid << 32) | (u32) ll);
 #else
   return add(mul64s(a, b), make_u128(0, c));
 #endif
@@ -425,6 +446,12 @@ u128 OVERLOAD mad64s(u64 a, u64 b, u64 c) {
 u128 OVERLOAD mad64s(u64 a, u64 b, u128 c) {
 #if HAS_PTX
   return mad64(a, b, c);
+#elif METAL_BACKEND
+  u32 al = (u32) a, ah = (u32) (a >> 32), bl = (u32) b, bh = (u32) (b >> 32);
+  u64 ll = (u64) al * bl + (u32) u128_lo64(c);
+  u64 mid = (u64) ah * bl + ((u64) al * bh + ((ll >> 32) + (u32) (u128_lo64(c) >> 32)));
+  u64 hh = (u64) ah * bh + (mid >> 32) + u128_hi64(c);
+  return make_u128(hh, (mid << 32) | (u32) ll);
 #else
   return add(mul64s(a, b), c);
 #endif
