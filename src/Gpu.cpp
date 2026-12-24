@@ -1525,12 +1525,32 @@ Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, boo
   useLongCarry = useLongCarry || (bitsPerWord < std::max(10.0, 0.5 * log2(double(N)) + 0.5));
 
 #ifdef METAL_BACKEND
+  // In a virtual machine (such as GitHub's macOS runners) the GPU is an "Apple Paravirtual device".  On an M1 host the fence below
+  // compiled there, but the carryFused of the M31+M61 types did not, and FP32+M31's ran into the GPU timeout.
+  if (!useLongCarry && getDeviceName(shared.context->deviceId()).find("Paravirtual") != string::npos) {
+    log("Metal: carryFused does not work on a virtual machine's GPU; using long carry\n");
+    useLongCarry = true;
+  }
+
   // carryFused hands carries from one threadgroup to the next, which needs a device-scope fence (atomic_thread_fence:
   // MSL 3.2, macOS 15 on Apple silicon).  Without one the kernels are built with empty fences (metal_preprocess.cpp),
   // so use long carry, whose separate kernels are ordered by Metal itself.
   if (!useLongCarry && !metalHasDeviceFence(shared.context->deviceId())) {
     log("Metal: no device-scope fence on this GPU/macOS (needs MSL 3.2, macOS 15 on Apple silicon); using long carry\n");
     useLongCarry = true;
+  }
+
+  // Apple's compiler may reject a kernel for one GPU that it accepts for another.  Find out now, while long carry can still be chosen.
+  if (!useLongCarry) {
+    try {
+      kCarryFused.prefetch();
+      kCarryFusedMul.prefetch();
+      kCarryFused.load();
+      kCarryFusedMul.load();
+    } catch (const std::runtime_error& e) {
+      log("Metal: carryFused can't be built for this GPU (%s); using long carry\n", e.what());
+      useLongCarry = true;
+    }
   }
 #endif
 

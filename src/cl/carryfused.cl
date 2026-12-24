@@ -52,6 +52,10 @@ void spin() {
 #if HAS_PTX >= 1200 || (CUDA_BACKEND && HAS_PTX >= 900 && defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
 #define CS_RELEASE_FENCE() __asm volatile("fence.release.gpu;" : : : "memory")
 #define CS_ACQUIRE_FENCE() __asm volatile("fence.acquire.gpu;" : : : "memory")
+#elif METAL_BACKEND && CS_FENCE
+// On Metal, atomic_work_item_fence already emits a device-scope seq_cst fence; avoid emitting a second one via write/read_mem_fence.
+#define CS_RELEASE_FENCE()
+#define CS_ACQUIRE_FENCE()
 #else
 #define CS_RELEASE_FENCE() write_mem_fence(CLK_GLOBAL_MEM_FENCE)
 #define CS_ACQUIRE_FENCE() read_mem_fence(CLK_GLOBAL_MEM_FENCE)

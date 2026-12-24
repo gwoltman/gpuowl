@@ -425,12 +425,19 @@ jobs:
       if: ${{ !cancelled() }}
       env:
         CXX: clang++
+        MACOSX_DEPLOYMENT_TARGET: "11.0"
       run: |
         $CXX --version
         make DEBUG=1 METAL=1 BIN=build-debug-metal -j "$(sysctl -n hw.ncpu)"
         cd build-debug-metal
         rm -f -- *.o
         ./prpll -h
+    - name: Check Metal residues on the GPU
+      # The runner is a virtual machine, on whose GPU PRPLL uses long carry.  The script also compares carryFused with long carry where
+      # it runs on a real Apple GPU.
+      if: ${{ !cancelled() && runner.arch == 'ARM64' }}
+      timeout-minutes: 20
+      run: bash test/metal_carry.sh build-debug-metal/prpll
     - uses: actions/upload-artifact@v7
       if: always()
       with:

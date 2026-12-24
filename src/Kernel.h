@@ -48,6 +48,13 @@ public:
   // never does.
   void prefetch() { if (!kernel && !pendingKernel.valid()) { startLoad(compiler); } }
 
+  // Compile (or load) the kernel now and wait for it, if that isn't done yet
+  void load() {
+    if (kernel) { return; }
+    if (!pendingKernel.valid()) { startLoad(compiler); }
+    finishLoad();
+  }
+
   [[nodiscard]] bool isLoaded() const { return bool(kernel); }
   [[nodiscard]] cl_kernel handle() const { return kernel.get(); }
   [[nodiscard]] const TimeInfo* getTimeInfo() const { return timeInfo; }

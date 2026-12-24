@@ -19,6 +19,7 @@ struct _cl_device_id {
 using cl_device_id = _cl_device_id*;
 
 struct _cl_context {
+  std::atomic<int> refCount{1};
   cl_device_id dev{};
   void* dummyBuf{};  // 64-byte shared MTLBuffer bound when a kernel buffer arg is null
   void* initQueue{}; // bridged id<MTLCommandQueue> for one-time Private buffer uploads
@@ -41,10 +42,12 @@ struct _cl_program {
   cl_context context{};
   std::string source;
   std::string mslSource;
+  std::string cachedBinary;
   std::string buildOptions;
   std::string buildLog;
   std::map<std::string, int, std::less<>> kernelWgSizes;
   std::map<std::string, uint64_t, std::less<>> kernelBufMasks;
+  std::map<std::string, int, std::less<>> kernelNumArgs;
   void* mtlLibrary{}; // bridged id<MTLLibrary>
   bool compiled{false};
 };
@@ -56,7 +59,7 @@ struct _cl_kernel {
   int numArgs{0};
   int reqWorkGroupSize{256};
   uint64_t bufferArgMask{0};
-  bool hasBufMask{false};
+  bool hasBufMask{false};   // bufferArgMask and numArgs are the kernel's own; else numArgs counts the args set so far
 
   static constexpr int MAX_ARGS = 32;
   struct ArgSlot {
@@ -75,8 +78,7 @@ struct _cl_event {
   std::atomic<int> status{0}; // CL_COMPLETE=0, CL_RUNNING=1
   cl_command_queue ownerQueue{nullptr};
   bool hasTimings{false};
-  u64 startNs{0};
-  u64 endNs{0};
+  u64 endNs{0};               // with a profiling queue, the GPU time of the command (its start counts as 0)
   u32 commandType{0};
   void* mtlEvent{}; // bridged id<MTLEvent> for cross-queue sync
   u64 signalVal{0};
@@ -206,11 +208,13 @@ typedef union {
 #define CL_OUT_OF_HOST_MEMORY             -6
 #define CL_PROFILING_INFO_NOT_AVAILABLE   -7
 #define CL_BUILD_PROGRAM_FAILURE          -11
+#define CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST -14
 #define CL_COMPILE_PROGRAM_FAILURE        -15
 #define CL_LINK_PROGRAM_FAILURE           -17
 #define CL_INVALID_VALUE                  -30
 #define CL_INVALID_DEVICE                 -33
 #define CL_INVALID_CONTEXT                -34
+#define CL_INVALID_HOST_PTR               -37
 #define CL_INVALID_MEM_OBJECT             -38
 #define CL_INVALID_BINARY                 -42
 #define CL_INVALID_BUILD_OPTIONS          -43
@@ -220,7 +224,9 @@ typedef union {
 #define CL_INVALID_ARG_INDEX              -49
 #define CL_INVALID_ARG_VALUE              -50
 #define CL_INVALID_ARG_SIZE               -51
+#define CL_INVALID_KERNEL_ARGS            -52
 #define CL_INVALID_WORK_GROUP_SIZE        -54
+#define CL_INVALID_EVENT_WAIT_LIST        -57
 #define CL_INVALID_GLOBAL_WORK_SIZE       -63
 #define CL_INVALID_OPERATION              -59
 #define CL_INVALID_COMPILER_OPTIONS       -66
