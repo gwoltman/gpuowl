@@ -1082,7 +1082,7 @@ void Tune::tune() {
       args->flags["STORES"] = to_string(stores);
     }
 
-#ifndef CUDA_BACKEND
+#if !defined(CUDA_BACKEND) && !defined(METAL_BACKEND)
     // Find best FAST_BARRIER setting.  Skip it where it provably can't do anything: base.cl forces it off
     // whenever the compiled wavefront isn't 64 (RDNA under ROCm's OpenCL compiler always picks 32) or the
     // device is CDNA2/CDNA3 (gfx90a, gfx94x/gfx95x -- wave64 too, but with the same non-waiting barrier as

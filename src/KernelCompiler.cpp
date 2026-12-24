@@ -39,7 +39,7 @@ static_assert(sizeof(Program) == sizeof(cl_program));
 // * -fno-bin-llvmir
 // * various: -fno-bin-source -fno-bin-amdil
 
-#ifndef CUDA_BACKEND
+#if !defined(CUDA_BACKEND) && !defined(METAL_BACKEND)
 // Does the device's compiler accept this -cl-std?  Compiles an empty kernel with just that option.
 static bool acceptsClStd(cl_context context, cl_device_id deviceId, const string& clStd) {
   Program probe = loadSource(context, "kernel void probe() {}\n");
@@ -206,6 +206,7 @@ KernelCompiler::KernelCompiler(const Args& args, const Context* context, const s
           "after each compile\n");
     }
   }
+#ifndef METAL_BACKEND
   // The probe compiles leave -save-temps files too; drop them.
   DirSnapshot const before = saveTemps ? snapshotDir() : DirSnapshot{};
   if (!acceptsClStd(context->get(), deviceId, "CL2.0") && acceptsClStd(context->get(), deviceId, "CL3.0")) {
@@ -213,6 +214,7 @@ KernelCompiler::KernelCompiler(const Args& args, const Context* context, const s
     log("OpenCL C 2.0 is not available on this device; compiling the kernels as OpenCL C 3.0\n");
   }
   if (saveTemps) { removeFiles(newCompilerTemps(before)); }
+#endif
   if (isAmdGpu(deviceId)) {
     maxWaves = maxWavesPerSimd(getDeviceName(deviceId));
     simdPerCU = int(getAmdSimdPerComputeUnit(deviceId));
