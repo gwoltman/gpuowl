@@ -145,6 +145,16 @@ int main(int argc, char **argv) {
       args.parse(mainLine);
       poolDir = args.masterDir;
     }
+    // A -pool that is not there would only be found when creating "proof" inside it, after the device setup:  fail before any GPU work
+    if (!poolDir.empty()) {
+      std::error_code ec;
+      fs::file_status const status = fs::status(poolDir, ec);
+      if (!fs::is_directory(status)) {
+        if (!ec) { ec = make_error_code(fs::exists(status) ? std::errc::not_a_directory : std::errc::no_such_file_or_directory); }
+        throw "cannot use -pool '" + poolDir.string() + "': " + ec.message();
+      }
+    }
+    
 
 #if !defined(CUDA_BACKEND) && !defined(METAL_BACKEND) && !defined(_WIN32)
     string reexecError;
