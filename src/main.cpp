@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <system_error>
 #include <thread>
 #include <utility>
 #ifndef _WIN32
@@ -131,7 +132,9 @@ int main(int argc, char **argv) {
       Args args{true};
       args.parse(mainLine);
       if (!args.dir.empty()) {
-        fs::current_path(args.dir);
+        std::error_code ec;
+        fs::current_path(args.dir, ec);
+        if (ec) { throw "cannot use -dir '" + args.dir + "': " + ec.message(); }
       }
     }
 
