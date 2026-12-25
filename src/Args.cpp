@@ -1012,7 +1012,6 @@ void Args::parse(const string& line) {
     else if (key == "-uid") { device = getPosFromUid(s); }
     else if (key == "-pci") { device = getPosFromBdf(s); }
     else if (key == "-dir") {
-      // Whether it can be used is checked in main(), which changes into it:  a relative path is only right before that
       if (s.empty()) { throw "-dir needs a directory"; }
       dir = s;
     }
