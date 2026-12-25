@@ -1011,7 +1011,10 @@ void Args::parse(const string& line) {
     }
     else if (key == "-uid") { device = getPosFromUid(s); }
     else if (key == "-pci") { device = getPosFromBdf(s); }
-    else if (key == "-dir") { dir = s; }
+    else if (key == "-dir") {
+      if (s.empty()) { throw "-dir needs a directory"; }
+      dir = s;
+    }
     else if (key == "-carry") {
       if (s == "short" || s == "long") {
         carry = s == "short" ? CARRY_32 : CARRY_64;
