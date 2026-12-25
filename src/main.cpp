@@ -100,7 +100,7 @@ int main(int argc, char **argv) {
 
   try {
     string const mainLine = Args::mergeArgs(argc, argv);
-#if !defined(CUDA_BACKEND) && !defined(_WIN32)
+#if !defined(CUDA_BACKEND) && !defined(METAL_BACKEND) && !defined(_WIN32)
     fs::path const startDir = fs::current_path();
 #endif
 #if !defined(CUDA_BACKEND) && defined(_WIN32) && !defined(__MSYS__)
@@ -143,7 +143,7 @@ int main(int argc, char **argv) {
       poolDir = args.masterDir;
     }
 
-#if !defined(CUDA_BACKEND) && !defined(_WIN32)
+#if !defined(CUDA_BACKEND) && !defined(METAL_BACKEND) && !defined(_WIN32)
     string reexecError;
     // -v 10 wants per-kernel AMDGPU assembly (register/LDS/spill stats, kernelName.s files --
     // see KernelCompiler::compile()). The comgr flag that makes this possible only takes effect
@@ -209,7 +209,7 @@ int main(int argc, char **argv) {
     initLog("gpuowl-0.log");
     log("PRPLL %s starting\n", VERSION);
     for (const string& s : setupDone) { log("%s\n", s.c_str()); }
-#if !defined(CUDA_BACKEND) && !defined(_WIN32)
+#if !defined(CUDA_BACKEND) && !defined(METAL_BACKEND) && !defined(_WIN32)
     if (!reexecError.empty()) {
       log("Warning: could not re-exec for -v 10 assembly dump (%s), continuing without it\n", reexecError.c_str());
     }

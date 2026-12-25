@@ -39,7 +39,7 @@ static_assert(sizeof(Program) == sizeof(cl_program));
 // * -fno-bin-llvmir
 // * various: -fno-bin-source -fno-bin-amdil
 
-#ifndef CUDA_BACKEND
+#if !defined(CUDA_BACKEND) && !defined(METAL_BACKEND)
 // Does the device's compiler accept this -cl-std?  Compiles an empty kernel with just that option.
 static bool acceptsClStd(cl_context context, cl_device_id deviceId, const string& clStd) {
   Program probe = loadSource(context, "kernel void probe() {}\n");
@@ -136,7 +136,7 @@ static void removeFiles(const vector<fs::path>& files) {
 
 // Whether the AMD OpenCL runtime was asked, through the environment, to save its temporary files (see isCompilerTempName)
 static bool runtimeSavesTemps() {
-#ifdef CUDA_BACKEND
+#if defined(CUDA_BACKEND) || defined(METAL_BACKEND)
   return false;
 #else
   for (const char* var : {"AMD_OCL_BUILD_OPTIONS_APPEND", "AMD_OCL_LINK_OPTIONS_APPEND"}) {
@@ -206,6 +206,7 @@ KernelCompiler::KernelCompiler(const Args& args, const Context* context, const s
           "after each compile\n");
     }
   }
+#ifndef METAL_BACKEND
   // The probe compiles leave -save-temps files too; drop them.
   DirSnapshot const before = saveTemps ? snapshotDir() : DirSnapshot{};
   if (!acceptsClStd(context->get(), deviceId, "CL2.0") && acceptsClStd(context->get(), deviceId, "CL3.0")) {
@@ -213,6 +214,7 @@ KernelCompiler::KernelCompiler(const Args& args, const Context* context, const s
     log("OpenCL C 2.0 is not available on this device; compiling the kernels as OpenCL C 3.0\n");
   }
   if (saveTemps) { removeFiles(newCompilerTemps(before)); }
+#endif
   if (isAmdGpu(deviceId)) {
     maxWaves = maxWavesPerSimd(getDeviceName(deviceId));
     simdPerCU = int(getAmdSimdPerComputeUnit(deviceId));
@@ -230,7 +232,11 @@ KernelCompiler::KernelCompiler(const Args& args, const Context* context, const s
   if (!askedNoInt128 && isRusticl(deviceId)) { baseArgs += " -DNO_INT128=1"; }
 
   string const hw = getDriverVersion(deviceId) + ':' + getDeviceName(deviceId);
+#ifdef METAL_BACKEND
+  if (args.verbose) { log("Metal: %s, args %s\n", hw.c_str(), baseArgs.c_str()); }
+#else
   if (args.verbose) { log("OpenCL: %s, args %s\n", hw.c_str(), baseArgs.c_str()); }
+#endif
 
   SHA3 hasher;
   hasher.update(hw);

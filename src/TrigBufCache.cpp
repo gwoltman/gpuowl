@@ -363,7 +363,12 @@ float2 root1FancyFP32(u32 N, u32 k) {
   return {float(cos(angle) - 1), float(sin(angle))};
 }
 
+#ifdef METAL_BACKEND
+// volatile: keeps clang on arm64 from fusing this into an FMA, which biases roundTrig's choices and raises the ROE
+static float trigNorm(float c, float s) { volatile float const cc = c * c, ss = s * s; return cc + ss; }
+#else
 static float trigNorm(float c, float s) { return c * c + s * s; }
+#endif
 static float trigError(float c, float s) { return abs(trigNorm(c, s) - 1.0f); }
 
 // Round trig double to float as to satisfy c^2 + s^2 == 1 as best as possible
