@@ -718,8 +718,12 @@ bool stage2DFits(u32 D, u64 B1) {
   return true;
 }
 
-// The residues in [1, D) coprime to D, increasing (kept:  the bounds model asks for the same few D many times)
+// The residues in [1, D) coprime to D, increasing (kept:  the bounds model asks for the same few D many times, on several threads).  Each
+// thread keeps the last D it asked for, which it then reads without the lock (the cache's entries are never moved or removed).
 static const vector<u32>& coprimeResidues(u32 D) {
+  thread_local u32 lastD = 0;
+  thread_local const vector<u32>* last = nullptr;
+  if (last && D == lastD) { return *last; }
   static std::mutex mutex;
   static std::map<u32, vector<u32>> cache;
   std::lock_guard lock{mutex};
@@ -729,7 +733,9 @@ static const vector<u32>& coprimeResidues(u32 D) {
     for (u32 r = 1; r < D; ++r) { if (gcd32(r, D) == 1) { rs.push_back(r); } }
     it = cache.emplace(D, std::move(rs)).first;
   }
-  return it->second;
+  lastD = D;
+  last = &it->second;
+  return *last;
 }
 
 u32 stage2TableSize(u32 D, u32 M) {
