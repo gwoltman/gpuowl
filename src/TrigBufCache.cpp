@@ -1,5 +1,6 @@
 // Copyright Mihai Preda
 
+#include <bit>
 #include <cstring>
 #include "TrigBufCache.h"
 #include "clwrap.h"
@@ -686,7 +687,36 @@ public:
         static uint8_t log2_root_two(const size_t n) { return uint8_t(((uint64_t(1) << 30) / n) % 31); }
 };
 
+// The powers x^k, 0 <= k < n (and beyond, by x.pow), of an element x of GF31 or GF61, each by one multiplication:  x^k = lo[k % B] *
+// hi[k / B] with B the power of two at or above sqrt(n) (a mask and a shift), from about 2 sqrt(n) multiplications in all, where x.pow(k)
+// costs up to 2 log2(k) of them.  The same digits as x.pow(k):  Z31 and Z61 keep their values reduced (0 <= value < p), so an element of
+// the field has one representation however it was computed.
+template<typename F>
+class PowTable {
+  F x;
+  u32 shift;
+  vector<F> lo, hi;
+
+public:
+  PowTable(F x, u64 n) : x(x), shift(u32(std::countr_zero(std::bit_ceil(std::max<u64>(1, u64(std::ceil(std::sqrt(double(n))))))))) {
+    u64 const B = u64(1) << shift;
+    lo.reserve(B);
+    lo.push_back(F(1u, 0u));
+    for (u64 i = 1; i < B; ++i) { lo.push_back(lo.back().mul(x)); }
+    F const xB = lo.back().mul(x);
+    hi.reserve((n >> shift) + 1);
+    hi.push_back(F(1u, 0u));
+    while (hi.size() < (n >> shift) + 1) { hi.push_back(hi.back().mul(xB)); }
+  }
+
+  F operator()(u64 k) const { return (k >> shift) < hi.size() ? lo[k & (lo.size() - 1)].mul(hi[k >> shift]) : x.pow(k); }
+};
+
 // Returns the primitive root of unity of order N, to the power k.
+static uint2 root1GF31(const PowTable<GF31>& root1N, u32 k) {
+  GF31 const x = root1N(k);
+  return { x.s0().get(), x.s1().get() };
+}
 static uint2 root1GF31(GF31 root1N, u32 k) {
   GF31 const x = root1N.pow(k);
   return { x.s0().get(), x.s1().get() };
@@ -704,7 +734,7 @@ static bool chainTablesGF31(Args *args, bool middle) { return args->value(middle
 static vector<uint2> genSmallTrigGF31(u32 size, u32 radix, bool chain) {
   u32 const WG = size / radix;
   vector<uint2> tab;
-  GF31 const root1size = GF31::root_one(size);
+  PowTable<GF31> const root1size{GF31::root_one(size), size};
 
   // New SIZE=256, RADIX=8 which is really mixed radix-4 and radix-8.  This is for a 4 * 8 * 8 implementation.
   if (size == 256 && radix == 8) {
@@ -756,9 +786,11 @@ static vector<uint2> genSmallTrigComboGF31(Args *args, u32 width, u32 middle, u3
     u32 const height = size;
     u32 const R = middle / (middle & (~middle + 1));      // The odd part of middle, PFA
     width *= middle / R;                // PFA_TW: the tail lines of a row
-    GF31 const v = GF31::root_one(width * height);
+    PowTable<GF31> const v{GF31::root_one(width * height), u64(width) * height};
     GF31 const wR = GF31(Z31(pfaRootOfUnity(31, R)), Z31(0));
-    auto trig = [&](u32 k3, u32 k) { GF31 const t = wR.pow(k3).mul(v.pow(k)); return uint2{t.s0().get(), t.s1().get()}; };
+    vector<GF31> wRk;                    // wR^k3
+    for (u32 k3 = 0; k3 < R; ++k3) { wRk.push_back(wR.pow(k3)); }
+    auto trig = [&](u32 k3, u32 k) { GF31 const t = wRk[k3].mul(v(k)); return uint2{t.s0().get(), t.s1().get()}; };
     if (tail_trigs >= 1) {
       for (u32 me = 0; me < height / radix; ++me) { tab.push_back(trig(0, width * me)); }
       for (u32 k3 = 0; k3 < R; ++k3) {
@@ -783,7 +815,7 @@ static vector<uint2> genSmallTrigComboGF31(Args *args, u32 width, u32 middle, u3
 
   // From tailSquareGF31 pre-calculate some or all of these:  GF31 trig = slowTrigGF31(line + H * lowMe, ND / NH * 2);
   u32 const height = size;
-  GF31 const root1wmh = GF31::root_one(width * middle * height);
+  PowTable<GF31> const root1wmh{GF31::root_one(width * middle * height), u64(width) * middle * height};
   if (tail_trigs >= 1) {          // Some trig values in memory, some are computed with a complex multiply.  Best option on a Radeon VII.
     // Output line 0 trig values to be read by every u,v pair of lines
     for (u32 me = 0; me < height / radix; ++me) {
@@ -814,9 +846,9 @@ static vector<uint2> genMiddleTrigGF31(u32 smallH, u32 middle, u32 width, bool c
   if (middle & (middle - 1)) {
     // PFA, see genMiddleTrigGF61
     u32 const m2 = middle & (~middle + 1), bh = smallH * m2;     // m2: the power-of-two part of middle
-    GF31 const root1wbh = GF31::root_one(width * bh);
+    PowTable<GF31> const root1wbh{GF31::root_one(width * bh), bh};
     for (u32 k = 0; k < bh; ++k) { tab.push_back(root1GF31(root1wbh, k)); }
-    GF31 const root1bh = GF31::root_one(bh);
+    PowTable<GF31> const root1bh{GF31::root_one(bh), bh};
     for (u32 k = 1; k < m2; ++k) {
       for (u32 y = 0; y < smallH; ++y) { tab.push_back(root1GF31(root1bh, y * k)); }
     }
@@ -825,18 +857,18 @@ static vector<uint2> genMiddleTrigGF31(u32 smallH, u32 middle, u32 width, bool c
     u64 const invR = pfaPowMod(31, R, (1u << 31) - 3);
     for (u32 k = 0; k < bh; ++k) { tab.push_back(tab[k]); tab.back().first = pfaMulMod(31, tab[k].first, invR); tab.back().second = pfaMulMod(31, tab[k].second, invR); }
     tab.resize(smallH * (middle - 1));
-    GF31 const root1w = GF31::root_one(width);
+    PowTable<GF31> const root1w{GF31::root_one(width), width};
     for (u32 k = 0; k < width; ++k)  { tab.push_back(root1GF31(root1w, k)); }
   } else {
-    GF31 const root1hm = GF31::root_one(smallH * middle);
+    PowTable<GF31> const root1hm{GF31::root_one(smallH * middle), smallH * middle};
     for (u32 m = 1; m < middle; ++m) {
       for (u32 k = 0; k < smallH; ++k) { tab.push_back(root1GF31(root1hm, k * m)); }
     }
-    GF31 const root1mw = GF31::root_one(middle * width);
+    PowTable<GF31> const root1mw{GF31::root_one(middle * width), width};
     for (u32 k = 0; k < width; ++k)  { tab.push_back(root1GF31(root1mw, k)); }
     // The twiddles middleMul and middleMul2 multiply by (the tables before the last smallH values) are stored times 2 unless chain, see cmulScaled in math.cl
     if (!chain) { for (uint2& b : tab) { b = uint2{2 * b.first, 2 * b.second}; } }
-    GF31 const root1wmh = GF31::root_one(width * middle * smallH);
+    PowTable<GF31> const root1wmh{GF31::root_one(width * middle * smallH), smallH};
     for (u32 k = 0; k < smallH; ++k)  { tab.push_back(root1GF31(root1wmh, k)); }
   }
   return tab;
@@ -929,6 +961,10 @@ public:
 };
 
 // Returns the primitive root of unity of order N, to the power k.
+static ulong2 root1GF61(const PowTable<GF61>& root1N, u32 k) {
+  GF61 const x = root1N(k);
+  return { x.s0().get(), x.s1().get() };
+}
 static ulong2 root1GF61(GF61 root1N, u32 k) {
   GF61 const x = root1N.pow(k);
   return { x.s0().get(), x.s1().get() };
@@ -973,7 +1009,7 @@ static void formatTableGF61(vector<ulong2>& tab, u32 begin, u32 end, u32 pre, u3
 static vector<ulong2> genSmallTrigGF61(u32 size, u32 radix, u32 fmt) {
   u32 const WG = size / radix;
   vector<ulong2> tab;
-  GF61 const root1size = GF61::root_one(size);
+  PowTable<GF61> const root1size{GF61::root_one(size), size};
 
   // New SIZE=256, RADIX=8 which is really mixed radix-4 and radix-8.  This is for a 4 * 8 * 8 implementation.
   if (size == 256 && radix == 8) {
@@ -1042,9 +1078,11 @@ static vector<ulong2> genSmallTrigComboRawGF61(Args *args, vector<ulong2> tab, u
     u32 const height = size;
     u32 const R = middle / (middle & (~middle + 1));      // The odd part of middle, PFA
     width *= middle / R;                // PFA_TW: the tail lines of a row
-    GF61 const v = GF61::root_one(width * height);
+    PowTable<GF61> const v{GF61::root_one(width * height), u64(width) * height};
     GF61 const wR = GF61(Z61(pfaRootOfUnity(61, R)), Z61(0));
-    auto trig = [&](u32 k3, u32 k) { GF61 const t = wR.pow(k3).mul(v.pow(k)); return ulong2{t.s0().get(), t.s1().get()}; };
+    vector<GF61> wRk;                    // wR^k3
+    for (u32 k3 = 0; k3 < R; ++k3) { wRk.push_back(wR.pow(k3)); }
+    auto trig = [&](u32 k3, u32 k) { GF61 const t = wRk[k3].mul(v(k)); return ulong2{t.s0().get(), t.s1().get()}; };
     if (tail_trigs >= 1) {
       for (u32 me = 0; me < height / radix; ++me) { tab.push_back(trig(0, width * me)); }
       for (u32 k3 = 0; k3 < R; ++k3) {
@@ -1069,7 +1107,7 @@ static vector<ulong2> genSmallTrigComboRawGF61(Args *args, vector<ulong2> tab, u
 
   // From tailSquareGF61 pre-calculate some or all of these:  GF61 trig = slowTrigGF61(line + H * lowMe, ND / NH * 2);
   u32 const height = size;
-  GF61 const root1wmh = GF61::root_one(width * middle * height);
+  PowTable<GF61> const root1wmh{GF61::root_one(width * middle * height), u64(width) * middle * height};
   if (tail_trigs >= 1) {          // Some trig values in memory, some are computed with a complex multiply.  Best option on a Radeon VII.
     // Output line 0 trig values to be read by every u,v pair of lines
     for (u32 me = 0; me < height / radix; ++me) {
@@ -1117,9 +1155,9 @@ static vector<ulong2> genMiddleTrigGF61(u32 smallH, u32 middle, u32 width, u32 f
     //   trig2[k] = w^k for k < bh, then the row's middleMul twiddles w^(width*y*k) for 0 < k < middle/R and y < smallH,
     //   then trig2 times 1/R (bh entries, for pfaMiddleOut), then at smallH * (middle - 1): trig1[k] = w^(bh*k) for k < width
     u32 const m2 = middle & (~middle + 1), bh = smallH * m2;     // m2: the power-of-two part of middle
-    GF61 const root1wbh = GF61::root_one(width * bh);
+    PowTable<GF61> const root1wbh{GF61::root_one(width * bh), bh};
     for (u32 k = 0; k < bh; ++k) { tab.push_back(root1GF61(root1wbh, k)); }
-    GF61 const root1bh = GF61::root_one(bh);
+    PowTable<GF61> const root1bh{GF61::root_one(bh), bh};
     for (u32 k = 1; k < m2; ++k) {
       for (u32 y = 0; y < smallH; ++y) { tab.push_back(root1GF61(root1bh, y * k)); }
     }
@@ -1128,20 +1166,20 @@ static vector<ulong2> genMiddleTrigGF61(u32 smallH, u32 middle, u32 width, u32 f
     u64 const invR = pfaPowMod(61, R, (u64(1) << 61) - 3);
     for (u32 k = 0; k < bh; ++k) { tab.push_back(tab[k]); tab.back().first = pfaMulMod(61, tab[k].first, invR); tab.back().second = pfaMulMod(61, tab[k].second, invR); }
     tab.resize(smallH * (middle - 1));
-    GF61 const root1w = GF61::root_one(width);
+    PowTable<GF61> const root1w{GF61::root_one(width), width};
     for (u32 k = 0; k < width; ++k)  { tab.push_back(root1GF61(root1w, k)); }
     // The twiddles pfaRowMiddle and pfaTwiddle(Inv) multiply by, the Karatsuba terms of entry k at smallH * middle + width + k (MIDDLE_PRE61)
     u32 const pre = smallH * middle + width;
     formatTableGF61(tab, bh, bh + smallH * (m2 - 1), pre + bh, fmt);
     formatTableGF61(tab, smallH * (middle - 1), smallH * (middle - 1) + width, pre + smallH * (middle - 1), fmt2);
   } else {
-    GF61 const root1hm = GF61::root_one(smallH * middle);
+    PowTable<GF61> const root1hm{GF61::root_one(smallH * middle), smallH * middle};
     for (u32 m = 1; m < middle; ++m) {
       for (u32 k = 0; k < smallH; ++k) { tab.push_back(root1GF61(root1hm, k * m)); }
     }
-    GF61 const root1mw = GF61::root_one(middle * width);
+    PowTable<GF61> const root1mw{GF61::root_one(middle * width), width};
     for (u32 k = 0; k < width; ++k)  { tab.push_back(root1GF61(root1mw, k)); }
-    GF61 const root1wmh = GF61::root_one(width * middle * smallH);
+    PowTable<GF61> const root1wmh{GF61::root_one(width * middle * smallH), smallH};
     for (u32 k = 0; k < smallH; ++k)  { tab.push_back(root1GF61(root1wmh, k)); }
     // The twiddles middleMul and middleMul2 multiply by, the Karatsuba terms of entry k at smallH * middle + width + k (MIDDLE_PRE61)
     u32 const pre = smallH * middle + width;
@@ -1301,7 +1339,8 @@ static vector<double2> genMiddleTrig(FFTConfig fft, u32 smallH, u32 middle, u32 
     }
     if (o.gf61) {
       vector<ulong2> t;
-      for (u32 k = 0; k < ms * width; ++k) { t.push_back(root1GF61(middle * width, k)); }
+      PowTable<GF61> const root1mw{GF61::root_one(middle * width), ms * width};
+      for (u32 k = 0; k < ms * width; ++k) { assert(k < middle * width); t.push_back(root1GF61(root1mw, k)); }
       t.resize(2 * ms * width);
       formatTableGF61(t, 0, ms * width, ms * width, fmt61b);
       memcpy((double *) (tab.data() + o.gf61), t.data(), t.size() * sizeof(ulong2));
