@@ -2584,7 +2584,7 @@ RoeInfo Gpu::readCarryStats() {
 }
 
 template<typename T>
-static bool isAllZero(vector<T> v) { return std::all_of(v.begin(), v.end(), [](T x) { return x == 0;}); }
+static bool isAllZero(const vector<T>& v) { return std::ranges::all_of(v, [](T x) { return x == 0; }); }
 
 // Read from GPU, verifying the transfer with a sum, and retry on failure.
 vector<Word> Gpu::readChecked(Buffer<Word>& buf) {
@@ -2810,7 +2810,15 @@ void Gpu::writeWords(Buffer<Word>& buf, vector<Word> &words) {
   }
 }
 
-void Gpu::writeIn(Buffer<Word>& buf, const vector<u32>& words) { writeIn(buf, expandBits(words, N, E)); }
+void Gpu::writeIn(Buffer<Word>& buf, const vector<u32>& words) {
+  if (fft.WordSize == 4 && fft.shape.fft_type != FFT32) {
+    // Straight to the GPU's 32-bit words, without the 64-bit ones in between (the FP32 type changes those, see below)
+    bufAux.write(expandBitsPacked(words, N, E));
+    transpIn(buf, bufAux);
+  } else {
+    writeIn(buf, expandBits(words, N, E));
+  }
+}
 
 void Gpu::writeIn(Buffer<Word>& buf, vector<Word>&& words) {
   // Words in the plain balanced range [-2^(b-1), 2^(b-1)) have a mean of -1/2 each, a coherent term in an FP32 transform that is
