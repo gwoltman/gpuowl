@@ -5,6 +5,7 @@
 #include "CycleFile.h"
 #include "log.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cinttypes>
 #include <cstdio>
@@ -12,6 +13,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <span>
 
 namespace pm1 {
 
@@ -24,81 +26,137 @@ void trim(Nat& a) {
   while (!a.empty() && a.back() == 0) { a.pop_back(); }
 }
 
-Nat mulSchool(const Nat& a, const Nat& b) {
-  if (a.empty() || b.empty()) { return {}; }
-  Nat r(a.size() + b.size(), 0);
-  for (size_t i = 0; i < a.size(); ++i) {
-    u64 carry = 0;
-    u64 const ai = a[i];
-    for (size_t j = 0; j < b.size(); ++j) {
-      u64 const t = ai * b[j] + r[i + j] + carry;
-      r[i + j] = u32(t);
-      carry = t >> 32;
-    }
-    r[i + b.size()] = u32(carry);
-  }
-  trim(r);
-  return r;
+// The products work on 64-bit limbs, on views (std::span) of the operands and of the result, so that Karatsuba copies nothing.
+using Limbs = vector<u64>;
+using LimbsIn = std::span<const u64>;
+using LimbsOut = std::span<u64>;
+
+void trim(Limbs& a) {
+  while (!a.empty() && a.back() == 0) { a.pop_back(); }
 }
 
-// r += x << (32 * shift)
-void addShifted(Nat& r, const Nat& x, size_t shift) {
-  if (r.size() < x.size() + shift + 1) { r.resize(x.size() + shift + 1, 0); }
+LimbsIn trimmed(LimbsIn a) {
+  while (!a.empty() && a.back() == 0) { a = a.first(a.size() - 1); }
+  return a;
+}
+
+// r += x, which must fit in r
+void addTo(LimbsOut r, LimbsIn x) {
   u64 carry = 0;
   size_t i = 0;
   for (; i < x.size(); ++i) {
-    u64 const t = u64(r[i + shift]) + x[i] + carry;
-    r[i + shift] = u32(t);
-    carry = t >> 32;
+    u64 const t = r[i] + x[i];
+    u64 const sum = t + carry;
+    carry = u64(t < x[i]) + u64(sum < t);
+    r[i] = sum;
   }
-  for (; carry; ++i) {
-    u64 const t = u64(r[i + shift]) + carry;
-    r[i + shift] = u32(t);
-    carry = t >> 32;
-  }
+  for (; carry; ++i) { carry = ++r[i] == 0; }
 }
 
 // r -= x; requires r >= x
-void subtract(Nat& r, const Nat& x) {
-  i64 borrow = 0;
+void subtractFrom(LimbsOut r, LimbsIn x) {
+  u64 borrow = 0;
   size_t i = 0;
   for (; i < x.size(); ++i) {
-    i64 const t = i64(r[i]) - i64(x[i]) - borrow;
-    borrow = t < 0;
-    r[i] = u32(t < 0 ? t + (i64(1) << 32) : t);
+    u64 const t = r[i] - x[i];
+    u64 const nextBorrow = u64(r[i] < x[i]) + u64(t < borrow);
+    r[i] = t - borrow;
+    borrow = nextBorrow;
   }
-  for (; borrow; ++i) {
-    i64 const t = i64(r[i]) - borrow;
-    borrow = t < 0;
-    r[i] = u32(t < 0 ? t + (i64(1) << 32) : t);
-  }
-  trim(r);
+  for (; borrow; ++i) { borrow = r[i]-- == 0; }
 }
 
-Nat mul(const Nat& a, const Nat& b) {
-  constexpr size_t KARATSUBA = 40;
-  if (a.size() < KARATSUBA || b.size() < KARATSUBA) { return mulSchool(a, b); }
+// r = |x - y| for r.size() >= the sizes of x and y; returns whether x < y
+bool absDiff(LimbsOut r, LimbsIn x, LimbsIn y) {
+  x = trimmed(x);
+  y = trimmed(y);
+  bool const less = x.size() != y.size() ? x.size() < y.size()
+                                         : std::lexicographical_compare(x.rbegin(), x.rend(), y.rbegin(), y.rend());
+  if (less) { std::swap(x, y); }
+  std::ranges::fill(std::ranges::copy(x, r.begin()).out, r.end(), u64(0));
+  subtractFrom(r, y);
+  return less;
+}
 
-  size_t const m = std::max(a.size(), b.size()) / 2;
-  auto const low  = [m](const Nat& x) { Nat r(x.begin(), x.begin() + long(std::min(m, x.size()))); trim(r); return r; };
-  auto const high = [m](const Nat& x) { return x.size() > m ? Nat(x.begin() + long(m), x.end()) : Nat{}; };
+constexpr size_t KARATSUBA = 32;
 
-  Nat const a0 = low(a), a1 = high(a), b0 = low(b), b1 = high(b);
-  Nat const z0 = mul(a0, b0);
-  Nat const z2 = mul(a1, b1);
+// The scratch that mulTo needs for operands of up to n limbs:  2 m for this level, m = (n + 1) / 2, then the larger of 2 m + 1 and
+// the next level's
+constexpr size_t scratchSize(size_t n) { return 4 * n + 256; }
 
-  Nat sa = a0;  addShifted(sa, a1, 0);  trim(sa);
-  Nat sb = b0;  addShifted(sb, b1, 0);  trim(sb);
-  Nat z1 = mul(sa, sb);
-  subtract(z1, z0);
-  subtract(z1, z2);
+// r = a b, all a.size() + b.size() limbs of it.  r and scratch must not overlap the operands.
+void mulTo(LimbsOut r, LimbsIn a, LimbsIn b, LimbsOut scratch) {
+  assert(r.size() == a.size() + b.size());
+  if (a.size() < b.size()) { std::swap(a, b); }
 
-  Nat r;
-  addShifted(r, z0, 0);
-  addShifted(r, z1, m);
-  addShifted(r, z2, 2 * m);
+  if (b.size() < KARATSUBA) {
+    std::ranges::fill(r, u64(0));
+    for (size_t i = 0; i < b.size(); ++i) {
+      u64 carry = 0;
+      for (size_t j = 0; j < a.size(); ++j) {
+        u128 const t = u128(b[i]) * a[j] + r[i + j] + carry;
+        r[i + j] = u64(t);
+        carry = u64(t >> 64);
+      }
+      r[i + a.size()] = carry;
+    }
+    return;
+  }
+
+  size_t const m = (a.size() + 1) / 2;
+  LimbsIn const a0 = a.first(m), a1 = a.subspan(m);
+
+  if (b.size() <= m) {      // a0 b + (a1 b << m)
+    mulTo(r.first(m + b.size()), a0, b, scratch);
+    LimbsOut const high = scratch.first(a1.size() + b.size());
+    mulTo(high, a1, b, scratch.subspan(high.size()));
+    std::ranges::fill(r.subspan(m + b.size()), u64(0));
+    addTo(r.subspan(m), high);
+    return;
+  }
+
+  // z0 = a0 b0, z2 = a1 b1;  the middle a0 b1 + a1 b0 is z0 + z2 - (a0 - a1) (b0 - b1)
+  LimbsIn const b0 = b.first(m), b1 = b.subspan(m);
+  LimbsOut const diffs = scratch.first(2 * m), rest = scratch.subspan(2 * m);
+  bool const negative = absDiff(r.first(m), a0, a1) != absDiff(r.subspan(m, m), b0, b1);
+  mulTo(diffs, r.first(m), r.subspan(m, m), rest);
+
+  LimbsOut const z0 = r.first(2 * m), z2 = r.subspan(2 * m);
+  mulTo(z0, a0, b0, rest);
+  mulTo(z2, a1, b1, rest);
+
+  LimbsOut const middle = rest.first(2 * m + 1);
+  std::ranges::copy(z0, middle.begin());
+  middle.back() = 0;
+  addTo(middle, z2);
+  if (negative) { addTo(middle, diffs); } else { subtractFrom(middle, diffs); }
+  addTo(r.subspan(m), trimmed(middle));
+}
+
+Limbs mul(LimbsIn a, LimbsIn b) {
+  Limbs r(a.size() + b.size());
+  Limbs scratch(scratchSize(std::max(a.size(), b.size())));
+  mulTo(r, a, b, scratch);
   trim(r);
   return r;
+}
+
+Limbs toLimbs(const Nat& a) {
+  Limbs r((a.size() + 1) / 2);
+  for (size_t i = 0; i < a.size(); ++i) { r[i / 2] |= u64(a[i]) << (32 * (i % 2)); }
+  return r;
+}
+
+Nat toNat(LimbsIn a) {
+  Nat r(2 * a.size());
+  for (size_t i = 0; i < a.size(); ++i) { r[2 * i] = u32(a[i]); r[2 * i + 1] = u32(a[i] >> 32); }
+  trim(r);
+  return r;
+}
+
+Nat square(const Nat& a) {
+  Limbs const x = toLimbs(a);
+  return toNat(mul(x, x));
 }
 
 // a mod m for m != 0: Knuth's algorithm D on 32-bit limbs
@@ -170,10 +228,8 @@ Nat doubled(const Nat& a) {
 vector<u32> stage1Exponent(u64 p, u64 B1) {
   // Leaves: 2p, then the prime powers packed into 64 bits each.  Merging the leaves pairwise (a balanced tree) keeps the operands
   // of every multiplication about equal in size.
-  vector<Nat> level;
-  auto const leaf = [](u64 v) { Nat r{u32(v), u32(v >> 32)}; trim(r); return r; };
-
-  level.push_back(leaf(2 * p));
+  vector<Limbs> level;
+  level.push_back({2 * p});
 
   u64 pack = 1;
   forEachPrime(2, B1, [&](u64 q) {
@@ -181,22 +237,22 @@ vector<u32> stage1Exponent(u64 p, u64 B1) {
     u64 const max = B1 / q;
     while (power <= max) { power *= q; }                // the largest power of q that is <= B1
     if (pack > UINT64_MAX / power) {
-      level.push_back(leaf(pack));
+      level.push_back({pack});
       pack = power;
     } else {
       pack *= power;
     }
   });
-  if (pack != 1) { level.push_back(leaf(pack)); }
+  if (pack != 1) { level.push_back({pack}); }
 
   while (level.size() > 1) {
-    vector<Nat> next;
+    vector<Limbs> next;
     next.reserve((level.size() + 1) / 2);
     for (size_t i = 0; i + 1 < level.size(); i += 2) { next.push_back(mul(level[i], level[i + 1])); }
     if (level.size() % 2) { next.push_back(std::move(level.back())); }
     level = std::move(next);
   }
-  return level.front();
+  return toNat(level.front());
 }
 
 vector<u32> stage1ExponentCached(const fs::path& dir, u64 p, u64 B1) {
@@ -386,7 +442,7 @@ int dividesMersenne(const vector<u32>& words, u64 p) {
   while (top >= 0 && !((p >> top) & 1)) { --top; }
   Nat r{1};                                       // 2^p mod g by left-to-right binary exponentiation: log2(p) squarings
   for (int b = top; b >= 0; --b) {
-    r = modNat(mul(r, r), g);
+    r = modNat(square(r), g);
     if ((p >> b) & 1) { r = modNat(doubled(r), g); }
   }
   return r.size() == 1 && r[0] == 1 ? 1 : 0;
