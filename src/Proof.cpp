@@ -317,9 +317,10 @@ std::pair<Proof, vector<u64>> ProofSet::computeProof(Gpu *gpu) const {
     for (u32 i = 0; i < (1u << p); ++i) { order.push_back(points[s * (i * 2 + 1) - 1]); }
   }
   size_t nextLoad = 0;
+  LogLink const link = logLink();      // a load's log lines (a missing file, a CRC mismatch) go to this worker's log, with its context
   auto const loadNext = [&] {
     u64 const k = order[nextLoad++];
-    return std::async(std::launch::async, [this, k] { return load(k); });
+    return std::async(std::launch::async, [this, k, link] { LogLinkScope const logScope{link}; return load(k); });
   };
   std::future<Words> pending;
   if (!order.empty()) { pending = loadNext(); }
