@@ -12,6 +12,7 @@
 #include <string>
 #include <cassert>
 #include <filesystem>
+#include <future>
 #include <cinttypes>
 
 static_assert(std::endian::native == std::endian::little, "Byte order must be Little Endian");
@@ -307,12 +308,28 @@ std::pair<Proof, vector<u64>> ProofSet::computeProof(Gpu *gpu) const {
 
   vector<Buffer<Word>> bufVect = gpu->makeBufVector(power);
 
+  // The points in the order the loop below takes them, level after level.  Each is read from disk (and its CRC checked) on another
+  // thread while this one hands the one before it to the GPU:  without that, after each even i (no expMul queued) the GPU waited for
+  // the disk, 2^(power - 1) times in a proof.  The loads do not depend on the hashes, so they run ahead across the levels too.
+  vector<u64> order;
+  for (u32 p = 0; p < power; ++p) {
+    u32 const s = (1u << (power - p - 1));
+    for (u32 i = 0; i < (1u << p); ++i) { order.push_back(points[s * (i * 2 + 1) - 1]); }
+  }
+  size_t nextLoad = 0;
+  auto const loadNext = [&] {
+    u64 const k = order[nextLoad++];
+    return std::async(std::launch::async, [this, k] { return load(k); });
+  };
+  std::future<Words> pending;
+  if (!order.empty()) { pending = loadNext(); }
+
   for (u32 p = 0; p < power; ++p) {
     auto bufIt = bufVect.begin();
     assert(p == hashes.size());
-    u32 const s = (1u << (power - p - 1));
     for (u32 i = 0; i < (1u << p); ++i) {
-      Words const w = load(points[s * (i * 2 + 1) - 1]);
+      Words const w = pending.get();
+      if (nextLoad < order.size()) { pending = loadNext(); }
       gpu->writeIn(*bufIt++, w);
       for (u32 k = 0, trailingOnes = u32(std::countr_one(i)); k < trailingOnes; ++k) {
         assert(k <= p - 1);
