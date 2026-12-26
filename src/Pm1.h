@@ -9,52 +9,98 @@
 #include "common.h"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 
 namespace pm1 {
 
-// Calls fn(q) for every prime q in [lo, hi], in increasing order.  A segmented sieve of the odd numbers: memory is about sqrt(hi)
-// bits for the sieving primes plus one segment, however large hi is.
+// The odd primes below 64, and for each prime q the masks of its odd multiples in the sieve's 64-bit words:  bit b of word r stands
+// for the odd number 2 (64 r + b) + 1, a multiple of q exactly when 64 r + b = (q - 1) / 2 (mod q), which repeats every q words.
+// Built at compile time.
+inline constexpr std::array<u32, 17> SIEVE_SMALL_PRIMES{3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61};
+inline constexpr auto SIEVE_SMALL_MASKS = [] {
+  std::array<std::array<u64, 64>, SIEVE_SMALL_PRIMES.size()> masks{};
+  for (size_t i = 0; i < SIEVE_SMALL_PRIMES.size(); ++i) {
+    u32 const q = SIEVE_SMALL_PRIMES[i];
+    for (u32 r = 0; r < q; ++r) {
+      for (u32 b = 0; b < 64; ++b) {
+        if ((64 * r + b) % q == (q - 1) / 2) { masks[i][r] |= u64(1) << b; }
+      }
+    }
+  }
+  return masks;
+}();
+
+// Calls fn(q) for every prime q in [lo, hi], in increasing order.  A segmented sieve of the odd numbers, one bit each:  memory is
+// about sqrt(hi) / ln(sqrt(hi)) sieving primes plus one segment of 32 KB (kept in the cache), however large hi is.  The primes below
+// 64 are sieved a word at a time (SIEVE_SMALL_MASKS), the others a bit at a time from their square on, and the primes are read out
+// of each word with std::countr_zero.
 template<typename Fn>
 void forEachPrime(u64 lo, u64 hi, Fn&& fn) {
   if (hi < 2 || hi < lo) { return; }
   if (lo < 2) { lo = 2; }
+  if (lo == 2) { fn(u64(2)); }
+  if (hi < 3) { return; }
 
   u64 root = u64(std::sqrt(double(hi)));
   while (root * root > hi) { --root; }
   while ((root + 1) * (root + 1) <= hi) { ++root; }
 
-  // The odd primes up to sqrt(hi)
-  vector<u32> base;
+  // Bit g stands for the odd number 2g + 1; the odd numbers in [lo, hi] are g in [gLo, gHi]
+  u64 const gLo = std::max<u64>(lo, 3) / 2, gHi = (hi - 1) / 2;
+
+  constexpr u64 WORDS = 4096;                           // per segment (32 KB)
+  constexpr u64 BITS = 64 * WORDS;
+  u64 const w0 = gLo / 64;                               // the first word
+
+  // The odd primes from 64 up to sqrt(hi), each with the bit of its next odd multiple to mark:  from its square on, and at least
+  // from the first word
+  struct Big { u32 q; u64 next; };
+  vector<Big> big;
   {
     vector<bool> composite(root + 1);
-    for (u64 i = 2; i <= root; ++i) {
+    for (u64 i = 3; i <= root; i += 2) {
       if (composite[i]) { continue; }
-      if (i > 2) { base.push_back(u32(i)); }
-      for (u64 j = i * i; j <= root; j += i) { composite[j] = true; }
+      for (u64 j = i * i; j <= root; j += 2 * i) { composite[j] = true; }
+      if (i < 64) { continue; }
+      u64 const start = 2 * (64 * w0) + 1;
+      u64 m = std::max(i * i, (start + i - 1) / i * i);
+      if (m % 2 == 0) { m += i; }
+      big.push_back({u32(i), (m - 1) / 2});
     }
   }
 
-  if (lo <= 2) { fn(u64(2)); }
+  std::array<u32, SIEVE_SMALL_PRIMES.size()> r{};        // word mod q of each small prime
+  for (size_t i = 0; i < r.size(); ++i) { r[i] = u32(w0 % SIEVE_SMALL_PRIMES[i]); }
 
-  constexpr u64 SEGMENT = u64(1) << 20;                // odd numbers per segment
-  vector<char> composite(SEGMENT);
-  u64 first = lo < 3 ? 3 : lo;
-  if (first % 2 == 0) { ++first; }                      // the first odd number to look at
-
-  for (u64 start = first; start <= hi; start += 2 * SEGMENT) {
-    u64 const n = std::min(SEGMENT, (hi - start) / 2 + 1);      // the odd numbers start, start+2, ..., start+2(n-1)
-    u64 const last = start + 2 * (n - 1);
-    std::fill(composite.begin(), composite.begin() + long(n), char(0));
-    for (u32 q : base) {
-      u64 const qq = u64(q) * q;
-      if (qq > last) { break; }
-      u64 m = qq >= start ? qq : ((start + q - 1) / q) * q;      // the first multiple of q that is at least qq and at least start
-      if (m % 2 == 0) { m += q; }                                // an odd multiple
-      for (u64 j = (m - start) / 2; j < n; j += q) { composite[j] = 1; }
+  vector<u64> composite(WORDS);
+  for (u64 gBase = 64 * w0; gBase <= gHi; gBase += BITS) {
+    u64 const nWords = std::min(WORDS, (gHi - gBase) / 64 + 1);
+    for (u64 w = 0; w < nWords; ++w) {
+      u64 c = 0;
+      for (size_t i = 0; i < r.size(); ++i) {
+        c |= SIEVE_SMALL_MASKS[i][r[i]];
+        if (++r[i] == SIEVE_SMALL_PRIMES[i]) { r[i] = 0; }
+      }
+      composite[w] = c;
     }
-    for (u64 i = 0; i < n; ++i) {
-      if (!composite[i]) { fn(start + 2 * i); }
+    // The small primes themselves are marked by their masks:  unmark them
+    for (u32 q : SIEVE_SMALL_PRIMES) {
+      if (u64 const g = (q - 1) / 2; g >= gBase && g < gBase + 64 * nWords) { composite[(g - gBase) / 64] &= ~(u64(1) << ((g - gBase) % 64)); }
+    }
+    u64 const end = 64 * nWords;
+    for (Big& b : big) {
+      u64 j = b.next - gBase;
+      for (; j < end; j += b.q) { composite[j / 64] |= u64(1) << (j % 64); }
+      b.next = gBase + j;
+    }
+    for (u64 w = 0; w < nWords; ++w) {
+      u64 primes = ~composite[w];
+      u64 const g0 = gBase + 64 * w;
+      if (g0 < gLo) { primes &= ~u64(0) << (gLo - g0); }               // only in the first word:  gLo - g0 < 64
+      if (gHi - g0 < 63) { primes &= ~u64(0) >> (63 - (gHi - g0)); }   // the last word
+      for (; primes; primes &= primes - 1) { fn(2 * (g0 + u64(std::countr_zero(primes))) + 1); }
     }
   }
 }
