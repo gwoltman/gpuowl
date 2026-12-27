@@ -257,22 +257,34 @@ public:
     lowA.write(pattern);
     // Each copy timed:  Windows (WDDM) pages GPU memory out to system RAM when the device is overcommitted, and the values hold, so only
     // the time shows it.  SPILL_RUN copies in a row that take SPILL_FACTOR times the median of the first SPILL_BASE (and at least
-    // SPILL_MIN_SECS) limit the table to the first of them.
+    // SPILL_MIN_SECS) limit the table to the first of them, unless copying into them again is fast:  a run of slow copies that does not
+    // come back is a pause of the driver or of the machine, not paging (NVIDIA's OpenCL on Linux has runs of three 7-9 ms copies at
+    // random early buffers, in 8 of 20 stage 2 starts on an A100, which cut the table to a few buffers and doubled stage 2's time).
     constexpr u32 SPILL_BASE = 8, SPILL_RUN = 3;
     constexpr double SPILL_FACTOR = 10, SPILL_MIN_SECS = 0.002;
     vector<double> firstSecs;
     double baseSecs = 0;
     u32 nSlow = 0;
-    g.queue.finish();
-    Timer timer;
-    for (u32 i = 0; i < nT; ++i) {
+#ifdef PRPLL_PM1_FAULTS
+    // TEST ONLY:  PRPLL_STAGE2_FAULT=memslow,<i> makes the copies into buffer i and above slow; memblip,<i> makes the first copies into
+    // buffers i .. i + SPILL_RUN - 1 slow, and copying into them again fast
+    u32 const slowFrom = faultEntry("memslow"), blipAt = faultEntry("memblip");
+#endif
+    auto const copyTimed = [&](u32 i, bool again) {
+      g.queue.finish();
+      Timer timer;
       table[i] << lowA;
       g.queue.finish();
-      double secs = timer.reset();
+      double secs = timer.at();
 #ifdef PRPLL_PM1_FAULTS
-      // TEST ONLY:  PRPLL_STAGE2_FAULT=memslow,<i> makes the copies into buffer i and above slow
-      if (i >= faultEntry("memslow")) { secs = 1; }
+      if (i >= slowFrom || (!again && blipAt <= i && i - blipAt < SPILL_RUN)) { secs = 1; }
+#else
+      (void) again;
 #endif
+      return secs;
+    };
+    for (u32 i = 0; i < nT; ++i) {
+      double const secs = copyTimed(i, false);
       if (i < SPILL_BASE) {
         firstSecs.push_back(secs);
         if (i + 1 == SPILL_BASE) {
@@ -281,11 +293,20 @@ public:
         }
         continue;
       }
-      nSlow = secs > std::max(SPILL_FACTOR * baseSecs, SPILL_MIN_SECS) ? nSlow + 1 : 0;
+      double const slow = std::max(SPILL_FACTOR * baseSecs, SPILL_MIN_SECS);
+      nSlow = secs > slow ? nSlow + 1 : 0;
       if (nSlow == SPILL_RUN) {
         u32 const first = i + 1 - SPILL_RUN;
-        log("EE stage 2: the copies into table buffers %u..%u are slow (%.1f ms, the first buffers' %.2f ms):  the GPU memory is "
-            "overcommitted (paged out to system RAM)\n", first, i, secs * 1000, baseSecs * 1000);
+        double again = 0;
+        for (u32 j = first; j <= i; ++j) { again = std::max(again, copyTimed(j, true)); }
+        if (again <= slow) {
+          log("Stage 2: the copies into table buffers %u..%u were slow (%.1f ms, the first buffers' %.2f ms) but copying into them again "
+              "took %.2f ms:  a pause, not paging\n", first, i, secs * 1000, baseSecs * 1000, again * 1000);
+          nSlow = 0;
+          continue;
+        }
+        log("EE stage 2: the copies into table buffers %u..%u are slow (%.1f ms, again %.1f ms, the first buffers' %.2f ms):  the GPU "
+            "memory is overcommitted (paged out to system RAM)\n", first, i, secs * 1000, again * 1000, baseSecs * 1000);
         return first;
       }
     }
