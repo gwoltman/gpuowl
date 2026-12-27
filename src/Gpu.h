@@ -114,6 +114,8 @@ class Gpu {
   friend class Stage2Run;   // P-1 stage 2 (Stage2.cpp) drives the transform kernels directly
   friend class Pm1Prp;      // P-1 stage 1 inside the PRP test (Pm1Prp)
   friend class Stage2;      // P-1 stage 2 runs on the stage 1 (or PRP) Gpu itself
+  friend class Stage2PolyRun;   // P-1 stage 2, polynomial form (Stage2Poly.cpp)
+  friend class Stage2Poly;
 
   GpuCommon shared;
   Background* background;

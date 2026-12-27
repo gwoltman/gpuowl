@@ -72,6 +72,7 @@ private:
 
 #ifdef PRPLL_PM1_FAULTS
 // TEST ONLY, in the fault build (test/pm1/run_stage2.sh):  spec "E,B1,B2,x.bin,acc.bin[,D[,M]]" runs stage 2 on x (little-endian u32 words,
-// nWords(E) of them) and writes the accumulator to acc.bin (nothing when stage 2 declined or stopped).
+// nWords(E) of them) and writes the accumulator to acc.bin (nothing when stage 2 declined or stopped).  With PRPLL_STAGE2_POLY set in
+// the environment, the polynomial stage 2 (Stage2Poly::run), M then being F.
 void stage2Test(GpuCommon shared, const char* spec);
 #endif

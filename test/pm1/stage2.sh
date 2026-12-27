@@ -19,6 +19,7 @@ PRPLL=${PRPLL:-$ROOT/build-release/prpll}
 FAULT_PRPLL=${FAULT_PRPLL:-$ROOT/build-pm1faults/prpll}
 ORACLE=$HERE/stage1_oracle
 CHECK=$HERE/check_stage2
+POLYCHECK=$HERE/check_poly
 BOUNDS=$HERE/check_bounds
 WHAT=${1:-all}
 TINY=(-maxAlloc 100M)       # leaves stage 2 less than its 256 MB reserve:  it declines, stage 1 still runs
@@ -27,7 +28,7 @@ fails=0
 pass() { echo "PASS: $*"; }
 fail() { echo "FAIL: $*"; fails=$((fails + 1)); }
 
-make -s -C "$HERE" stage1_oracle check_stage2 || exit 1
+make -s -C "$HERE" stage1_oracle check_stage2 check_poly || exit 1
 [[ -x "$PRPLL" ]] || { echo "no $PRPLL (run make)"; exit 1; }
 mkdir -p "$WORK"
 
@@ -59,8 +60,18 @@ stage2Oracle() {
   grep -q "residue EQUAL" "$d/oracle1" || return 1
   "$CHECK" savefile "$p" "$(lastSave "$d" p1 "$p")" "$d/x.bin" > /dev/null || return 1
   "$CHECK" savefile "$p" "$(lastSave "$d" p2 "$p")" "$d/acc.bin" > "$d/oracle2" || return 1
-  read -r D M KW <<< "$(planOf "$d/out")"
-  "$CHECK" acc "$p" "$B1" "$B2" "$D" "$M" "$d/x.bin" "$d/acc.bin" "$KW" >> "$d/oracle2" || return 1
+  if grep -q "Stage 2 polynomial B1=$B1 B2=$B2 " "$d/out"; then
+    # The polynomial form (STAGE2_POLY=1, the default, picks it when it is cheaper):  its accumulator, a unit multiple of the paired
+    # form's, against check_poly's product for the D and F it used
+    local F
+    read -r D F <<< "$(grep -o "Stage 2 polynomial B1=$B1 B2=$B2 on .*: D=[0-9]* m=[0-9]* F=[0-9]*" "$d/out" | tail -1 \
+      | sed 's/.*D=\([0-9]*\) m=[0-9]* F=\([0-9]*\).*/\1 \2/')"
+    "$POLYCHECK" acc "$p" "$B1" "$B2" "$D" "$F" "$d/x.bin" "$d/acc.bin" >> "$d/oracle2" || return 1
+    grep -q "^OK" "$d/oracle2" || return 1
+  else
+    read -r D M KW <<< "$(planOf "$d/out")"
+    "$CHECK" acc "$p" "$B1" "$B2" "$D" "$M" "$d/x.bin" "$d/acc.bin" "$KW" >> "$d/oracle2" || return 1
+  fi
   "$CHECK" gcd "$p" "$d/acc.bin" | cut -d' ' -f2 > "$d/gcd2"
 }
 
@@ -117,9 +128,14 @@ factor_tests() {
   local d=$WORK/s2-fp64
   if [[ "$(grep -c 'FFT: ' "$d/out")" = 1 ]] && grep -q 'FFT: 128K 256:1:256:' "$d/out" && grep -q "Stage 2 FFT 256:1:256:[0-9]* (stage 1's)" "$d/out"; then pass "s2-fp64: -fft 256:1:256 (FP64) used by stage 1 and stage 2"; else fail "s2-fp64: FFT (see $d)"; fi
   d=$WORK/s2-400381
-  # Untuned:  stage 1 takes PRP's choice (the smallest FFT, FP64 first at equal size), stage 2 runs on it
-  if [[ "$(grep -o 'FFT: [^ ]* [^ ]*' "$d/out" | cut -d' ' -f3 | tr '\n' ' ')" = "256:1:256:101 " ]] && grep -q "Stage 2 FFT 256:1:256:101 (stage 1's)" "$d/out"; then
-    pass "default P-1 FFTs: stage 1 and stage 2 on 256:1:256 (PRP's untuned choice)"
+  # Untuned:  stage 1 takes PRP's choice (the smallest FFT, FP64 first at equal size), stage 2 runs on it, or the polynomial form
+  # (STAGE2_POLY=1, the default, when it is cheaper) on its own NTT
+  # (one FFT line, stage 1's; the polynomial form's own NTT adds the second)
+  local nfft; nfft=$(grep -c 'FFT: ' "$d/out")
+  if [[ "$(grep -o 'FFT: [^ ]* [^ ]*' "$d/out" | head -1 | cut -d' ' -f3)" = "256:1:256:101" ]] \
+     && { { [[ $nfft = 1 ]] && grep -q "Stage 2 FFT 256:1:256:101 (stage 1's)" "$d/out"; } \
+          || { [[ $nfft = 2 ]] && grep -qE "Stage 2 FFT [0-9:]+ \(stage 1's 256:1:256:101 is not a pure NTT" "$d/out"; }; }; then
+    pass "default P-1 FFTs: stage 1 on 256:1:256 (PRP's untuned choice), $(grep -o 'Stage 2 FFT [^ ]* ([^ ]*' "$d/out" | head -1))"
   else
     fail "default P-1 FFTs (see $d)"
   fi
@@ -168,37 +184,45 @@ resume_tests() {
     fail "restart after stage 1 (see $d)"
   fi
 
-  # -iters stops stage 2 (stage 1 is shorter, so it finishes); the next run loads stage 1, skips its GCD and resumes stage 2
-  d=$WORK/resume-iters
-  setup "$d" "$p" "$B1" "$B2"
-  run "$d" "$PRPLL" -iters 4000
-  run "$d" "$PRPLL" -iters 4000
-  run "$d" "$PRPLL"
-  if [[ "$(grep -c 'Stage 2 stopped at k=' "$d/out")" = 2 ]] && [[ "$(grep -c 'Stage 2 resuming at k=' "$d/out")" = 2 ]] \
-     && [[ "$(grep -c 'P-1 stage 1 GCD skipped' "$d/out")" = 2 ]] && [[ "$(grep -c 'P-1 stage 1 already done' "$d/out")" = 2 ]] \
-     && [[ "$(grep -c 'Exception "stop requested"' "$d/out")" = 2 ]] \
-     && stage2Oracle "$d" "$p" "$B1" "$B2" && result "$d" "$p" "$B1" "$B2" "$(cat "$d/gcd2")" && [[ "$(cat "$d/gcd2")" != 1 ]]; then
-    pass "stage 2 stopped twice by -iters and resumed ($(grep -o 'resuming at k=[0-9]*' "$d/out" | paste -sd,)), acc = GMP, $(cat "$d/gcd2")"
-  else
-    fail "stage 2 resume with -iters (see $d)"
-  fi
+  # -iters stops stage 2 (stage 1 is shorter, so it finishes); the next run loads stage 1, skips its GCD and resumes stage 2.  Both
+  # forms (STAGE2_POLY 0 and 2):  the polynomial one does fewer multiplications here, so a smaller -iters
+  local form use its started pid
+  for form in paired polynomial; do
+    if [[ $form = paired ]]; then use=0 its=4000; else use=2 its=1200; fi
+    d=$WORK/resume-iters-$form
+    setup "$d" "$p" "$B1" "$B2"
+    run "$d" "$PRPLL" -iters $its -use STAGE2_POLY=$use
+    run "$d" "$PRPLL" -iters $its -use STAGE2_POLY=$use
+    run "$d" "$PRPLL" -use STAGE2_POLY=$use
+    if [[ "$(grep -c 'Stage 2 stopped at k=' "$d/out")" = 2 ]] && [[ "$(grep -c 'Stage 2 resuming at k=' "$d/out")" = 2 ]] \
+       && [[ "$(grep -c 'P-1 stage 1 GCD skipped' "$d/out")" = 2 ]] && [[ "$(grep -c 'P-1 stage 1 already done' "$d/out")" = 2 ]] \
+       && [[ "$(grep -c 'Exception "stop requested"' "$d/out")" = 2 ]] \
+       && stage2Oracle "$d" "$p" "$B1" "$B2" && result "$d" "$p" "$B1" "$B2" "$(cat "$d/gcd2")" && [[ "$(cat "$d/gcd2")" != 1 ]]; then
+      pass "$form stage 2 stopped twice by -iters and resumed ($(grep -o 'resuming at k=[0-9]*' "$d/out" | paste -sd,)), acc = GMP, $(cat "$d/gcd2")"
+    else
+      fail "$form stage 2 resume with -iters (see $d)"
+    fi
+  done
 
-  # SIGINT inside stage 2, then resume
-  d=$WORK/resume-sigint
-  setup "$d" "$p" "$B1" "$B2"
-  (cd "$d" && exec "$PRPLL" -device "$DEVICE" -log 10000 -noclean >> out 2>&1) &
-  local pid=$!
-  # (the log file, not out:  stdout into a file is block-buffered)
-  until grep -q "Stage 2 table of" "$d/gpuowl-0.log" 2>/dev/null || ! kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
-  sleep "${SIGINT_DELAY:-1}"      # a Titan V finishes this stage 2 in about 4 s:  a faster GPU needs SIGINT_DELAY=0.3
-  kill -INT "$pid"; wait "$pid"
-  run "$d" "$PRPLL"
-  if grep -q "Stage 2 stopped at k=" "$d/out" && grep -q "Stage 2 resuming at k=" "$d/out" && stage2Oracle "$d" "$p" "$B1" "$B2" \
-     && result "$d" "$p" "$B1" "$B2" "$(cat "$d/gcd2")" && [[ "$(cat "$d/gcd2")" != 1 ]]; then
-    pass "SIGINT in stage 2 ($(grep -o 'stopped at k=[0-9]*' "$d/out")), resumed, acc = GMP"
-  else
-    fail "SIGINT in stage 2 (see $d)"
-  fi
+  # SIGINT inside stage 2, then resume.  Both forms
+  for form in paired polynomial; do
+    if [[ $form = paired ]]; then use=0 started="Stage 2 table of"; else use=2 started="Stage 2 polynomial B1="; fi
+    d=$WORK/resume-sigint-$form
+    setup "$d" "$p" "$B1" "$B2"
+    (cd "$d" && exec "$PRPLL" -device "$DEVICE" -log 10000 -noclean -use STAGE2_POLY=$use >> out 2>&1) &
+    pid=$!
+    # (the log file, not out:  stdout into a file is block-buffered)
+    until grep -q "$started" "$d/gpuowl-0.log" 2>/dev/null || ! kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
+    sleep "${SIGINT_DELAY:-1}"      # a Titan V finishes this stage 2 in about 4 s:  a faster GPU needs SIGINT_DELAY=0.3
+    kill -INT "$pid"; wait "$pid"
+    run "$d" "$PRPLL" -use STAGE2_POLY=$use
+    if grep -q "Stage 2 stopped at k=" "$d/out" && grep -q "Stage 2 resuming at k=" "$d/out" && stage2Oracle "$d" "$p" "$B1" "$B2" \
+       && result "$d" "$p" "$B1" "$B2" "$(cat "$d/gcd2")" && [[ "$(cat "$d/gcd2")" != 1 ]]; then
+      pass "$form: SIGINT in stage 2 ($(grep -o 'stopped at k=[0-9]*' "$d/out")), resumed, acc = GMP"
+    else
+      fail "$form: SIGINT in stage 2 (see $d)"
+    fi
+  done
 }
 
 fault_tests() {
@@ -361,9 +385,10 @@ pfactor_tests() {
   make -s -C "$HERE" check_bounds || { fail "check_bounds does not build"; return; }
   local d B1 B2 p=400381 f=671839319
   # A stage 2 factor:  M400381, 671839319 = 2 * 839 * 400381 + 1;  testsSaved 0.3 gives B1 < 839 < B2.  acc = GMP's product
+  # check_bounds prices the paired form alone (the polynomial form's room is the device's):  STAGE2_POLY=0 where it must agree
   d=$WORK/pf-stage2
   psetup "$d" "$p" 25 0.3
-  run "$d" "$PRPLL" -maxAlloc 1G
+  run "$d" "$PRPLL" -maxAlloc 1G -use STAGE2_POLY=0
   read -r B1 B2 <<< "$(chosen "$d")"
   if [[ -n "$B1" ]] && [[ "$B1" -lt 839 ]] && [[ "$B2" -gt 839 ]] && modelOK "$d" "$p" 25 0.3 && stage2Oracle "$d" "$p" "$B1" "$B2" \
      && [[ "$(cat "$d/gcd2")" = "$f" ]] && result "$d" "$p" "$B1" "$B2" "$f"; then
@@ -374,7 +399,7 @@ pfactor_tests() {
   # A stage 1 factor (testsSaved 1:  B1 > 839):  the result has b1 alone
   d=$WORK/pf-stage1
   psetup "$d" "$p" 25 1
-  run "$d" "$PRPLL" -maxAlloc 1G
+  run "$d" "$PRPLL" -maxAlloc 1G -use STAGE2_POLY=0
   read -r B1 B2 <<< "$(chosen "$d")"
   if [[ -n "$B1" ]] && [[ "$B1" -gt 839 ]] && [[ "$B2" -gt "$B1" ]] && modelOK "$d" "$p" 25 1 && result "$d" "$p" "$B1" 0 "$f" \
      && grep -q "P-1 found a factor in stage 1: $f" "$d/out"; then

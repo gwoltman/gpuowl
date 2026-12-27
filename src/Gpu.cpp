@@ -494,7 +494,9 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
                               "CS_FENCE",               // Device-scope fences in carryFused's hand-offs (see carryfused.cl).  Required for Intel Arc GPUs.
                               "CS_ATOMIC",              // Experimental: carryFused's carry shuttle accessed with atomics (see carryfused.cl)
                               "PRPPM1",                 // Developer: PRPPM1=0, no P-1 inside PRP tests (Task.cpp, prpPm1Bounds)
-                              "PRPPM1_B1","PRPPM1_B2"   // Developer, tests: these P-1 bounds inside every PRP test
+                              "PRPPM1_B1","PRPPM1_B2",  // Developer, tests: these P-1 bounds inside every PRP test
+                              "STAGE2_POLY",            // 1 (default): the polynomial stage 2 when the model prefers it, 2: always, 0: never (Stage2Poly.cpp)
+                              "STAGE2_POLY_SPC"         // at most this many slots per chunk buffer (a test knob:  forces several chunks)
                             };
   for (const auto& [k, v] : config) {
     bool const isCudaOnly = isInList(k, cudaOnlyKeys);
@@ -769,7 +771,7 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
   // recompile the kernels.  PTX_VERSION stays: the CUDA build reads it back from the build options (see clwrap_cuda.cpp).
   initializer_list<string> const hostOnlyKeys = {"GRAPHS", "GRAPH_BATCH", "L1CUDA", "L2PERSIST", "L2PERSISTPCT", "SLEEP_WAIT",
                                                  "SMEM_SPILL", "PM1_JACOBI", "CERT_GEC", "LL_JACOBI", "TUNE_EXP", "BIGLIT",
-                                                 "NONTEMPORAL", "PRPPM1", "PRPPM1_B1", "PRPPM1_B2"};
+                                                 "NONTEMPORAL", "PRPPM1", "PRPPM1_B1", "PRPPM1_B2", "STAGE2_POLY", "STAGE2_POLY_SPC"};
   std::erase_if(config, [&](const auto& kv) {
     return Args::isRegisterKey(kv.first) || Args::isRadixKey(kv.first) || isInList(kv.first, hostOnlyKeys);
   });

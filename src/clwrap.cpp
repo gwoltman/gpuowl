@@ -232,6 +232,43 @@ u64 getLocalMemSize(cl_device_id id) {
   return size;
 }
 
+#if defined(METAL_BACKEND)
+u64 getMaxAllocSize(cl_device_id) { return 0; }
+u64 getSubBufferAlign(cl_device_id) { return 0; }
+cl_mem makeSubBuf_(cl_mem, size_t, size_t) { throw std::runtime_error("no sub-buffers in this build"); }
+#elif defined(CUDA_BACKEND)
+u64 getMaxAllocSize(cl_device_id) { return 0; }           // cuMemAlloc has no limit below the device's memory
+u64 getSubBufferAlign(cl_device_id) { return 256; }       // cuMemAlloc's own alignment:  a view keeps the kernels' vector loads aligned
+cl_mem makeSubBuf_(cl_mem parent, size_t origin, size_t size) {
+  size_t const region[2] = {origin, size};
+  int err;
+  cl_mem buf = clCreateSubBuffer(parent, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, region, &err);
+  CHECK2(err, "clCreateSubBuffer");
+  return buf;
+}
+#else
+u64 getMaxAllocSize(cl_device_id id) {
+  u64 size = 0;
+  GET_INFO(id, CL_DEVICE_MAX_MEM_ALLOC_SIZE, size);
+  return size;
+}
+
+u64 getSubBufferAlign(cl_device_id id) {
+  u32 bits = 0;
+  GET_INFO(id, CL_DEVICE_MEM_BASE_ADDR_ALIGN, bits);
+  return std::max<u64>(1, bits / 8);
+}
+
+cl_mem makeSubBuf_(cl_mem parent, size_t origin, size_t size) {
+  size_t const region[2] = {origin, size};
+  int err;
+  cl_mem buf = clCreateSubBuffer(parent, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, region, &err);
+  if (err == CL_OUT_OF_RESOURCES || err == CL_MEM_OBJECT_ALLOCATION_FAILURE) { throw bad_alloc{}; }
+  CHECK2(err, "clCreateSubBuffer");
+  return buf;
+}
+#endif
+
 u64 getL2CacheSize(cl_device_id id) {
   try {
     u64 size = 0;

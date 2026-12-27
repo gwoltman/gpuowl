@@ -8,6 +8,7 @@
 //                  inside the PRP test, maxBufs 0:  stand-alone)
 
 #include "Pm1Bounds.h"
+#include "Pm1Poly.h"
 #include "Pm1.h"
 
 #include <algorithm>
@@ -19,6 +20,7 @@
 #include <cstring>
 #include <tuple>
 #include <numbers>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -288,8 +290,38 @@ static void testReference() {
         assumedTfBits(1100000000) == 85, "assumedTfBits: Prime95's table + 4 - 1");
 }
 
+// The polynomial stage 2's cost model (Pm1Bounds.cpp; docs/pm1-poly.md, "Performance") against the paired stage 2's, from first
+// principles:  for a few exponents and amounts of GPU memory, the bounds each would choose and the cost per prime of (B1, B2] at the
+// paired choice's bounds.  Slots are taken as 8 N bytes (FFT61's Low buffer:  the GF61 pair of every two words) plus the 8 big buffers;
+// the paired table's buffers are N * 8 bytes too (FP64) and the memory holds maxN of them.
+static void polyTable() {
+  struct Case { u64 p; double tf; };
+  vector<Case> const cases{{30'000'000, 76}, {60'000'000, 77}, {110'000'000, 79}, {332'000'000, 82}};
+  vector<double> const gbs{6, 12, 20, 44};
+  printf("%-12s %5s | %-44s | %-52s | %s\n", "p", "GB", "paired choice (B1 B2 D M cost%)", "polynomial choice (B1 B2 D F m P cost%)",
+         "polynomial at the paired bounds:  cost ratio poly/paired");
+  for (const Case& c : cases) {
+    u64 const N = u64(1) << u32(ceil(log2(double(c.p) / 18.0)));       // about 18 bits per word of an NTT
+    double const log2N = log2(double(N));
+    for (double gb : gbs) {
+      double const bytes = gb * (u64(1) << 30), bufBytes = 8.0 * N;
+      u64 const maxN = u64(std::max(0.0, (bytes - 8 * bufBytes) / bufBytes));
+      PolyRoom const room{.slots = maxN, .maxF = 8192, .allow5 = true, .mulCost = 1.0, .log2N = log2N};
+      Bounds const pair = chooseBounds(c.p, c.tf, 1.0, Stage2Room{maxN, {}});
+      Bounds const poly = chooseBounds(c.p, c.tf, 1.0, Stage2Room{0, room});
+      Stage2Choice const pc = chooseStage2(pair.B1, pair.B2, maxN);
+      Stage2Choice const qc = choosePoly(pair.B1, pair.B2, room);
+      std::string const ratio = pc.D && qc.D ? std::to_string(qc.cost / pc.cost) : "-";
+      printf("%-12" PRIu64 " %5.0f | B1=%-8" PRIu64 " B2=%-11" PRIu64 " D=%-5u M=%-6u %5.2f%% | B1=%-8" PRIu64 " B2=%-11" PRIu64 " D=%-5u F=%-5u m=%-5u P=%-5u %5.2f%% | %s\n",
+             c.p, gb, pair.B1, pair.B2, pair.D, pair.M, 100 * pair.cost / c.p, poly.B1, poly.B2, poly.D, poly.F, polyM(poly.D), poly.D ? poly.F - 2 * polyM(poly.D) : 0,
+             100 * poly.cost / c.p, ratio.c_str());
+    }
+  }
+}
+
 int main(int argc, char** argv) {
   if (argc == 2 && !strcmp(argv[1], "pairtable")) { pairTable(); return 0; }
+  if (argc == 2 && !strcmp(argv[1], "polytable")) { polyTable(); return 0; }
   if (argc > 1) {
     for (int i = 1; i < argc; ++i) {
       u64 p{}, maxR{}, B1{}, B2{};

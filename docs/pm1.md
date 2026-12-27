@@ -268,6 +268,9 @@ PRPLL's tests of the hand-off: test/pm1/mlucas.sh (with `MLUCAS=/path/to/Mlucas`
 - **Kernel build failure:** if stage 2's own kernels can't be built, stage 2 declines (as for too little memory, below).
 - **Unsupported types:** stage 2 does not support M31 or FP32 alone (FFT31, FFT32): it declines.
 - **`-fft`:** an `-fft` spec is never replaced. If its FFT can't run stage 1, PRPLL logs why and stops.
+- **Polynomial stage 2** (`-use STAGE2_POLY`, [pm1-poly.md](pm1-poly.md)): needs a pure NTT shape (FFT61 or FFT3161, not PFA)
+  with headroom for the convolution's sums; when stage 1's FFT does not qualify, stage 2 makes its own GPU object on the smallest
+  qualifying shape.
 
 ## Bounds of Pfactor lines
 
@@ -375,7 +378,9 @@ iterations, which are not saved.
 
 ## Not implemented
 
-- **Polynomial (FFT) stage 2** as in mprime (Montgomery-Silverman, Montgomery-Kruppa). B2 is limited to 2^32 - 8192.
+- **Polynomial (FFT) stage 2:** implemented as a second back end (`-use STAGE2_POLY=1|2`, see [pm1-poly.md](pm1-poly.md)) but
+  only verified at small sizes on CPU OpenCL and an Intel iGPU; its cost model and headroom are not calibrated on a discrete GPU, so
+  it is off by default. B2 is limited to 2^32 - 8192.
 - **Relocation** of the primes below B2/m (m a prime not dividing D) to their multiples q*m, which mprime uses to shorten the range of
   D-sections and give the pairing more partners.
 - **The table chosen for its pairs:** n with small prime factors outside D pair more often (Hardy-Littlewood); the table is all n < M.

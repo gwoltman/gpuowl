@@ -12,6 +12,7 @@
 #include "Pm1.h"
 #include "Gcd.h"
 #include "Stage2.h"
+#include "Stage2Poly.h"
 #include "Pm1Bounds.h"
 #include "Pm1Prp.h"
 #include "KernelCompiler.h"
@@ -250,9 +251,10 @@ bool pfactorBounds(Task& task, GpuCommon shared, const Gpu& gpu) {
     return true;
   }
   u64 const maxR = Stage2::tableCapacity(gpu);
+  pm1::Stage2Room const room{maxR, Stage2Poly::room(gpu)};
   bool const haveB1 = !saved.data.empty() && saved.B1;
-  pm1::Bounds const b = haveB1 ? pm1::chooseB2(E, task.tfBits, task.testsSaved, saved.B1, maxR)
-                               : pm1::chooseBounds(E, task.tfBits, task.testsSaved, maxR);
+  pm1::Bounds const b = haveB1 ? pm1::chooseB2(E, task.tfBits, task.testsSaved, saved.B1, room)
+                               : pm1::chooseBounds(E, task.tfBits, task.testsSaved, room);
   constexpr u64 maxTable = 1u << 16;      // "stage 2's largest table":  as many entries as P-1 bounds can use
   if (!haveB1 && b.savings <= 0 && (maxR >= maxTable || pm1::chooseBounds(E, task.tfBits, task.testsSaved, maxTable).savings <= 0)) {
     log("P-1 is not worth its cost for %" PRIu64 " (no factor below 2^%g, %g tests saved): nothing to do\n", E, task.tfBits,
@@ -352,9 +354,10 @@ void prpPm1Bounds(Task& task, GpuCommon shared, const Gpu& gpu) {
     return;
   }
   u64 const maxR = Stage2::tableCapacity(gpu);
+  pm1::Stage2Room const room{maxR, Stage2Poly::room(gpu)};
   pm1::Stage1Model const model{.maxBufs = mem.maxBufs, .checkStep = double(Pm1Prp::checkStep(gpu))};
   double const ts = args.pm1TestsSaved;
-  pm1::Bounds const b = pm1::chooseBounds(E, task.tfBits, ts, maxR, model);
+  pm1::Bounds const b = pm1::chooseBounds(E, task.tfBits, ts, room, model);
   if (b.savings <= 0) {
     log("P-1 in the PRP test is not worth its cost for %" PRIu64 " (no factor below 2^%g, %g tests saved; at best B1=%" PRIu64 " B2=%"
         PRIu64 " would save %.2f%% of a PRP test): no P-1\n", E, task.tfBits, ts, b.B1, b.B2,

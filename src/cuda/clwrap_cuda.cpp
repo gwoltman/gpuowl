@@ -838,6 +838,21 @@ cl_mem clCreateBuffer(cl_context  /*ctx*/, cl_mem_flags flags, size_t size, void
   return buf;
 }
 
+cl_mem clCreateSubBuffer(cl_mem parent, cl_mem_flags /*flags*/, unsigned type, const void* info, int* err) {
+  const size_t* region = static_cast<const size_t*>(info);
+  if (!parent || parent->host || parent->view || type != CL_BUFFER_CREATE_TYPE_REGION || !region || region[0] + region[1] > parent->size) {
+    if (err) *err = CL_INVALID_VALUE;
+    return nullptr;
+  }
+  auto* buf = new _cl_mem{.ptr = parent->ptr + region[0], .size = region[1], .host = nullptr, .view = true};
+  {
+    std::lock_guard<std::mutex> lock(g_allocatedBuffersMutex);
+    g_allocatedBuffers.insert(buf);
+  }
+  if (err) *err = CL_SUCCESS;
+  return buf;
+}
+
 int clReleaseMemObject(cl_mem buf) {
   if (buf) {
     ensureContextCurrent();
@@ -845,7 +860,9 @@ int clReleaseMemObject(cl_mem buf) {
       std::lock_guard<std::mutex> lock(g_allocatedBuffersMutex);
       g_allocatedBuffers.erase(buf);
     }
-    if (buf->host) { cuMemFreeHost(buf->host); } else { cuMemFree(buf->ptr); }
+    if (buf->view) {
+      // a sub-buffer:  its parent frees the memory
+    } else if (buf->host) { cuMemFreeHost(buf->host); } else { cuMemFree(buf->ptr); }
     delete buf;
   }
   return CL_SUCCESS;
