@@ -11,6 +11,7 @@
 #include <deque>
 #include <vector>
 #include <map>
+#include <tuple>
 
 class Args;
 class TimeInfo;
@@ -47,7 +48,7 @@ public:
   template<typename T>
   void fillBuf(cl_mem buf, T pattern, size_t size, TimeInfo* tInfo) { fillBufTE(buf, sizeof(T), &pattern, size, tInfo); }
 
-  void run(cl_kernel kernel, size_t groupSizeX, size_t workSizeX, size_t workSizeY, TimeInfo* tInfo);
+  void run(cl_kernel kernel, size_t groupSizeX, size_t workSizeX, size_t workSizeY, TimeInfo* tInfo, size_t offsetX = 0);
   void readSync(cl_mem buf, size_t size, void* out, TimeInfo* tInfo);
   void readAsync(cl_mem buf, size_t size, void* out, TimeInfo* tInfo);
   void copyBuf(cl_mem src, cl_mem dst, size_t size, TimeInfo* tInfo);
@@ -96,21 +97,22 @@ public:
   void endRecording(Queue *q) { q->endRecording(&graph); }
   bool isRecorded() { return graph != NULL; }
   void launch(Queue *q) { q->playRecording(graph); }
-  cl_graph prepareRepeated(unsigned count) {
-    auto it = repeated.find(count);
+  cl_graph prepareRepeated(unsigned count, int priority = -1, int order = -1) {
+    auto const key = std::make_tuple(count, priority, order);
+    auto it = repeated.find(key);
     if (it == repeated.end()) {
       cl_graph g = nullptr;
-      CHECK1(clGraphRepeat(graph, count, &g));
-      it = repeated.emplace(count, g).first;
+      CHECK1(clGraphRepeat(graph, count, priority, order, &g));
+      it = repeated.emplace(key, g).first;
     }
     return it->second;
   }
-  void launchRepeated(Queue *q, unsigned count) {
-    q->playRecording(prepareRepeated(count), count);
+  void launchRepeated(Queue *q, unsigned count, int priority = -1, int order = -1) {
+    q->playRecording(prepareRepeated(count, priority, order), count);
   }
 
 private:
   cl_graph graph;
-  std::map<unsigned, cl_graph> repeated;
+  std::map<std::tuple<unsigned, int, int>, cl_graph> repeated;
 };
 

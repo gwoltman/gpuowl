@@ -129,10 +129,10 @@ std::optional<u64> Args::parseExponent(const string& s) {
 static void checkTuneOptions(const string& options) {
   for (const string& s : split(options, ',')) {
     if (s.empty() || s == "noconfig" || s == "execution" || s == "regs" || s == "variants" || s == "fine" || s == "fp64" || s == "ntt" || s == "fp6431" || s == "nofp32" || s == "fp32" || s == "inplace"
-        || s == "1k256" || s == "m61" || s == "pfa") { continue; }
+        || s == "1k256" || s == "4k" || s == "m61" || s == "pfa") { continue; }
     auto pos = s.find('=');
     string const key = s.substr(0, pos);
-    bool const isGroup = key == "1k256" || key == "m61" || key == "pfa" || key == "fp6431" || key == "fp32";
+    bool const isGroup = key == "1k256" || key == "4k" || key == "m61" || key == "pfa" || key == "fp6431" || key == "fp32";
     if (pos != string::npos && (key == "minexp" || key == "maxexp")) {
       if (!Args::parseExponent(s.substr(pos + 1))) {
         log("-tune %s expects an exponent, e.g. 150000000 or 150M (found '%s')\n", key.c_str(), s.substr(pos + 1).c_str());
@@ -159,19 +159,19 @@ static void checkTuneOptions(const string& options) {
       }
       continue;
     }
-    if (pos != string::npos && (key == "quick" || key == "fine" || isGroup)) {
+    if (pos != string::npos && (key == "quick" || key == "fine" || key == "warmup" || isGroup)) {
       string const val = s.substr(pos + 1);
       u64 n = 0;
       auto [end, ec] = std::from_chars(val.data(), val.data() + val.size(), n);
       if (val.empty() || ec != std::errc{} || end != val.data() + val.size() || (key == "quick" && (n < 1 || n > 10)) || (isGroup && n > 2)
           || (key == "fine" && (n < 1 || n > 50))) {
         log("-tune %s expects %s (found '%s')\n", key.c_str(),
-            key == "quick" ? "a value from 1 to 10" : isGroup ? "0, 1 or 2" : "a percentage from 1 to 50", val.c_str());
+            key == "quick" ? "a value from 1 to 10" : isGroup ? "0, 1 or 2" : key == "warmup" ? "a number of seconds" : "a percentage from 1 to 50", val.c_str());
         throw "-tune option value";
       }
       continue;
     }
-    log("-tune option '%s' not understood; valid options are noconfig, execution, regs, variants, fine, fine=<pct>, inplace, fp64, ntt, fp32=0, fp6431, 1k256, m61, pfa, minexp=<val>, maxexp=<val>, exp=<min>-<max>, tk=<val>, quick=<val>\n", s.c_str());
+    log("-tune option '%s' not understood; valid options are noconfig, execution, regs, variants, fine, fine=<pct>, inplace, fp64, ntt, fp32=0, fp6431, 1k256, 4k, m61, pfa, minexp=<val>, maxexp=<val>, exp=<min>-<max>, tk=<val>, quick=<val>, warmup=<secs>\n", s.c_str());
     throw "-tune option";
   }
 }
@@ -265,6 +265,13 @@ named "config.txt" in the prpll run directory.
                      Multiple PRPLL instances, each in its own directory, can share a pool of assignments.
                      Results are still written locally, to results-<N>.txt in each instance's own directory.
 -verbose           : print more log, useful for developers
+                     -v 1 includes every tuning trial; default output summarizes each search group.
+                     -use TUNE_REUSE=0 disables recent-sample reuse and unchanged-pass cuts.
+                     CUDA sm_120 compares complete profiles on supported 512-wide transforms.
+                     -use QR25=0 disables the optional small field for 512 x 6 x 512 PRP.
+                     -use TUNE_PRESETS=2 focuses a bare -tune on the four 512-wide wavefront transforms.
+                     -use TUNE_PRESETS=1 keeps complete profiles in the general search.
+                     -use TUNE_PRESETS=0 restores the general search for these transforms.
 -v 10              : also report the register, LDS/shared memory and spill use of the main kernels, and save their assembly (AMD)
                      or PTX (CUDA) in the kernel-dump directory.  -v 11 does so for every kernel.
 -version           : print only the version and exit
@@ -328,6 +335,7 @@ named "config.txt" in the prpll run directory.
                      0 = read trig values from memory
   -use INPLACE=n   : Perform tranforms in-place.  Great if the reduced memory usage fits in the GPU's L2 cache.
                      0 = not in-place, 1 = nVidia friendly access pattern, 2 = AMD friendly access pattern.
+                     Default 1 on nVidia, 2 on wave32 AMD (RDNA), 0 otherwise.
   -use PAD=<val>   : insert pad bytes to possibly improve memory access patterns.  Val is number bytes to pad.
   -use MIDDLE_IN_LDS_TRANSPOSE=0|1  : Transpose values in local memory before writing to global memory
   -use MIDDLE_OUT_LDS_TRANSPOSE=0|1 : Transpose values in local memory before writing to global memory
@@ -343,10 +351,13 @@ named "config.txt" in the prpll run directory.
                      1 = CarryFused, 2 = CarryFusedMul, 4 = CarryA, 8 = CarryMul
 
 -tune <options>    : Looks for best settings to include in config.txt.  Times many FFTs to find fastest one to test exponents -- written to tune.txt.
+                     Normal -tune refines every finite screened FFT before final cost/capacity pruning.
+                     Unpruned progress/settings are saved to tune-candidates.txt (not a production selection file).
+                     Use exp=<min>-<max> to avoid refining FFTs outside your intended exponent range.
                      An -fft <spec> can be given on the command line to limit which FFTs are timed.
                      Options are not required.  If present, the options are a comma separated list from below.
                          noconfig     - Skip timings to find best config.txt settings.
-                         execution    - (CUDA) Only retune graph batching, L2 persistence, PDL and NTT precomputation/layout.
+                         execution    - Only retune NTT precomputation/layout; CUDA also tunes graph batching, L2 persistence and PDL.
                                         Ordinary -tune includes this pass automatically. Saves checked settings in config.txt.
                                         Uses the first -fft shape, or 1:512:7:512 if none is given; leaves tune.txt alone.
                          inplace      - Skip timings for not-in-place FFTs and NTTs.  All nVidia GPUs seem to prefer in-place FFTs and NTTs.
@@ -364,11 +375,15 @@ named "config.txt" in the prpll run directory.
                          fp6431       - Time FP64+M31 FFTs for tune.txt.  Only GPUs with great FP64 performance will find this beneficial.
                                         fp6431=2 times only them, e.g. to add them to a tune.txt made with -tune fp64.
                          1k256        - Also time the 1K:256 and 256:1K shapes.  512:512 is almost always better.
+                         4k           - Also time the 4K-wide shapes with a height below 1K or a middle below 9 (e.g. 4K:2:512).  Their
+                                        bits per word are estimates, not measured.
                          m61          - Also time M61-only NTTs (FFT type 3).
                          pfa=0        - Do not time hybrid FFTs (FP32 or FP64 with M31 and/or M61) with a non-power-of-two middle.  By default they are timed.
-                                        The groups fp32, fp6431, 1k256, m61 and pfa can be set to 2 (e.g. pfa=2) to time only their FFTs.
+                                        The groups fp32, fp6431, 1k256, 4k, m61 and pfa can be set to 2 (e.g. pfa=2) to time only their FFTs.
                                         config.txt settings are then not tuned, and the FFTs already in tune.txt are kept.
                          quick=<val>  - Use higher values for a quicker, potentially less accurate tune.  Val ranges from 1 to 10.  Default 7.
+                         warmup=<secs> - Run the GPU this long before the first timing, so that it is timed hot, as it will run.  Default 300;
+                                        0 skips it.
                          regs         - (CUDA, AMD) Only tune the register limits of the FFTs already in tune.txt (of the -fft <spec> shapes,
                                         if given, and of the entries used for exponents from minexp to maxexp, if either is given).
                                         -tune does this after timing the FFTs.  Rerun it after a new CUDA driver/toolkit or
@@ -488,7 +503,8 @@ void Args::parse(const string& line) {
       log(" FFT              | BPW   | Max exp (M)\n");
       for (const FFTShape& shape : FFTShape::multiSpec(s)) {
         for (u32 variant = 0; variant <= LAST_VARIANT; variant = next_variant (variant)) {
-          if (variant != LAST_VARIANT && shape.fft_type != FFT64) continue;
+          if (variant != DEFAULT_VARIANT && shape.fft_type != FFT64) continue;
+          if (variant_M(variant) == 3 && !shape.hasVariant3M()) continue;
           FFTConfig const fft{shape, variant, CARRY_AUTO};
           log("%12s | %.2f | %5.1f\n", fft.spec().c_str(), fft.maxBpw(), fft.maxExp() / 1'000'000.0);
         }

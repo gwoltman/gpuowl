@@ -340,6 +340,35 @@ u128 OVERLOAD mul64(u64 a, u64 b) {
 #endif
 }
 
+// mul64 when a + b < 2^64 (as integers).  The middle sum ah * bl + al * bh + hi32(al * bl) is then below a + b, so it fits in 64 bits and
+// is built in one 64-bit accumulator through v_mad_u64_u32's addend.  ROCm emits 4 mads, 1 move and one 64-bit add (it adds hi32(al * bl)
+// last) instead of 4 mads, 3 moves and a 64-bit add.
+u128 OVERLOAD mul64s(u64 a, u64 b) {
+#if HAS_PTX && (GF61_NARROW == 2 || GF61_NARROW == 4)
+  // Only callers of the bounded mul64s contract use this path.
+  uint2 aa = as_uint2(a), bb = as_uint2(b);
+  u64 lo, mid, hi;
+  __asm("{.reg .u64 p,q,r,t;\n\t"
+        "mul.wide.u32 p,%3,%5;\n\t"
+        "shr.u64 t,p,32;\n\t"
+        "mad.wide.u32 q,%3,%6,t;\n\t"
+        "mad.wide.u32 q,%4,%5,q;\n\t"
+        "shr.u64 t,q,32;\n\t"
+        "mad.wide.u32 r,%4,%6,t;\n\t"
+        "mov.b64 %0,p; mov.b64 %1,q; mov.b64 %2,r;}"
+        : "=l"(lo),"=l"(mid),"=l"(hi) : "r"(aa.x),"r"(aa.y),"r"(bb.x),"r"(bb.y));
+  return make_u128(hi,(mid<<32)|(u32)lo);
+#elif HAS_PTX && !GF61_NARROW
+  return mul64(a, b);
+#else
+  u32 al = (u32) a, ah = (u32) (a >> 32), bl = (u32) b, bh = (u32) (b >> 32);
+  u64 ll = (u64) al * bl;
+  u64 mid = (u64) ah * bl + ((u64) al * bh + (ll >> 32));
+  u64 hh = (u64) ah * bh + (mid >> 32);
+  return make_u128(hh, (mid << 32) | (u32) ll);
+#endif
+}
+
 u128 OVERLOAD mad64(u64 a, u64 b, u64 c) {
 #if ENABLE_MAD64 && HAS_PTX >= 200        // mad instruction requires sm_20 support or higher    // Slower on TitanV and mobile 4070, don't understand why
   u64 reslo, reshi;
@@ -399,6 +428,22 @@ u128 OVERLOAD mad64(u64 a, u64 b, u128 c) {
 #endif
 }
 
+// mad64 when a + b < 2^64, see mul64s
+u128 OVERLOAD mad64s(u64 a, u64 b, u64 c) {
+#if HAS_PTX && GF61_NARROW < 3
+  return mad64(a, b, c);
+#else
+  return add(mul64s(a, b), make_u128(0, c));
+#endif
+}
+u128 OVERLOAD mad64s(u64 a, u64 b, u128 c) {
+#if HAS_PTX && GF61_NARROW < 3
+  return mad64(a, b, c);
+#else
+  return add(mul64s(a, b), c);
+#endif
+}
+
 // The X2 family of macros and SWAP are #defines because OpenCL does not allow pass by reference.
 // With NTT support added, we need to turn these macros into overloaded routines.
 #define X2(a, b)              X2_internal(&(a), &(b))                 // a = a + b, b = a - b
@@ -415,6 +460,20 @@ u128 OVERLOAD mad64(u64 a, u64 b, u128 c) {
 #define X2ad(a, b, d)         X2ad_internal(&(a), &(b), d)            // b = d * b, X2(a, b)
 #define X2t4ad(a, b, d)       X2t4ad_internal(&(a), &(b), d)          // b = mul_t4(b), b = d * b, X2(a, b)
 #define X2ad_mul_t4(a, b, d)  X2ad_mul_t4_internal(&(a), &(b), d)     // b = d * b, X2(a, b), b = mul_t4(b)
+
+// shufl_and_fft2's radix-2 step: lanes lowMe < halfWG add, the others subtract.  halfWG (WG / 2) is a multiple of the wavefront size
+// whenever shufl_and_fft2 is used (1K and 2K with RADIX 8), so the choice is the same for every lane of a wave.  On AMD, reading
+// lowMe from the first lane tells the compiler so: the floating point types then do fma(b, +-1, a) with the sign in a scalar
+// register, which is exact and so bit-identical to the add or sub.  Compared with the plain if/else, that removes an exec-mask
+// branch per element (RDNA) or computing both results plus v_cndmask (GCN).  The NTT types keep the plain if/else.
+bool lowHalf(u32 lowMe, u32 halfWG) {
+#if AMDGPU                       // AMD's OpenCL compilers are clang, which has __has_builtin
+#if __has_builtin(__builtin_amdgcn_readfirstlane)
+  if (halfWG % WAVEFRONT == 0) { return (u32) __builtin_amdgcn_readfirstlane((int) lowMe) < halfWG; }
+#endif
+#endif
+  return lowMe < halfWG;
+}
 
 #if FFT_FP64
 
@@ -559,6 +618,14 @@ T OVERLOAD addq(T a, T b) { return add(a, b); }
 T OVERLOAD subq(T a, T b) { return sub(a, b); }
 T2 OVERLOAD addq(T2 a, T2 b) { return add(a, b); }
 T2 OVERLOAD subq(T2 a, T2 b) { return sub(a, b); }
+T OVERLOAD addsubq(T a, T b, u32 lowMe, u32 halfWG) {
+#if AMDGPU
+  return fma(b, lowHalf(lowMe, halfWG) ? 1.0 : -1.0, a);
+#else
+  if (lowMe < halfWG) return addq(a, b); else return subq(a, b);
+#endif
+}
+T2 OVERLOAD addsubq(T2 a, T2 b, u32 lowMe, u32 halfWG) { return U2(addsubq(a.x, b.x, lowMe, halfWG), addsubq(a.y, b.y, lowMe, halfWG)); }
 
 #endif
 
@@ -708,6 +775,14 @@ F OVERLOAD addq(F a, F b) { return add(a, b); }
 F OVERLOAD subq(F a, F b) { return sub(a, b); }
 F2 OVERLOAD addq(F2 a, F2 b) { return add(a, b); }
 F2 OVERLOAD subq(F2 a, F2 b) { return sub(a, b); }
+F OVERLOAD addsubq(F a, F b, u32 lowMe, u32 halfWG) {
+#if AMDGPU
+  return fma(b, lowHalf(lowMe, halfWG) ? 1.0f : -1.0f, a);
+#else
+  if (lowMe < halfWG) return addq(a, b); else return subq(a, b);
+#endif
+}
+F2 OVERLOAD addsubq(F2 a, F2 b, u32 lowMe, u32 halfWG) { return U2(addsubq(a.x, b.x, lowMe, halfWG), addsubq(a.y, b.y, lowMe, halfWG)); }
 
 #endif
 
@@ -726,7 +801,14 @@ F2 OVERLOAD subq(F2 a, F2 b) { return sub(a, b); }
 // (a + h * 0x7FFFFFFF for a signed input).  On nVidia an IMAD runs on the FMA pipe and LOP3/SHF/LEA/IADD3 on the ALU pipe.  Timed on an
 // RTX 5080 (sm_120) in Oct 2026 it tied MODM31=1/2:  sm_120's ISETP/SEL/IADD issue on either pipe, so MODM31=1/2 already balance the pipes.
 // (Getting h from mul.hi(a, 2) instead of a shift was slower:  IMAD.HI is half rate on sm_120.)
-#if MODM31 == 0
+#if MODM31 == 4
+Z31 OVERLOAD modM31(Z31 a) { return a + (a>>31)*0x80000001u; }
+Z31 OVERLOAD modM31(i32 a) { u32 u=(u32)a; return u+(u>>31)*0x7fffffffu; }
+#elif MODM31 == 3
+// The reduction Stwo and Plonky3 use for M31:  one subtract and an unsigned min (v_min_u32 is full rate on AMD).  A below M31 wraps a - M31 above a.
+Z31 OVERLOAD modM31(Z31 a) { return min(a, a - M31); }                                 // Assumes a is not 0xFFFFFFFF (which would return 0x80000000)
+Z31 OVERLOAD modM31(i32 a) { return min((u32) a, (u32) a + M31); }                     // Assumes a is not 0x80000000 (which would return 0x80000000)
+#elif MODM31 == 0
 Z31 OVERLOAD modM31(Z31 a) { return (a & M31) + (a >> 31); }                          // Assumes a is not 0xFFFFFFFF (which would return 0x80000000)
 Z31 OVERLOAD modM31(i32 a) { return (a & M31) + (a >> 31); }                          // Assumes a is not 0x80000000 (which would return 0xFFFFFFFF)
 #elif MODM31 == 1
@@ -785,7 +867,17 @@ u32 get_Z31(Z31 a) { return a == M31 ? 0 : a; }                         // Get v
 i32 get_balanced_Z31(Z31 a) { return (a & 0xC0000000) ? (i32) a - M31 : (i32) a; }  // Get balanced value in range -M31/2 to M31/2
 
 // Assumes k reduced mod 31.
-Z31 OVERLOAD shr(Z31 a, u32 k) { return (a >> k) + ((a << (31 - k)) & M31); }
+Z31 OVERLOAD shr(Z31 a, u32 k) {
+#if GF31_FSHR && HAS_PTX >= 320
+  // a consists of 31 bits. The 64-bit string a:(a<<1) holds two
+  // adjacent copies, starting one bit from the bottom.
+  u32 v;
+  __asm("shf.r.clamp.b32 %0, %1, %2, %3;" : "=r"(v) : "r"(a+a), "r"(a), "r"(k));
+  return v >> 1;
+#else
+  return (a >> k) + ((a << (31 - k)) & M31);
+#endif
+}
 GF31 OVERLOAD shr(GF31 a, u32 k) { return U2(shr(a.x, k), shr(a.y, k)); }
 Z31 OVERLOAD shl(Z31 a, u32 k) { return shr(a, 31 - k); }
 GF31 OVERLOAD shl(GF31 a, u32 k) { return U2(shl(a.x, k), shl(a.y, k)); }
@@ -800,6 +892,23 @@ GF31 OVERLOAD mul2(GF31 a) { return U2(mul2(a.x), mul2(a.y)); }
 // Return conjugate of a
 GF31 OVERLOAD conjugate(GF31 a) { return U2(a.x, neg(a.y)); }
 
+#if GF31_SQUARE
+// With P=2^31-1, |u|+|v| <= P and u,v have opposite parity.
+// The two accumulators encode twice (z^2 + c) modulo P. The
+// biases are multiples of P. Both results are even, in [0,2^63).
+GF31 diamondSquare31(GF31 z, u32 cx, u32 cy) {
+  const i32 u=(i32)(z.x+z.y-M31),v=(i32)(z.x-z.y);
+  const i64 t=(i64)u*v;
+  const u64 rr=(u64)((i64)M31*(1LL<<31)+t+t+((i64)cx<<1));
+#if GF31_SQUARE & 4
+  const i32 x=(i32)(z.x+z.x-M31),y=(i32)(z.y+z.y-M31);
+  const u64 ii=(u64)((i64)M31*M31+(i64)x*y+((i64)cy<<1));
+#else
+  const u64 ii=(u64)(((1LL<<62)-1)-(i64)v*v+(i64)u*u+((i64)cy<<1));
+#endif
+  return U2(modM31(hi32(rr)+(lo32(rr)>>1)),modM31(hi32(ii)+(lo32(ii)>>1)));
+}
+#endif
 // Complex square.  input, output 31 bits. Uses (a + i*b)^2 == ((a+b)*(a-b) + i*2*a*b).
 #if 0
 GF31 OVERLOAD csq(GF31 a) {
@@ -809,6 +918,9 @@ GF31 OVERLOAD csq(GF31 a) {
 }
 #else
 GF31 OVERLOAD csq(GF31 a) {
+#if GF31_SQUARE & 1
+  return diamondSquare31(a,0,0);
+#endif
   u64 r = mad32(a.x, a.x, neg(a.y) * (u64) a.y);     // Max value is 2*M31^2 = 7FFF FFFE 0000 0002
   u64 i = (a.x + a.x) * (u64) a.y;                   // Max value is 2*M31^2 = 7FFF FFFE 0000 0002
   return U2(modM31(r, 63), modM31(i, 63));
@@ -903,6 +1015,72 @@ GF31 OVERLOAD cmul(GF31 a, GF31 b) {
 }
 #endif
 
+// b2=2*b for a canonical immutable twiddle. Each accumulator P=2*T
+// is even and <4*q*q<2^64. Since2^31=1(mod q), fold high32(P)+(low32(P)>>1).
+// The first mod bounds the high word; the sum is at most2*q, so no32-bit overflow.
+#if GF31_CENTER
+// Let P=2^31-1. Mapping (x,y) in [0,P]^2 to U=x+y-P,
+// V=x-y puts it in the diamond |U|+|V|<=P. Take the unique
+// even representatives C,D of bx-by,bx+by in (-P,P). Then
+// UC+VD and UD-VC are even, with magnitude <= P(P-1).
+// Adding P*2^31 puts both in [0,2^63), so a single fold suffices.
+u32 evenResidue31(u32 v) {
+  v=min(v,v-M31);
+  return v-(v&1u)*M31;
+}
+GF31 centerPrep31(GF31 b) {
+  return U2(evenResidue31(b.x+M31-b.y),evenResidue31(b.x+b.y));
+}
+u32 centerDot31(i32 u,i32 c,i32 v,i32 d) {
+  const u64 bias=(u64)M31<<31;
+#if GF31_IMAD && HAS_PTX
+  u64 acc;
+  __asm("{.reg .s64 tmp;\n\t"
+        "mad.wide.s32 tmp,%1,%2,%5;\n\t"
+        "mad.wide.s32 %0,%3,%4,tmp;}"
+        : "=l"(acc) : "r"(u),"r"(c),"r"(v),"r"(d),"l"(bias));
+#else
+  const u64 acc=(u64)((i64)bias+(i64)u*c+(i64)v*d);
+#endif
+  return modM31(hi32(acc)+(lo32(acc)>>1));
+}
+GF31 center31Cmul(GF31 a, GF31 pre) {
+  const i32 u=(i32)(a.x+a.y-M31), v=(i32)(a.x-a.y);
+  const i32 c=(i32)pre.x,d=(i32)pre.y;
+  return U2(centerDot31(u,c,v,d),centerDot31(u,d,-v,c));
+}
+#endif
+Z31 scale31Fold(u64 p) {
+#if SCALE31_FOLD
+  // h<=0xfffffffc. The first fold plus low/2 lies in0..2*q.
+  // This expression lets the compiler combine the three addends.
+  u32 h=hi32(p),s=(h&M31)+(h>>31)+(lo32(p)>>1);
+#if SCALE31_FOLD == 2
+  return (s&M31)+(s>>31);
+#else
+  return modM31(s);
+#endif
+#else
+  return modM31(modM31(hi32(p))+(lo32(p)>>1));
+#endif
+}
+GF31 scale31Cmul(GF31 a,GF31 b2) {
+  u64 re=mad32(a.x,b2.x,(u64)a.y*(2*M31-b2.y));
+  u64 im=mad32(a.x,b2.y,(u64)a.y*b2.x);
+  return U2(scale31Fold(re),scale31Fold(im));
+}
+
+// cmul by a twiddle b (0 <= b.x, b.y < M31) given b2 = 2 b, which the GF31 twiddle tables store (see scaledGF31 in TrigBufCache.cpp).  Each sum of
+// products r is then 2 times the true value T:  T = hi32(r) * 2^31 + lo32(r) / 2 == hi32(r) + (lo32(r) >> 1), with no shift across the 32-bit word
+// boundary.  Bounds for a.x, a.y <= M31:  r <= M31 * (2 M31 - 2) + M31 * 2 M31 < 4 M31^2, so hi32(r) <= 0xFFFFFFFC; modM31 of it is at most M31, plus
+// lo32(r) >> 1 at most 2 M31 = 0xFFFFFFFE, and modM31 of that is 0..M31.
+Z31 OVERLOAD fold2(u64 r) { return modM31(modM31(hi32(r)) + (lo32(r) >> 1)); }
+GF31 OVERLOAD cmulScaled(GF31 a, GF31 b2) {
+  u64 r = mad32(a.x, b2.x, (u64) a.y * (2 * M31 - b2.y));
+  u64 i = mad32(a.x, b2.y, (u64) a.y * b2.x);
+  return U2(fold2(r), fold2(i));
+}
+
 // Complex mul where 2nd argument is a constant.  Allows cheaper modM31 in some cases.
 GF31 OVERLOAD cmul_const(GF31 a, GF31 b) {
 #if 0
@@ -971,8 +1149,10 @@ GF31 OVERLOAD foo(GF31 a) { return foo2(a, a); }
 
 Z31 OVERLOAD addq(Z31 a, Z31 b) { return add(a, b); }
 Z31 OVERLOAD subq(Z31 a, Z31 b) { return sub(a, b); }
+Z31 OVERLOAD addsubq(Z31 a, Z31 b, u32 lowMe, u32 halfWG) { if (lowMe < halfWG) return addq(a, b); else return subq(a, b); }
 GF31 OVERLOAD addq(GF31 a, GF31 b) { return add(a, b); }
 GF31 OVERLOAD subq(GF31 a, GF31 b) { return sub(a, b); }
+GF31 OVERLOAD addsubq(GF31 a, GF31 b, u32 lowMe, u32 halfWG) { if (lowMe < halfWG) return addq(a, b); else return subq(a, b); }
 
 // Quick (unreduced) GF31 arithmetic for the radix-PFA DFTs (fftN.cl).  A Z31q holds a sum of products below 0xFFFFFFFF7FFFFFFF, modM31(u64)'s
 // limit, reduced once by modM31.  Structs, so these overloads cannot collide with Z61's / GF61's u64 / ulong2 ones.
@@ -1016,6 +1196,62 @@ GF31 OVERLOAD modM31(GF31q a) { return U2(modM31(a.x), modM31(a.y)); }
 /*          Similar to above, but for an NTT based on GF(M61^2)           */
 /**************************************************************************/
 
+
+#if QR25 && NTT_GF31
+
+// One small norm-one NTT. q+1 is a multiple of 2^19 and q-1 of 3.
+// R=2^32. Montgomery reduction (v-k*q)/R uses a signed k,
+// so its result is at most |v|/R+q/2 in absolute value.
+#define DQ0 39845887
+#define DUAL_FN __device__ __forceinline__
+template<int Q> DUAL_FN int rdq(long long t) {
+  const int k=(int)((unsigned)t*(unsigned)(-Q-2));
+  return (int)(t>>32)-__mulhi(k,Q);
+}
+template<int Q> DUAL_FN int nearq(int x) {
+  const int n=__mulhi(x+(Q>>1),108);
+  return x-n*Q;
+}
+template<int Q> DUAL_FN int2 shortq(int2 a) {
+  return make_int2(nearq<Q>(a.x),nearq<Q>(a.y));
+}
+DUAL_FN int2 qadd(int2 a,int2 b) { return make_int2(a.x+b.x,a.y+b.y); }
+DUAL_FN int2 qsub(int2 a,int2 b) { return make_int2(a.x-b.x,a.y-b.y); }
+DUAL_FN int2 qj(int2 a) {return make_int2(-a.y,a.x);}
+DUAL_FN int2 qswap(int2 a) {return make_int2(a.y,a.x);}
+template<int Q> DUAL_FN int2 qt8(int2 a) {
+  const int tw=-21549;
+  return make_int2(rdq<Q>((long long)(a.x-a.y)*tw),rdq<Q>((long long)(a.x+a.y)*tw));
+}
+template<int Q> DUAL_FN int2 qmul(int2 a,int2 b) {
+  return make_int2(rdq<Q>((long long)a.x*b.x-(long long)a.y*b.y),
+                   rdq<Q>((long long)a.y*b.x+(long long)a.x*b.y));
+}
+template<int Q> DUAL_FN int2 qsquare(int2 a) {
+  return make_int2(rdq<Q>((long long)(a.x+a.y)*(a.x-a.y)),
+                   rdq<Q>((long long)(a.x+a.x)*a.y));
+}
+template<int Q> DUAL_FN void qbutter(int2& a,int2& b,int mode) {
+  const int2 v=qsub(a,b);
+  a=qadd(a,b);
+  b=mode==0?v:mode==1?qt8<Q>(v):mode==2?qj(v):qj(qt8<Q>(v));
+}
+template<int Q> DUAL_FN void qeight(int2 *u) {
+  qbutter<Q>(u[0],u[4],0); qbutter<Q>(u[1],u[5],1);
+  qbutter<Q>(u[2],u[6],2); qbutter<Q>(u[3],u[7],3);
+  qbutter<Q>(u[0],u[2],0); qbutter<Q>(u[1],u[3],2);
+  qbutter<Q>(u[4],u[6],0); qbutter<Q>(u[5],u[7],2);
+  qbutter<Q>(u[0],u[1],0); qbutter<Q>(u[2],u[3],0);
+  qbutter<Q>(u[4],u[5],0); qbutter<Q>(u[6],u[7],0);
+  int2 t=u[1]; u[1]=u[4];u[4]=t;
+  t=u[3];u[3]=u[6];u[6]=t;
+}
+
+template<int Q> DUAL_FN int2 qpick(GF31 a) {
+  return make_int2((int)a.x,(int)a.y);
+}
+DUAL_FN GF31 qpack(int2 x) {return U2((u32)x.x,(u32)x.y);}
+#endif
 #if NTT_GF61
 
 Z61 OVERLOAD make_Z61(i32 a) { return (Z61) (a < 0 ? (i64) a + M61 : (i64) a); }  // Handles all values of a
@@ -1032,8 +1268,31 @@ u64 OVERLOAD get_Z61(Z61 a) { Z61 m = a - M61; return (m & 0x8000000000000000ULL
 i64 OVERLOAD get_balanced_Z61(Z61 a) { return (hi32(a) >= 0x10000000) ? (i64)(a - M61) : (i64)a; }  // Get balanced value in range -M61/2 to M61/2
 
 // Internal routine to bring Z61 value into the range 0..M61+epsilon
+
+// On sm_120, PTXAS combines the high-limb shift and the low-limb
+// addition into LEA.HI. Masking the old high limb in parallel leaves
+// just one add-with-carry on the critical path. The returned value is
+// exactly (a & M61)+(a>>61), including the redundant endpoints.
+#if CUDA_BACKEND && HAS_PTX>=1200 && (((FOLD61_LEA&1) && DOING_WIDTH) || ((FOLD61_LEA&2) && DOING_HEIGHT) || ((FOLD61_LEA&4) && !DOING_WIDTH && !DOING_HEIGHT))
+#define LEA61_ON 1
+u64 lea61(u64 v) {
+  uint2 r=as_uint2(v);
+#if FOLD61_LEA & 16
+  const u32 h=r.y;
+  r.y&=0x1fffffffu;
+  __asm("{.reg .u32 t; shr.b32 t,%2,29; add.cc.u32 %0,%0,t; addc.u32 %1,%1,0;}"
+         : "+r"(r.x),"+r"(r.y) : "r"(h));
+#else
+  __asm("{.reg .u32 t; shr.b32 t,%1,29; and.b32 %1,%1,536870911;"
+         "add.cc.u32 %0,%0,t; addc.u32 %1,%1,0;}" : "+r"(r.x),"+r"(r.y));
+#endif
+  return as_ulong(r);
+}
+#endif
 Z61 OVERLOAD modM61(Z61 a) {
-#if HAS_PTX >= 1200
+#if LEA61_ON && !(FOLD61_LEA&32)
+  return lea61(a);
+#elif HAS_PTX >= 1200
   // (a & M61) + (a >> 61) with top = a >> 61:  the high word less top << 29 is hi + top * 0xE0000000 (mod 2^32), so a shift, an add with
   // carry out, and an IMAD with carry in.  On sm_120 that is one ALU op, one FMA-pipe op and one that issues on either pipe, instead of an
   // AND and the add of top bits on the ALU pipe.  Slower on TitanV (up to 2.5%):  ptxas does better there with plain code it can merge.
@@ -1082,6 +1341,30 @@ Z61 OVERLOAD shl(Z61 a, u32 k) { return shr(a, 61 - k); }                       
 GF61 OVERLOAD shl(GF61 a, u32 k) { return U2(shl(a.x, k), shl(a.y, k)); }
 
 // Maybe we can make shl faster
+#if GF61_ROT
+// Rotate the low 61 bits with a three-word window in two copies
+// of the same 61-bit string. k can equal 61, the identity shift.
+u32 rot61Part(u32 lo,u32 hi,u32 k) {
+#if HAS_PTX >= 320
+  u32 q;
+  __asm("shf.r.wrap.b32 %0,%1,%2,%3;" : "=r"(q) : "r"(lo),"r"(hi),"r"(k));
+  return q;
+#else
+  return (u32)(make_u64(hi,lo)>>(k&31));
+#endif
+}
+Z61 rot61Weight(Z61 x,u32 k) {
+  const u32 a=lo32(x),b=hi32(x);
+  const u32 d=b+(a<<29), c=(u32)(x>>3),e=b>>3;
+#if GF61_ROT & 4
+  const u32 x0=k>=32 ? d:a, x1=k>=32 ? c:d, x2=k>=32 ? e:c;
+  return make_u64(rot61Part(x1,x2,k)&0x1fffffffu,rot61Part(x0,x1,k));
+#else
+  const u32 x0=rot61Part(a,d,k),x1=rot61Part(d,c,k),x2=rot61Part(c,e,k);
+  return make_u64((k>=32?x2:x1)&0x1fffffffu,k>=32?x1:x0);
+#endif
+}
+#endif
 Z61 OVERLOAD shl30(Z61 a) {
 #if TRY_SHL30 && HAS_PTX >= 320        // shf instruction requires sm_32 support or higher
   uint2 b = as_uint2(a);
@@ -1153,6 +1436,15 @@ u64 OVERLOAD weakModM61(u128 a, u32 num_bits) {
           : "=r"(r.x), "=r"(r.y) : "r"(l.x), "r"(l.y), "r"(h.x), "r"(h.y));
   }
   return as_ulong(r);
+#elif AMDGPU && defined(__has_builtin) && __has_builtin(__builtin_amdgcn_alignbit) && !(MIDDLE_KERNEL && MIDDLE >= 16)
+  // The same sums with a >> 61 from two funnel shifts of the 32-bit halves (v_alignbit_b32) instead of a 64-bit shift (v_lshlrev_b64,
+  // slower than a 32-bit op on RDNA3), a 32-bit shift and an or
+  // Not in the middle kernels at MIDDLE >= 16:  there it raises their VGPRs past an occupancy step, and timed slower on an RX 7900 XTX
+  uint2 l = as_uint2(u128_lo64(a)), h = as_uint2(u128_hi64(a));
+  u32 f0 = __builtin_amdgcn_alignbit(h.x, l.y, 29), f1 = __builtin_amdgcn_alignbit(h.y, h.x, 29);    // bits 61..92, 93..124
+  u64 lo61 = as_ulong((uint2)(l.x, l.y & 0x1FFFFFFF));
+  if (num_bits <= 125) return lo61 + as_ulong((uint2)(f0, f1));
+  return lo61 + as_ulong((uint2)(f0, f1 & 0x1FFFFFFF)) + (h.y >> 26);
 #else
   u64 lo = u128_lo64(a), hi = u128_hi64(a);
   u64 lo61 = lo & M61;                                  // Max value is M61
@@ -1171,7 +1463,7 @@ u64 OVERLOAD weakModM61(u128 a, u32 num_bits) {
 // If n <= 6 result will be at most (n+1)*M61+epsilon.
 // If n > 6 result will be at most 2*M61+epsilon.
 Z61 OVERLOAD weakMul(Z61 a, Z61 b, const u32 a_m61_count, const u32 b_m61_count) {
-  u128 ab = mul64(a, b);                                // Max value is (a_m61_count - 1) * (b_m61_count - 1) * M61^2 + epsilon
+  u128 ab = (a_m61_count + b_m61_count <= 9) ? mul64s(a, b) : mul64(a, b);                               // Max value is (a_m61_count - 1) * (b_m61_count - 1) * M61^2 + epsilon
   if ((a_m61_count - 1) * (b_m61_count - 1) <= 6) {
     return weakModM61(ab, 125);                         // Max value is ((a_m61_count - 1) * (b_m61_count - 1) + 1) * M61 + epsilon
   } else {
@@ -1179,7 +1471,7 @@ Z61 OVERLOAD weakMul(Z61 a, Z61 b, const u32 a_m61_count, const u32 b_m61_count)
   }
 }
 Z61 OVERLOAD weakMulAdd(Z61 a, Z61 b, u64 c, const u32 a_m61_count, const u32 b_m61_count) {
-  u128 ab = mad64(a, b, c);                             // Max value is (a_m61_count - 1) * (b_m61_count - 1) * M61^2 + epsilon
+  u128 ab = (a_m61_count + b_m61_count <= 9) ? mad64s(a, b, c) : mad64(a, b, c);  // Max value is (a_m61_count - 1) * (b_m61_count - 1) * M61^2 + epsilon
   if ((a_m61_count - 1) * (b_m61_count - 1) <= 6) {
     return weakModM61(ab, 125);                         // Max value is ((a_m61_count - 1) * (b_m61_count - 1) + 1) * M61 + epsilon
   } else {
@@ -1187,7 +1479,7 @@ Z61 OVERLOAD weakMulAdd(Z61 a, Z61 b, u64 c, const u32 a_m61_count, const u32 b_
   }
 }
 Z61 OVERLOAD weakMulAdd(Z61 a, Z61 b, u128 c, const u32 a_m61_count, const u32 b_m61_count) {  // Max c value assumed to be 2*M61^2+epsilon
-  u128 ab = mad64(a, b, c);                             // Max value is ((a_m61_count - 1) * (b_m61_count - 1) + 2) * M61^2 + epsilon
+  u128 ab = (a_m61_count + b_m61_count <= 9) ? mad64s(a, b, c) : mad64(a, b, c);  // Max value is ((a_m61_count - 1) * (b_m61_count - 1) + 2) * M61^2 + epsilon
   if ((a_m61_count - 1) * (b_m61_count - 1) + 2 <= 6) {
     return weakModM61(ab, 125);                         // Max value is ((a_m61_count - 1) * (b_m61_count - 1) + 3) * M61 + epsilon
   } else {
@@ -1250,11 +1542,26 @@ GF61 OVERLOAD csqa(GF61 a, GF61 c) { return csqa(a, c, 2); }
 
 // Complex mul
 #if 1
-GF61 OVERLOAD cmul(GF61 a, GF61 b) {
-  u128 k1 = mul64(b.x, a.x + a.y);                            // max value is 2*M61^2+epsilon
-  Z61 k1k2 = weakMulAdd(a.x, b.y + neg(b.x, 2), k1, 2, 4);    // max value is 6*M61+epsilon
-  Z61 k1k3 = weakMulAdd(a.y, neg(b.y + b.x, 3), k1, 2, 4);    // max value is 6*M61+epsilon
+// cmul given b.x and b's two Karatsuba terms pre = (b.y + neg(b.x, 2), neg(b.y + b.x, 3)), which the GF61 twiddle tables store (see tabMul)
+GF61 OVERLOAD cmulPre(GF61 a, Z61 bx, GF61 pre) {
+  u128 k1 = mul64s(bx, a.x + a.y);                            // max value is 2*M61^2+epsilon
+  Z61 k1k2 = weakMulAdd(a.x, pre.x, k1, 2, 4);                // max value is 6*M61+epsilon
+  Z61 k1k3 = weakMulAdd(a.y, pre.y, k1, 2, 4);                // max value is 6*M61+epsilon
   return U2(modM61(k1k3), modM61(k1k2));
+}
+GF61 OVERLOAD cmul(GF61 a, GF61 b) { return cmulPre(a, b.x, U2(b.y + neg(b.x, 2), neg(b.y + b.x, 3))); }
+// cmul by a twiddle b (0 <= b.x, b.y < M61) given B4.x = 4 b.x and K4 = 4 times b's two Karatsuba terms reduced, (4 ((b.y - b.x) mod M61),
+// 4 ((-b.x - b.y) mod M61)), which the GF61 twiddle tables store (see scaledKaratsubaGF61 in TrigBufCache.cpp).  With a doubled, each sum of products
+// is 8 times the true value, so its 2^61 split falls on the 64-bit word boundary:  value = hi64 * 2^61 + lo64 / 8 == hi64 + (lo64 >> 3), which costs
+// less than the shifts, masks and adds of a weakModM61.  Bounds for a.x, a.y <= M61+7 (any modM61 output):  2 a.x + 4 K < 2^64, so mul64s is exact
+// for both K products; 2 (a.x + a.y) can pass 2^63, but its high word is then 2^31 with a low word <= 24, so mul64s's middle sum still fits (the high
+// word of 4 b.x is below 2^31); each sum is below 8 * (3 M61 + 42) * M61 < 2^127; the fold is below 2^63 + 2^61, and modM61 of it is 0..M61+7, as
+// cmul's result.
+Z61 OVERLOAD fold8(u128 p) { return u128_hi64(p) + (u128_lo64(p) >> 3); }
+GF61 OVERLOAD cmulScaled(GF61 a, GF61 B4, GF61 K4) {
+  Z61 x2 = a.x + a.x, y2 = a.y + a.y;
+  u128 k1 = mul64s(x2 + y2, B4.x);
+  return U2(modM61(fold8(add(mul64s(y2, K4.y), k1))), modM61(fold8(add(mul64s(x2, K4.x), k1))));
 }
 #else
 GF61 OVERLOAD cmul(GF61 a, GF61 b) {
@@ -1265,6 +1572,195 @@ GF61 OVERLOAD cmul(GF61 a, GF61 b) {
   return U2(add(u128_lo64(r) & M61, u128_shrlo64(r, 61)), add(u128_lo64(i) & M61, u128_shrlo64(i, 61)));
 }
 #endif
+
+// Same arithmetic as cmul, with immutable b.y+2M-b.x and3M-b.y-b.x supplied.
+GF61 pfaCmulPre61(GF61 a, GF61 b, GF61 d) {
+  u128 k1=mul64(b.x,a.x+a.y);
+  Z61 im=weakMulAdd(a.x,d.x,k1,2,4),re=weakMulAdd(a.y,d.y,k1,2,4);
+  return U2(modM61(re),modM61(im));
+}
+
+// Pre-scaled canonical twiddle terms. P=8*T, so T mod (2^61-1)
+// equals hi64(P)+(lo64(P)>>3). Unlike weakModM61 no 61-bit funnel is needed.
+#ifndef SCALE61_MUL
+#define SCALE61_MUL 0
+#endif
+#if SCALE61_MUL == 2
+#error "Pre-scale eight requires full-range multiplication; bounded mode is invalid here"
+#endif
+u128 scale61Mul(u64 a,u64 b) {
+#if SCALE61_MUL == 2
+  // Calls here have a+b<2^64, except the shared product at a>=2^63.
+  // Then a_hi=2^31 and a_lo<=24; b_hi<=2^31-1 and b_lo<=2^32-4,
+  // so a_hi*b_lo+a_lo*b_hi+hi32(a_lo*b_lo) still fits in 64 bits.
+  u32 al=(u32)a,ah=(u32)(a>>32),bl=(u32)b,bh=(u32)(b>>32);
+  u64 ll=(u64)al*bl,mid=(u64)ah*bl+((u64)al*bh+(ll>>32));
+  return make_u128((u64)ah*bh+(mid>>32),(mid<<32)|(u32)ll);
+#else
+  return mul64(a,b);
+#endif
+}
+u128 scale61Mad(u64 a,u64 b,u128 c) {
+#if SCALE61_MUL == 0
+  return mad64(a,b,c);
+#else
+  return add(scale61Mul(a,b),c);
+#endif
+}
+#ifndef SCALE61_FOLD
+#define SCALE61_FOLD 0
+#endif
+// P is a multiple of eight and less than 2^127. The 64-bit fold cannot
+// overflow. Use local PTX temporaries so outputs never clobber live inputs.
+u64 scale61Fold(u128 p) {
+#if SCALE61_FOLD == 1 && HAS_PTX >= 320
+  uint2 l=as_uint2(u128_lo64(p)),h=as_uint2(u128_hi64(p)),r;
+  __asm("{.reg .u32 f0,f1,r0,r1;\n\t"
+        "shf.r.clamp.b32 f0,%2,%3,3;\n\t"
+        "shr.b32 f1,%3,3;\n\t"
+        "add.cc.u32 r0,f0,%4;\n\t"
+        "addc.u32 r1,f1,%5;\n\t"
+        "mov.b32 %0,r0; mov.b32 %1,r1;}"
+        : "=r"(r.x),"=r"(r.y) : "r"(l.x),"r"(l.y),"r"(h.x),"r"(h.y));
+  return as_ulong(r);
+#else
+  return u128_hi64(p)+(u128_lo64(p)>>3);
+#endif
+}
+u64 scale61Reduce(u128 p) {
+#if LEA61_ON && (FOLD61_LEA&8)
+  return lea61(scale61Fold(p));
+#elif SCALE61_FOLD == 2 && HAS_PTX >= 320
+  uint2 l=as_uint2(u128_lo64(p)),h=as_uint2(u128_hi64(p)),r;
+  __asm("{.reg .u32 f0,f1,r0,r1,top;\n\t"
+        "shf.r.clamp.b32 f0,%2,%3,3;\n\t"
+        "shr.b32 f1,%3,3;\n\t"
+        "add.cc.u32 r0,f0,%4;\n\t"
+        "addc.u32 r1,f1,%5;\n\t"
+        "shr.b32 top,r1,29;\n\t"
+        "add.cc.u32 r0,r0,top;\n\t"
+        "madc.lo.u32 r1,top,3758096384,r1;\n\t"
+        "mov.b32 %0,r0; mov.b32 %1,r1;}"
+        : "=r"(r.x),"=r"(r.y) : "r"(l.x),"r"(l.y),"r"(h.x),"r"(h.y));
+  return as_ulong(r);
+#else
+  return modM61(scale61Fold(p));
+#endif
+}
+#if GF61_SPLIT
+// A = a0 + 2^31*a1, B = b0 + 2^30*b1. The radix product is one
+// in GF(2^61-1). Compute AB = u + 2^30 v directly with four IMADs:
+// u = a0*b0 + a1*b1, v = a0*b1 + 2*a1*b0. B is stored as 8B.
+// The shared complex term uses (x+y). With x,y <= 2^61+6, the
+// limb sums fit u32 and the accumulators fit 63 and 64 bits.
+// After a partial fold of v, the second product adds < 2^62 to u
+// and < 3*2^61 to v. Final u + fold(v) fits in 64 bits.
+GF61 split61Mad(u32 a0, u32 a1, u64 b8, GF61 accum) {
+  const u32 b0=(u32)(b8>>3)&0x3fffffff, b1=(u32)(b8>>33);
+  const u64 u=accum.x+(u64)a0*b0+(u64)a1*b1;
+  const u64 v=accum.y+(u64)a0*b1+(u64)a1*(b0+b0);
+  return U2(u,v);
+}
+u64 split61Red(GF61 uv) {
+#if GF61_SPLIT==2
+  return modM61(uv.x+((uv.y>>32)<<1)+((u64)(u32)uv.y<<30));
+#else
+  return modM61(uv.x+(uv.y>>31)+((uv.y&0x7fffffffu)<<30));
+#endif
+}
+GF61 split61Cmul(GF61 a,GF61 b,GF61 k) {
+  const u32 x0=(u32)a.x&0x7fffffff, y0=(u32)a.y&0x7fffffff;
+  const u32 x1=(u32)(a.x>>31), y1=(u32)(a.y>>31);
+#if GF61_SPLIT==2 || GF61_SPLIT==3
+  const u64 z=modM61(a.x+a.y);
+  GF61 common=split61Mad((u32)z&0x7fffffff,(u32)(z>>31),b.x,U2((u64)0,(u64)0));
+#else
+  GF61 common=split61Mad(x0+y0,x1+y1,b.x,U2((u64)0,(u64)0));
+  common.x+=common.y>>31;
+  common.y &= 0x7fffffffu;
+#endif
+  return U2(split61Red(split61Mad(y0,y1,k.y,common)),split61Red(split61Mad(x0,x1,k.x,common)));
+}
+#endif
+#if GF61_CROSS
+// Write A=x0+2^32*x1, B=y0+2^29*y1. The table holds 8B.
+// AB = (x0*y0 + x1*y1) + 2^29*(x0*y1 + 8*x1*y0) mod P.
+// Keep only the low 32 bits of the second sum. Every extra high
+// word adds directly to the first sum. The two products in a
+// complex output have A <= 2P+14 and A <= P+7 respectively.
+// Their diagonals sum to less than 5P+2^34. The final shifted
+// term is below P and all four high-word corrections fit in 35 bits.
+GF61 cross61Step(u64 a, u64 b8, GF61 s) {
+  const u32 al=lo32(a),ah=hi32(a),bl=lo32(b8),bh=hi32(b8);
+  const u64 diag=(u64)al*(bl>>3)+((u64)ah*bh+s.x);
+#if GF61_CROSS == 1
+  const u64 c=(u64)al*bh+(u32)s.y;
+  const u64 d=(u64)ah*bl+(u32)c;
+  return U2(diag+hi32(c)+hi32(d),(u64)(u32)d);
+#elif GF61_CROSS == 2
+  const u64 c=(u64)ah*bl+(u32)s.y;
+  const u64 d=(u64)al*bh+(u32)c;
+  return U2(diag+hi32(c)+hi32(d),(u64)(u32)d);
+#else
+  const u64 c=(u64)al*bh+(u32)s.y;
+  const u64 d=(u64)ah*bl+c;
+  return U2(diag+make_u64((u32)(d<c),hi32(d)),(u64)(u32)d);
+#endif
+}
+u64 cross61Finish(GF61 v) {
+  return modM61(v.x+(v.y<<29));
+}
+GF61 cross61Mul(GF61 a, GF61 b, GF61 k) {
+  const GF61 c=cross61Step(a.x+a.y,b.x,U2((u64)0,(u64)0));
+  return U2(cross61Finish(cross61Step(a.y,k.y,c)),cross61Finish(cross61Step(a.x,k.x,c)));
+}
+#endif
+#if UINT_MUL61==16 && CUDA_BACKEND && HAS_PTX>=1200
+#define UM61_ON 1
+// A=x+2^32 h, B=s+2^30 t.  AB=D+2^30 C mod 2^61-1,
+// D=x*s+h*2t and C=x*t+h*4s. p stores (4s,t). Both
+// products have native uint32 operands, even for a sum of two As.
+u64 umStep(u32 a,u32 b,u64 c) {
+  u64 r;
+  __asm("mad.wide.u32 %0,%1,%2,%3;":"=l"(r):"r"(a),"r"(b),"l"(c));
+  return r;
+}
+GF61 umProduct(u64 a,u64 p,GF61 r) {
+  const u32 x=lo32(a),h=hi32(a),v=lo32(p),t=hi32(p);
+  const u64 d=umStep(x,v>>2,umStep(h,t+t,r.x));
+  const u64 c=umStep(h,v,umStep(x,t,r.y));
+  return U2(d,c);
+}
+u64 umFinish(GF61 r,u32 one) {
+  const u32 low=lo32(r.y)&0x7fffffffu;
+  const u64 z=umStep(low,one<<30,r.x+(r.y>>31));
+  return modM61(z);
+}
+GF61 umCmul(GF61 a,u64 c,GF61 b) {
+  u32 one;
+  __asm("mov.u32 %0,%%nctaid.z;":"=r"(one));
+  const GF61 z=umProduct(a.x+a.y,c,U2((u64)0,(u64)0));
+  // Fold high(C) into D before either of the next products.
+  const GF61 w=U2(umStep(hi32(z.y),one+one,z.x),(u64)lo32(z.y));
+  return U2(umFinish(umProduct(a.y,b.y,w),one),umFinish(umProduct(a.x,b.x,w),one));
+}
+GF61 umTwiddle(GF61 a,GF61 b) {
+  const u64 s=b.y+M61-b.x,t=2*M61-b.x-b.y;
+  return umCmul(a,b.x<<2,U2(min(s,s-M61)<<2,min(t,t-M61)<<2));
+}
+#endif
+GF61 scale61Cmul(GF61 a,GF61 b4,GF61 k4) {
+#if GF61_CROSS
+  return cross61Mul(a,b4,k4);
+#elif GF61_SPLIT
+  return split61Cmul(a,b4,k4);
+#else
+  u64 x2=a.x,y2=a.y; // Twiddle terms are multiplied by 8 in the host table.
+  u128 shared=scale61Mul(x2+y2,b4.x);
+  return U2(scale61Reduce(scale61Mad(y2,k4.y,shared)),
+            scale61Reduce(scale61Mad(x2,k4.x,shared)));
+#endif
+}
 
 // Square a root of unity complex number (the second version may be faster if the compiler optimizes the u128 squaring).
 //GF61 OVERLOAD csqTrig(GF61 a) { Z61 two_ay = a.y + a.y; return U2(modM61(1 + weakMul(two_ay, neg(a.y, 2))), mul(a.x, two_ay)); }
@@ -1353,8 +1849,8 @@ GF61 OVERLOAD mul_9t16(GF61 a) { return cmul(a, U2(M61 - 22027337052962166ULL, M
 #define T16C1  22027337052962166ULL
 #define T16S1  1693317751237720973ULL
 GF61 OVERLOAD mul_t16q(GF61 a) {         // k1 = C1 * (ax + ay):  re = k1 + ay * (M61 - S1 - C1) is 0..1.28+,  im = k1 + ax * (S1 - C1) is 0..1.74+
-  u128 k1 = mul64(T16C1, a.x + a.y);
-  return U2(weakModM61(mad64(a.y, M61 - T16S1 - T16C1, k1), 125), weakModM61(mad64(a.x, T16S1 - T16C1, k1), 125));
+  u128 k1 = mul64s(T16C1, a.x + a.y);                  // mul64s/mad64s:  a.x + a.y and the constants are far below 2^64
+  return U2(weakModM61(mad64s(a.y, M61 - T16S1 - T16C1, k1), 125), weakModM61(mad64s(a.x, T16S1 - T16C1, k1), 125));
 }
 
 // Return a+b and a-b
@@ -1390,12 +1886,19 @@ GF61 OVERLOAD foo(GF61 a) { return foo2(a, a); }
 
 Z61 OVERLOAD addq(Z61 a, Z61 b) { return a + b; }
 Z61 OVERLOAD subq(Z61 a, Z61 b) { return a - b; }
+Z61 OVERLOAD addsubq(Z61 a, Z61 b, u32 lowMe, u32 halfWG) { if (lowMe < halfWG) return addq(a, b); else return subq(a, b); }
 GF61 OVERLOAD addq(GF61 a, GF61 b) { return a + b; }
 GF61 OVERLOAD subq(GF61 a, GF61 b) { return a - b; }
+GF61 OVERLOAD addsubq(GF61 a, GF61 b, u32 lowMe, u32 halfWG) { if (lowMe < halfWG) return addq(a, b); else return subq(a, b); }
 GF61 OVERLOAD addiq(GF61 a, GF61 b) { return U2(a.x - b.y, a.y + b.x); }
 GF61 OVERLOAD subiq(GF61 a, GF61 b) { return U2(a.x + b.y, a.y - b.x); }
 
 void OVERLOAD X2q(GF61 *a, GF61 *b) { GF61 t = *a; *a = t + *b; *b = t - *b; }
+// X2q, then modM61q of both outputs with the same m61_count:  the count is added to a once, before the sum and the difference
+#ifndef BIAS61
+#define BIAS61 0
+#endif
+void OVERLOAD X2q_modM61q(GF61 *a, GF61 *b, const u32 m61_count) { Z61 const k = m61_count * M61; GF61 t = U2(a->x + k, a->y + k); *a = modM61(t + *b); *b = modM61(t - *b); }
 void OVERLOAD X2qp(GF61 *a, GF61 *b) { GF61 t = *a; *a = t + *b; *b = t + neg(*b, 2); }   // X2q with the difference + 2 M61, positive for future multiplies
 void OVERLOAD X2qt4(GF61 *a, GF61 *b) { Z61 by = b->y; b->y = a->y - b->x; a->y = a->y + b->x; b->x = a->x + by; a->x = a->x - by; }
 void OVERLOAD X2qconjb(GF61 *a, GF61 *b) { GF61 t = *a; a->x += b->x; a->y -= b->y; b->x = t.x - b->x; b->y = t.y + b->y; }

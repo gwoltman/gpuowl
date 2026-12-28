@@ -206,9 +206,16 @@ KernelCompiler::KernelCompiler(const Args& args, const Context* context, const s
   }
 #endif
   baseArgs = "-cl-finite-math-only -cl-std=" + clStd + ' ' + clArgs;
-  // Rusticl is detected, other drivers with the same limitation can be handled with -use NO_INT128=1
+  // Intel's OpenCL compiler can crash on the optional 128-bit integer path.
+  // Select the existing 64-bit arithmetic implementation before compiling it.
+  // CUDA's C++ long long is 64-bit and must keep its original literal handling.
+  bool intelOpenCL = false;
+#ifndef CUDA_BACKEND
+  u32 vendor = 0;
+  intelOpenCL = clGetDeviceInfo(deviceId, CL_DEVICE_VENDOR_ID, sizeof(vendor), &vendor, nullptr) == CL_SUCCESS && vendor == 0x8086;
+#endif
   bool const askedNoInt128 = clArgs.find("-DNO_INT128=1") != string::npos;
-  bool const noInt128 = askedNoInt128 || isRusticl(deviceId);
+  bool const noInt128 = askedNoInt128 || isRusticl(deviceId) || intelOpenCL;
   if (noInt128) { baseArgs = narrowLongLongLiterals(baseArgs) + (askedNoInt128 ? "" : " -DNO_INT128=1"); }
 
   string const hw = getDriverVersion(deviceId) + ':' + getDeviceName(deviceId);

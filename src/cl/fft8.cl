@@ -131,7 +131,73 @@ void OVERLOAD fft8(GF31 *u) {
 
 #if NTT_GF61
 
+
+#if (DOING_WIDTH && (QROT61 & 1)) || (DOING_HEIGHT && (QROT61 & 2))
+// For |s| <= 2P+14, write s = l + 2^31 h with 0<=l<2^31.
+// Since 2^61 = 1 (mod P), 2^30*s is congruent to 2^30*l+h.
+// Negative h is intentional. Carry it to the next biased butterfly.
+// The result as a signed integer is in [-2^31-1,P+2^30+2],
+// so the three existing biases 3P, 5P, 4P remain sufficient.
+Z61 qrot61(Z61 s) {
+  const u32 lo=lo32(s)&0x7fffffffu;
+#if QROT61 & 16
+  const u64 high=(s+3*M61)>>31;
+  const u32 low=lo32(s+3*M61)&0x7fffffffu;
+#else
+  const u64 high=(u64)(((i64)s)>>31);
+  const u32 low=lo;
+#endif
+#if HAS_PTX && (QROT61 & 4)
+  u64 v;
+  __asm("mad.wide.u32 %0,%1,1073741824,%2;" : "=l"(v): "r"(low),"l"(high));
+  return v;
+#elif QROT61 & 8
+  return ((u64)low * 1073741824u) + high;
+#else
+  return ((u64)low << 30) + high;
+#endif
+}
+GF61 qrot8(GF61 v) {
+  const Z61 a=v.y-v.x,b=(Z61)0-v.x-v.y;
+  return U2(qrot61(a),qrot61(b));
+}
+#define MULQ8(x) qrot8(x)
+#else
+#define MULQ8(x) mul_t8q(x,3)
+#endif
 void OVERLOAD fft4CoreSpecial1(GF61 *u) {         // Starts with u[0,1,2,3] in range of 0..2*M61+epsilon.
+#if (DOING_WIDTH && (DIF61 & 1)) || (DOING_HEIGHT && (DIF61 & 2))
+// All four input pairs are in 0..2P+14. Reduce just the two
+// even inputs, or the sum and difference from one branch. For
+// each complex component this removes a conditional subtraction.
+// All intermediates are unsigned, i.e. arithmetic mod 2^64 until
+// the final positive interval has been reached.
+#if DIF61 & 4
+  u[0]=modM61(u[0]); u[2]=modM61(u[2]);
+#endif
+  X2q(&u[0],&u[2]);
+  X2q_mul_t4(&u[1],&u[3]);
+#if DIF61 & 4
+  // 0..2,0..4,-1..1,-2..2 (plus small excesses).
+  const u32 b1=5,b2=4;
+#elif DIF61 & 8
+  // 0..4,0..1,-2..2,0..1
+  u[1]=modM61(u[1]); u[3]=modM61q(u[3],3);
+  const u32 b1=2,b2=4;
+#else
+  // 0..1,0..4,0..1,-2..2
+  u[0]=modM61(u[0]); u[2]=modM61q(u[2],3);
+  const u32 b1=5,b2=3;
+#endif
+  X2q(&u[0],&u[1]);
+  u[0]=modM61(u[0]); u[1]=modM61q(u[1],b1);
+#if DIF61 & 16
+  X2q(&u[2],&u[3]);
+  u[2]=modM61q(u[2],b2); u[3]=modM61q(u[3],b2);
+#else
+  X2q_modM61q(&u[2],&u[3],b2);
+#endif
+#else
   X2q(&u[0], &u[2]);                              // X2(u[0], u[2]);  No reductions mod M61.  u[0,2] range is 0..4+, -2-..2+
   X2q_mul_t4(&u[1], &u[3]);                       // X2(u[1], u[3]);  u[3] = mul_t4(u[3]);    u[1,3] range is 0..4+, -2-..2+
   u[1] = optsubqu(u[1], 2, 2);                    // Partially reduce.  If u[1] > 2*M61, sub 2*M61.  u[1] now has range 0..2+
@@ -142,21 +208,34 @@ void OVERLOAD fft4CoreSpecial1(GF61 *u) {         // Starts with u[0,1,2,3] in r
   u[1] = modM61q(u[1], 3);
   u[2] = modM61q(u[2], 5);
   u[3] = modM61q(u[3], 3);
+#endif
 }
 
+#if BIAS61
 void OVERLOAD fft4CoreSpecial2(GF61 *u) {         // Bottom half of an fft8.  Starts with u[0,1,2,3] in range of -1*M61-epsilon..1*M61+epsilon
   X2q(&u[0], &u[2]);                              // X2(u[0], u[2]);  No reductions mod M61.  u[0,2] range is -2-..2+, -2-..2+
-  u[1] = mul_t8q(u[1], 3);                        // Perform delayed mul_t8.  u[1] range is 0..1+
-  u[3] = mul_t8q(u[3], 3);                        // Perform delayed mul_t8.  u[3] range is 0..1+
+  u[1] = MULQ8(u[1]);                        // Perform delayed mul_t8.  u[1] range is 0..1+
+  u[3] = MULQ8(u[3]);                        // Perform delayed mul_t8.  u[3] range is 0..1+
   X2q_mul_t4(&u[1], &u[3]);                       // X2(u[1], u[3]);  u[3] = mul_t4(u[3]);    u[1,3] range is 0..2+, -1-..1+
   X2q(&u[0], &u[1]);                              // X2(u[0], u[1]);  u[0,1] range is -2-..4+, -4-..2+
-  X2q(&u[2], &u[3]);                              // X2(u[2], u[3]);  u[2,3] range is -3-..3+, -3-..3+
+  X2q_modM61q(&u[2], &u[3], 4);                   // X2(u[2], u[3]);  u[2,3] range is -3-..3+, -3-..3+ before the mods
   u[0] = modM61q(u[0], 3);
   u[1] = modM61q(u[1], 5);
-  u[2] = modM61q(u[2], 4);
-  u[3] = modM61q(u[3], 4);
 }
+#else
+void OVERLOAD fft4CoreSpecial2(GF61 *u) {         // Bottom half of an fft8.  Starts with u[0,1,2,3] in range of -1*M61-epsilon..1*M61+epsilon
+  X2q(&u[0], &u[2]);                              // X2(u[0], u[2]);  No reductions mod M61.  u[0,2] range is -2-..2+, -2-..2+
+  u[1] = MULQ8(u[1]);                        // Perform delayed mul_t8.  u[1] range is 0..1+
+  u[3] = MULQ8(u[3]);                        // Perform delayed mul_t8.  u[3] range is 0..1+
+  X2q_mul_t4(&u[1], &u[3]);                       // X2(u[1], u[3]);  u[3] = mul_t4(u[3]);    u[1,3] range is 0..2+, -1-..1+
+  X2q(&u[0], &u[1]);                              // X2(u[0], u[1]);  u[0,1] range is -2-..4+, -4-..2+
+  X2q_modM61q(&u[2], &u[3], 4);                   // X2(u[2], u[3]);  u[2,3] range is -3-..3+, -3-..3+ before the mods
+  u[0] = modM61q(u[0], 3);
+  u[1] = modM61q(u[1], 5);
+}
+#endif
 
+#undef MULQ8
 void OVERLOAD fft8Core(GF61 *u) {                 // Starts with all u[i] values in range of 0..M61+epsilon (shorthand notation is 0..1+)
   X2q(&u[0], &u[4]);                              // X2(u[0], u[4]);  No reductions mod M61.  u[0,4] range is 0..2+, -1-..1+
   X2q(&u[1], &u[5]);                              // X2(u[1], u[5]);  Delay mul_t8 on u[5].   u[1,5] range is 0..2+, -1-..1+
@@ -362,6 +441,7 @@ void OVERLOAD fft8_16a(GF61 *u) {
   SWAP(u[1], u[4]);
   SWAP(u[3], u[6]);
 }
+#if BIAS61
 void OVERLOAD fft8_16b(GF61 *u) {
   // shufl_and_fft2 performed "quick" subtracts, u[0-7] are in range -1-..1+
   X2qt4(&u[0], &u[4]);            // -2..2+
@@ -391,14 +471,15 @@ void OVERLOAD fft8_16b(GF61 *u) {
   X2q(&u[0], &u[2]);                           // u[0] = 0..2+, u[2] = -1-..1+
   X2q(&u[1], &u[3]);                           // u[1] = s = 0..2.56+, 0..3.48+; u[3] = d = -1.28-..1.28+, -1.74-..1.74+
   GF61 s = u[1], d = u[3];
-  u[1] = U2(u[0].x - d.x, u[0].y - s.y);       // -1.28-..3.28+, -3.48-..2+
-  u[0] = U2(u[0].x + d.x, u[0].y + s.y);       // -1.28-..3.28+, 0..5.48+
-  u[3] = U2(u[2].x + d.y, u[2].y - s.x);       // -2.74-..2.74+, -3.56-..1+
-  u[2] = U2(u[2].x - d.y, u[2].y + s.x);       // -2.74-..2.74+, -1-..3.56+
-  u[0] = modM61q(u[0], 2, 0);
-  u[1] = modM61q(u[1], 2, 4);
-  u[2] = modM61q(u[2], 3, 2);
-  u[3] = modM61q(u[3], 3, 4);
+  Z61 x01 = u[0].x + 2 * M61, x23 = u[2].x + 3 * M61;   // The counts u[0], u[1] (and u[2], u[3]) share, added once
+  u[1] = U2(x01 - d.x, u[0].y - s.y);          // -1.28-..3.28+ (+2), -3.48-..2+
+  u[0] = U2(x01 + d.x, u[0].y + s.y);          // -1.28-..3.28+ (+2), 0..5.48+
+  u[3] = U2(x23 + d.y, u[2].y - s.x);          // -2.74-..2.74+ (+3), -3.56-..1+
+  u[2] = U2(x23 - d.y, u[2].y + s.x);          // -2.74-..2.74+ (+3), -1-..3.56+
+  u[0] = modM61q(u[0], 0, 0);
+  u[1] = modM61q(u[1], 0, 4);
+  u[2] = modM61q(u[2], 0, 2);
+  u[3] = modM61q(u[3], 0, 4);
 
   // Second half: u5*w^3 = (-u5n.x, u5n.y) and u7*w^9 = -u7n make fft4's first stage u5 + u7 = (-s.x, d.y) and i*(u5 - u7) = (-s.y, -d.x),
   // s = u5n + u7n, d = u5n - u7n.
@@ -408,17 +489,80 @@ void OVERLOAD fft8_16b(GF61 *u) {
   X2q(&u[4], &u[6]);                           // u[4] = 0..2+, u[6] = -1-..1+
   X2q(&u[5], &u[7]);                           // u[5] = s = 0..2.56+, 0..3.48+; u[7] = d = -1.28-..1.28+, -1.74-..1.74+
   s = u[5]; d = u[7];
-  u[5] = U2(u[4].x + s.x, u[4].y - d.y);       // 0..4.56+, -1.74-..3.74+
-  u[4] = U2(u[4].x - s.x, u[4].y + d.y);       // -2.56-..2+, -1.74-..3.74+
-  u[7] = U2(u[6].x + s.y, u[6].y + d.x);       // -1-..4.48+, -2.28-..2.28+
-  u[6] = U2(u[6].x - s.y, u[6].y - d.x);       // -4.48-..1+, -2.28-..2.28+
-  u[4] = modM61q(u[4], 3, 2);
-  u[5] = modM61q(u[5], 0, 2);
-  u[6] = modM61q(u[6], 5, 3);
-  u[7] = modM61q(u[7], 2, 3);
+  Z61 y45 = u[4].y + 2 * M61, y67 = u[6].y + 3 * M61;   // The counts u[4], u[5] (and u[6], u[7]) share, added once
+  u[5] = U2(u[4].x + s.x, y45 - d.y);          // 0..4.56+, -1.74-..3.74+ (+2)
+  u[4] = U2(u[4].x - s.x, y45 + d.y);          // -2.56-..2+, -1.74-..3.74+ (+2)
+  u[7] = U2(u[6].x + s.y, y67 + d.x);          // -1-..4.48+, -2.28-..2.28+ (+3)
+  u[6] = U2(u[6].x - s.y, y67 - d.x);          // -4.48-..1+, -2.28-..2.28+ (+3)
+  u[4] = modM61q(u[4], 3, 0);
+  u[5] = modM61q(u[5], 0, 0);
+  u[6] = modM61q(u[6], 5, 0);
+  u[7] = modM61q(u[7], 2, 0);
 
   SWAP(u[1], u[4]);
   SWAP(u[3], u[6]);
 }
+#else
+void OVERLOAD fft8_16b(GF61 *u) {
+  // shufl_and_fft2 performed "quick" subtracts, u[0-7] are in range -1-..1+
+  X2qt4(&u[0], &u[4]);            // -2..2+
+  X2qt4(&u[1], &u[5]);
+  X2qt4(&u[2], &u[6]);
+  X2qt4(&u[3], &u[7]);
+
+  // Must normalize values.  Some mul_t8s can help with that (only half of the complex number needs normalizing before mul_t8).
+  u[0] = modM61q(u[0], 3);
+  u[1] = modM61q(u[1], 3);
+  u[2].x = lessneg(u[2].x, 2);                 // u[2] now 0-..2+, -2..2+
+  u[3] = modM61q(u[3], 3);
+  u[4] = modM61q(u[4], 3);
+  u[5] = modM61q(u[5], 3);
+  u[6].y = lessneg(u[6].y, 2);                 // u[6] now -2-..2+, 0-..2+
+  u[7] = modM61q(u[7], 3);
+
+  // The 16th-root twiddles are all quick mul_t16q's (w = (C1, S1)), with the signs they leave folded into the fft4s:  w^3 = (S1, C1) times
+  // a has re = -(w * (a.y, a.x)).x and im = (w * (a.y, a.x)).y, so u[3] and u[5] hold w^3 products with negated re;  w^9 = -w, so u[7]
+  // holds the negated w^9 product.  Each fft4's first stage is an X2q of the twiddled pair, then the second stage pairs components.
+
+  // First half: u1*w and u3*w^3 = (-u3n.x, u3n.y) make fft4's first stage u1 + u3 = (d.x, s.y) and i*(u1 - u3) = (-d.y, s.x),
+  // s = u1n + u3n, d = u1n - u3n.
+  u[1] = mul_t16q(u[1]);                       // u[1] = 0..1.28+, 0..1.74+ (no final modM61)
+  u[2] = mul_t8q(u[2], 5);                     // Perform mul_t8 (count of 5 based on u[2].y - u[2].x range of -4-..2+, -(u[2].x + u[2].y) range of -4-..2+
+  u[3] = mul_t16q(U2(u[3].y, u[3].x));         // u[3] = 0..1.28+, 0..1.74+, the w^3 product with re negated
+  X2q(&u[0], &u[2]);                           // u[0] = 0..2+, u[2] = -1-..1+
+  X2q(&u[1], &u[3]);                           // u[1] = s = 0..2.56+, 0..3.48+; u[3] = d = -1.28-..1.28+, -1.74-..1.74+
+  GF61 s = u[1], d = u[3];
+  Z61 x01 = u[0].x + 2 * M61, x23 = u[2].x + 3 * M61;   // The counts u[0], u[1] (and u[2], u[3]) share, added once
+  u[1] = U2(x01 - d.x, u[0].y - s.y);          // -1.28-..3.28+ (+2), -3.48-..2+
+  u[0] = U2(x01 + d.x, u[0].y + s.y);          // -1.28-..3.28+ (+2), 0..5.48+
+  u[3] = U2(x23 + d.y, u[2].y - s.x);          // -2.74-..2.74+ (+3), -3.56-..1+
+  u[2] = U2(x23 - d.y, u[2].y + s.x);          // -2.74-..2.74+ (+3), -1-..3.56+
+  u[0] = modM61q(u[0], 0, 0);
+  u[1] = modM61q(u[1], 0, 4);
+  u[2] = modM61q(u[2], 0, 2);
+  u[3] = modM61q(u[3], 0, 4);
+
+  // Second half: u5*w^3 = (-u5n.x, u5n.y) and u7*w^9 = -u7n make fft4's first stage u5 + u7 = (-s.x, d.y) and i*(u5 - u7) = (-s.y, -d.x),
+  // s = u5n + u7n, d = u5n - u7n.
+  u[5] = mul_t16q(U2(u[5].y, u[5].x));         // u[5] = 0..1.28+, 0..1.74+, the w^3 product with re negated
+  u[6] = mul_3t8q(u[6], 3);                    // Perform mul_3t8 (count of 3 based on u[6].y - u[6].x range of -2-..4+, u[6].y + u[6].x range of -2-..4+
+  u[7] = mul_t16q(u[7]);                       // u[7] = 0..1.28+, 0..1.74+, the w^9 product negated
+  X2q(&u[4], &u[6]);                           // u[4] = 0..2+, u[6] = -1-..1+
+  X2q(&u[5], &u[7]);                           // u[5] = s = 0..2.56+, 0..3.48+; u[7] = d = -1.28-..1.28+, -1.74-..1.74+
+  s = u[5]; d = u[7];
+  Z61 y45 = u[4].y + 2 * M61, y67 = u[6].y + 3 * M61;   // The counts u[4], u[5] (and u[6], u[7]) share, added once
+  u[5] = U2(u[4].x + s.x, y45 - d.y);          // 0..4.56+, -1.74-..3.74+ (+2)
+  u[4] = U2(u[4].x - s.x, y45 + d.y);          // -2.56-..2+, -1.74-..3.74+ (+2)
+  u[7] = U2(u[6].x + s.y, y67 + d.x);          // -1-..4.48+, -2.28-..2.28+ (+3)
+  u[6] = U2(u[6].x - s.y, y67 - d.x);          // -4.48-..1+, -2.28-..2.28+ (+3)
+  u[4] = modM61q(u[4], 3, 0);
+  u[5] = modM61q(u[5], 0, 0);
+  u[6] = modM61q(u[6], 5, 0);
+  u[7] = modM61q(u[7], 2, 0);
+
+  SWAP(u[1], u[4]);
+  SWAP(u[3], u[6]);
+}
+#endif
 
 #endif

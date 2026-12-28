@@ -68,7 +68,7 @@ u64 pfaRootOfUnity(u32 q, u32 R);
 // The width table is the combo table only when TrigBufCache::smallTrig shares it: W == H and nW == nH (not so with 256RADIX8 on one side)
 #define SMALLTRIG_FP64_SIZE(W,M,H,nW,nH)        ((W) != (H) || (nW) != (nH) || (H) == 0 ? (W) * 5 : SMALLTRIGCOMBO_FP64_SIZE(W,M,H,nH)) // See genSmallTrigFP64
 #define SMALLTRIGCOMBO_FP64_SIZE(W,M,H,nH)      ((H) * 5 + ((W) * (M) / 2 + 1) * 2 * (H) / (nH))                          // See genSmallTrigComboFP64
-#define MIDDLETRIG_FP64_SIZE(W,M,H)             ((M) & ((M) - 1) ? (H) * ((M) - 1) + (W) + (H) : (H) + (W) + (H))  // Larger for a PFA hybrid                                                     // See genMiddleTrigFP64
+#define MIDDLETRIG_FP64_SIZE(W,M,H)             ((H) + (W) + (H) + ((M) > 2 ? ((M) - 2) * ((W) + (H)) : 0))  // Also holds a PFA hybrid's table                                               // See genMiddleTrigFP64
 
 // Compute the size of the largest possible trig buffer given width, middle, height (in number of float2 values)
 #define SMALLTRIG_FP32_SIZE(W,M,H,nW,nH)        ((W) != (H) || (nW) != (nH) || (H) == 0 ? (W) * 5 : SMALLTRIGCOMBO_FP32_SIZE(W,M,H,nH)) // See genSmallTrigFP32
@@ -76,14 +76,18 @@ u64 pfaRootOfUnity(u32 q, u32 R);
 #define MIDDLETRIG_FP32_SIZE(W,M,H)             ((M) & ((M) - 1) ? (H) * ((M) - 1) + (W) + (H) : (H) + (W) + (H))  // Larger for a PFA hybrid                                                     // See genMiddleTrigFP32
 
 // Compute the size of the largest possible trig buffer given width, middle, height (in number of uint2 values)
-#define SMALLTRIG_GF31_SIZE(W,M,H,nW,nH)        ((W) != (H) || (nW) != (nH) || (H) == 0 ? (W) : SMALLTRIGCOMBO_GF31_SIZE(W,M,H,nH))     // See genSmallTrigGF31
-#define SMALLTRIGCOMBO_GF31_SIZE(W,M,H,nH)      ((H) + ((W) * (M) / 2 + ((M) / (((M) & (~(M) + 1)) + ((M) == 0)))) * 2 * (H) / (nH))                            // See genSmallTrigComboGF31
-#define MIDDLETRIG_GF31_SIZE(W,M,H)             ((H) * ((M) - 1) + (W) + (H))                                           // See genMiddleTrigGF31
+// perf5's generic scaled tables precede our optional 512-point tables.
+#define SMALLTRIG_GF31_BASE(W,M,H,nW,nH) ((W) != (H) || (nW) != (nH) || (H) == 0 ? (W)*2 : SMALLTRIGCOMBO_GF31_BASE(W,M,H,nH))
+#define SMALLTRIGCOMBO_GF31_BASE(W,M,H,nH) ((H)*2 + ((W)*(M)/2 + ((M)/(((M)&(~(M)+1))+((M)==0))))*2*(H)/(nH))
+#define SMALLTRIG_GF31_SIZE(W,M,H,nW,nH) (SMALLTRIG_GF31_BASE(W,M,H,nW,nH) + ((W)==512 ? 2048 : 0))
+#define SMALLTRIGCOMBO_GF31_SIZE(W,M,H,nH) (SMALLTRIGCOMBO_GF31_BASE(W,M,H,nH) + ((H)==512 ? 2048 : 0))
+#define MIDDLETRIG_GF31_BASE(W,M,H) ((M)&((M)-1) ? (H)*((M)-1)+(W)+(H) : 2*((H)*((M)-1)+(W))+(H))
+#define MIDDLETRIG_GF31_SIZE(W,M,H) (MIDDLETRIG_GF31_BASE(W,M,H) + (((W)==512 && ((M)==7 || (M)==6) && (H)==512) ? 5*(W)*(H)*((M)==6?2:1)/2+((M)==6?4*(W)*(H)+(H):0) : 0))
 
 // Compute the size of the largest possible trig buffer given width, middle, height (in number of ulong2 values)
-#define SMALLTRIG_GF61_SIZE(W,M,H,nW,nH)        ((W) != (H) || (nW) != (nH) || (H) == 0 ? (W) : SMALLTRIGCOMBO_GF61_SIZE(W,M,H,nH))     // See genSmallTrigGF61
-#define SMALLTRIGCOMBO_GF61_SIZE(W,M,H,nH)      ((H) + ((W) * (M) / 2 + ((M) / (((M) & (~(M) + 1)) + ((M) == 0)))) * 2 * (H) / (nH))                            // See genSmallTrigComboGF61
-#define MIDDLETRIG_GF61_SIZE(W,M,H)             ((H) * ((M) - 1) + (W) + (H))                                           // See genMiddleTrigGF61
+#define SMALLTRIG_GF61_SIZE(W,M,H,nW,nH)        ((W) != (H) || (nW) != (nH) || (H) == 0 ? (W) * 3 : SMALLTRIGCOMBO_GF61_SIZE(W,M,H,nH))     // See genSmallTrigGF61
+#define SMALLTRIGCOMBO_GF61_SIZE(W,M,H,nH)      ((H) * 3 + ((W) * (M) / 2 + ((M) / (((M) & (~(M) + 1)) + ((M) == 0)))) * 2 * (H) / (nH))                            // See genSmallTrigComboGF61
+#define MIDDLETRIG_GF61_SIZE(W,M,H)             ((M) & ((M) - 1) ? (H) * ((M) - 1) + (W) + (H) : 3 * ((H) * ((M) - 1) + (W)) + (H))  // See genMiddleTrigGF61
 
 // Convert above sizes to distances (in units of double2)
 #define SMALLTRIG_FP64_DIST(W,M,H,nW,nH)        SMALLTRIG_FP64_SIZE(W,M,H,nW,nH)

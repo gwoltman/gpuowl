@@ -511,11 +511,12 @@ void finish(cl_queue q) { CHECK1(clFinish(q)); }
 EventHolder run(cl_queue queue, cl_kernel kernel,
                 size_t groupSizeX, size_t workSizeX, size_t workSizeY,
                 vector<cl_event>&& waits,
-                const string &name, bool genEvent) {
+                const string &name, bool genEvent, size_t offsetX) {
   cl_event event{};
   size_t workSizes[2] = {workSizeX, workSizeY};
   size_t groupSizes[2] = {groupSizeX, 1};
-  CHECK2(clEnqueueNDRangeKernel(queue, kernel, workSizeY == 1 ? 1 : 2, nullptr, workSizes, groupSizes,
+  size_t offsets[2] = {offsetX, 0};
+  CHECK2(clEnqueueNDRangeKernel(queue, kernel, workSizeY == 1 ? 1 : 2, offsetX ? offsets : nullptr, workSizes, groupSizes,
                                 u32(waits.size()), waits.empty() ? 0 : waits.data(), genEvent ? &event : nullptr),
          name.c_str());
   return genEvent ? EventHolder{event} : EventHolder{};
@@ -653,6 +654,6 @@ bool clIsGraphSupported(cl_device_id) { return 0; }
 int clGraphBeginRecording(cl_command_queue) { return CL_INVALID_VALUE; }
 int clGraphEndRecording(cl_command_queue, cl_graph*) { return CL_INVALID_VALUE; }
 int clGraphLaunch(cl_graph) { return CL_INVALID_VALUE; }
-int clGraphRepeat(cl_graph, unsigned, cl_graph*) { return CL_INVALID_VALUE; }
+int clGraphRepeat(cl_graph, unsigned, int, int, cl_graph*) { return CL_INVALID_VALUE; }
 int clReleaseGraph(cl_graph) { return CL_INVALID_VALUE; }
 #endif

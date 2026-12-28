@@ -118,7 +118,7 @@ void flush( cl_queue q);
 void finish(cl_queue q);
 
 EventHolder run(cl_queue queue, cl_kernel kernel, size_t groupSizeX, size_t workSizeX, size_t workSizeY,
-                vector<cl_event>&& waits, const string &name, bool genEvent);
+                vector<cl_event>&& waits, const string &name, bool genEvent, size_t offsetX = 0);
 
 EventHolder read(cl_queue queue, vector<cl_event>&& waits,
                  bool blocking, cl_mem buf, size_t size, void *data, bool genEvent);
@@ -183,16 +183,19 @@ AmdSimdLimits amdSimdLimits(cl_device_id id);
 #ifdef CUDA_BACKEND
 // Set L1 cache configuration - 4 possibilities
 void cudaSetL1Config(int x);
+bool cudaHasNttCompileModes();
 
 // Set L2 cache persistence for multiple read-only buffers on the given stream.
 // Computes the address span covering all buffers and sets a single access policy window.
 // Buffers that are nullptr or zero-size are skipped.
-void cudaSetL2Persistent(cl_command_queue q, const std::vector<cl_mem>& buffers);
+void cudaSetL2Persistent(cl_command_queue q, const std::vector<cl_mem>& buffers, int ratio, int base);
 
 // Reserve a fraction (0-100%) of the device's max persisting L2 cache size for the current context.
 // Without this call the driver uses its own (usually small) default, which limits how much of an
 // access-policy window's "persisting" hint actually takes effect.
 void cudaSetL2PersistLimit(int pct);
+// Clear persistence left by the preceding tuning candidate, before its warmup.
+void cudaResetL2ForTune();
 
 // Limit the registers of one kernel of a built program: maxRegs > 0 is a maximum register count, otherwise minBlocks > 0 is the
 // launch bounds minimum blocks per SM.  smemSpill lets ptxas spill registers to shared memory.  The program's module is rebuilt from

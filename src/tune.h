@@ -42,10 +42,12 @@ private:
   int tkOption = 0;
 
   float maxBpw(FFTConfig fft);
-#ifdef CUDA_BACKEND
-  TuneConfig tuneExecution(FFTConfig fft, int quick, const vector<KeyVal>& fftUses = {});
-#endif
+  TuneConfig tuneExecution(FFTConfig fft, int quick, const vector<KeyVal>& fftUses = {}, bool perEntry = false);
+  void tuneEntryExecution(int quick, const vector<FFTShape>& onlyShapes,
+                          u64 minExp = 0, u64 maxExp = UINT64_MAX / 2);
   float zForBpw(float bpw, FFTConfig fft, u32);
+  TuneEntry refineExecutionEntry(TuneEntry entry, int quick);
+  void refineCandidates(const vector<TuneEntry>& candidates, int quick, bool registers, bool execution);
 
   // Whether this device's register usage can be tuned: CUDA, and AMD where the runtime reports the kernels' VGPRs
   bool canTuneRegs();

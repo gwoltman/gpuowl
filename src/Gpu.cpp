@@ -90,7 +90,215 @@ float invWeightM132(u32 N, u64 E, u32 H, u32 line, u32 col, u32 rep) {
   return float(expm1(M_LN2 * - (double)(extra(N, E, kAt(H, line, col) + rep)) / N));
 }
 
-Weights genWeights(FFTConfig fft, u64 E, u32 W, u32 H, u32 nW, bool nvidiaGpu, bool nttTable) {
+// A carry thread processes several PFA pairs. Only its initial row and two modular
+// counters are variable; subsequent pairs use compile-time forward/backward steps.
+// The upstream packed layout has different mode numbers from our integer-only
+// NTT_WEIGHT_TABLE. Keep a separate key so saved type1 settings retain their meaning.
+static int hybridWeightTableMode(const Args& args, const FFTConfig& fft) {
+  const int mode = args.value("HYBRID_WEIGHT_TABLE", 0);
+  if (mode < 0 || mode > 3) throw "HYBRID_WEIGHT_TABLE expects 0, 1, 2 or 3";
+  return fft.isPfa() && (fft.shape.fft_type == FFT3261 || fft.shape.fft_type == FFT323161) ? mode : 0;
+}
+
+// A split weight table is private to carryFused.  Encode each option here
+// once so host and kernel always agree, including for MUL3, ROE and LL.
+
+// For j=x*B+b+L*r (mod R*L), r=(line-x*B-b)/L (mod R).
+// Split the CRT representative as X(x)+Y(line) so a whole logical
+// line shares a single row weight. One wrap removes a factor of two.
+struct PfaAxes {
+  u32 W,B,L,R,linv;
+  PfaAxes(u32 w,u32 h,u32 radix): W(w),B(h/radix),L(W*B),R(radix),linv(1) {
+    while (linv < R && u64(linv)*L%R!=1)++linv;
+    if (linv>=R)throw "PFA axes require coprime lengths";
+  }
+  u32 column(u32 x) const {return x*B+L*((R-x*B%R)*linv%R);}
+  u32 row(u32 g) const {return g%B+L*((g-g%B)%R*linv%R);}
+};
+struct H7Layout { int row = 0, crt = 0, weight = 0, axis = 0; };
+static H7Layout h7Layout(const Args& args, const FFTConfig& fft) {
+  const auto& a = fft.shape;
+  int axis=0;
+  if (a.width==512 && a.height==512 && hybridWeightTableMode(args,fft) &&
+      ((a.fft_type==FFT323161 && (a.middle==6 || a.middle==7)) || (a.fft_type==FFT3261 && a.middle==9)))
+    axis=args.value("AXIS_WEIGHT",0);
+  if(axis<0 || axis>15)throw "AXIS_WEIGHT expects 0..15";
+  if (a.fft_type != FFT323161 || a.width != 512 || (a.middle != 6 && a.middle != 7) || a.height != 512 ||
+      hybridWeightTableMode(args, fft) != 3) return {0,0,0,axis};
+  const int row = args.value("H7_ROW", 0), crt = args.value("H7_CRT", 0);
+  if (row < 0 || row > 4 || crt < 0 || crt > 2) throw "Invalid H7_ROW or H7_CRT";
+  int weight = args.value("H7_WEIGHT", 0);
+  if (weight < 0 || weight > 7) throw "H7_WEIGHT expects 0..7";
+  return {a.middle==7&&!axis?row:0, args.value("CRT_HYBRID_ORDER", 0) == 1 ? crt : 0, a.middle==7&&!axis?weight:0,axis};
+}
+
+static int carrySeedMode(const Args& args, const FFTConfig& fft, u32 nW) {
+  if (hybridWeightTableMode(args, fft)) return 0; // Packed flags replace the separate seed table.
+  const auto& shape = fft.shape;
+  if (shape.width != 512 || shape.height != 512 ||
+      !((shape.fft_type == FFT323161 && shape.middle == 6) || (shape.fft_type == FFT3261 && shape.middle == 9))) return 0;
+  const int mode = args.value("PFA_CARRY_SEED", 0);
+  if (mode < 0 || mode > 2) throw "PFA_CARRY_SEED expects 0, 1 or 2";
+  return mode == 2 && nW > 8 ? 1 : mode;
+}
+
+static string carrySeedOption(const Args& args, const FFTConfig& fft, u32 nW) {
+  const int mode = carrySeedMode(args, fft, nW);
+  string options = mode ? " -DPFA_CARRY_SEED=" + to_string(mode) + " " : "";
+  int table = hybridWeightTableMode(args, fft);
+  const auto h7 = h7Layout(args, fft);
+  for(auto key:{"CF_IN","CF_OUT"}) {
+    const auto seq=args.value(key,0);
+    if(seq && !args.value("PDL",0)) options+=" -D"+string(key)+"="+to_string(seq)+" ";
+  }
+  if (h7.weight) options += " -DH7_WEIGHT=" + to_string(h7.weight) + " ";
+  if (h7.axis) options += " -DAXIS_WEIGHT="+to_string(h7.axis)+" ";
+  if (h7.row) options += " -DH7_ROW=" + to_string(h7.row) + " ";
+  const auto& a = fft.shape;
+  if (a.fft_type == FFT323161 && a.width == 512 && a.height == 512 && (a.middle == 7 || a.middle == 6) && args.value("H7_CARRY", 0))
+    options += " -DH7_CARRY=" + to_string(args.value("H7_CARRY",0)) + " ";
+  if (h7.crt) options += " -DH7_CRT=" + to_string(h7.crt) + " ";
+  if (table) options += " -DHYBRID_WEIGHT_TABLE=" + to_string(table) + " ";
+  return options;
+}
+
+static void appendCarrySeeds(vector<double>& weights, u32 exponentRemainder, u32 width, u32 height, u32 groupWidth, u32 radix, bool storeWraps) {
+  const u32 words = 2 * width * height;
+  const u32 rowHeight = height / radix;
+  const u32 rowLength = width * rowHeight;
+  const auto inverse = [](u32 a, u32 modulus) {
+    for (u32 k = 1; k < modulus; ++k) if (u64(a) * k % modulus == 1) return k;
+    throw "PFA carry seed has no modular inverse";
+  };
+  const u32 rowInverse = inverse(rowLength % radix, radix);
+  const auto shiftStep = [&](u32 q) {
+    return u32((u64(words - exponentRemainder) * inverse(words % q, q) + q - 1) % q);
+  };
+  const u32 step31 = shiftStep(31), step61 = shiftStep(61);
+  // Reproduce FRAC_BPW_HI/LO exactly with portable 64-bit division.
+  const u64 numerator = u64(exponentRemainder) << 32;
+  const u64 fixed = ((numerator / words << 32) | ((numerator % words << 32) / words)) - 1;
+  const u32 lo = u32(fixed), hi = u32(fixed >> 32);
+  const size_t offset = weights.size();
+  weights.resize(offset + size_t(groupWidth) * height);
+  for (u32 line = 0; line < height; ++line) {
+    for (u32 lane = 0; lane < groupWidth; ++lane) {
+      const u32 a = lane * rowHeight + line % rowHeight;
+      const u32 row = (line % radix + radix - a % radix) * rowInverse % radix;
+      const u32 word = 2 * (a + rowLength * row);
+      // comboFracBits(word) - 1 is combined with the low word 0xffffffff.
+      const u64 fraction = u64(word) * hi + ((u64(word) * lo) >> 32);
+      const u32 quotient = u32((fraction + 0xfffffffeu) >> 32);
+      const u64 s31 = (quotient + word % 31 * step31) % 31;
+      const u64 s61 = (quotient + word % 61 * step61) % 61;
+      u64 packed = u32(fraction - 2) | (s31 << 32) | (s61 << 37) | (u64(row) << 43);
+      if (storeWraps) {
+        // Bits 48..55 and 56..63 store pfaWeightsOf's two wrap decisions, one bit per pair.
+        // The low 48 bits keep the same starting fraction, shifts and PFA row.
+        const auto fracBits = [&](u32 k) {
+          return u32(u64(k) * hi + ((u64(k) * lo) >> 32) - 1);
+        };
+        for (u32 i = 0; i < width / groupWidth; ++i) {
+          const u32 x = lane + i * groupWidth;
+          const u32 columnWord = 2 * x * rowHeight;
+          const u32 b = x * rowHeight + line % rowHeight;
+          const u32 ri = (line % radix + radix - b % radix) * rowInverse % radix;
+          const u32 fp = fracBits(2 * (b + rowLength * ri));
+          packed |= u64(fp > fracBits(columnWord)) << (48 + i);
+          packed |= u64(u32(fp + hi) > hi) << (56 + i);
+        }
+      }
+      memcpy(&weights[offset + size_t(line) * groupWidth + lane], &packed, sizeof(packed));
+    }
+  }
+}
+
+// Adapted from gwoltman/gpuowl db643c38 (NTT packed-table contribution).
+// NTT_WEIGHT_TABLE: carryFused's weight shifts and flags, one u32 per pair of words at line * W + column, laid out as weight.cl
+// describes.  mode 3 appends a second table for the second (forward weight) loop.  The FP32 wrap flags and, without PFA, the
+// big-word flags repeat the kernels' own frac_bits arithmetic, so the table gives exactly what the kernels would compute.
+static vector<u32> hybridWeightTable(FFTConfig fft, u64 E, u32 W, u32 H, u32 nW, bool nvidiaOpenCL, int mode, H7Layout h7) {
+  u32 const N = 2u * W * H;
+  u32 const groupWidth = W / nW;
+  bool const has31 = fft.NTT_GF31, has61 = fft.NTT_GF61, wraps = fft.FFT_FP32;
+  u32 const R = fft.shape.isPfa() ? fft.shape.pfaRadix() : 1;
+  u32 const BH = H / R, L = W * BH, rem = u32(E % N);
+  auto inverse = [](u32 a, u32 q) { for (u32 x = 1; x < q; ++x) { if (u64(a) * x % q == 1) { return x; } } throw "NTT weight inverse missing"; };
+  u32 const linv = R == 1 ? 0 : inverse(L % R, R), r31 = inverse(N % 31, 31), r61 = inverse(N % 61, 61);
+  u32 const e = std::countr_zero(N / R) + 1;    // carryFused's log2_NWORDS + 1
+  auto ceilPart = [&](u32 word) { u64 v = u64(word) * rem; return v / N + (v % N != 0); };
+  auto rotation = [&](u32 word, u32 q, u32 inv) { return u32((ceilPart(word) % q + q - u64(word % q) * (rem % q) * inv % q) % q); };
+  auto adjust = [](u32 v, u32 q) { return v > q ? v - q : v; };     // adjust_m31/m61_weight_shift
+
+  // FRAC_BPW_HI / FRAC_BPW_LO and fracBits as in clDefines and weight.cl
+  u64 const bpw = (u64((u64(E % N) << 32) / N) << 32) + (((u64(E % N) << 32) % N) << 32) / N - 1;
+  u32 const hi = u32(bpw >> 32), lo = u32(bpw);
+  bool const pow2 = !(N & (N - 1));
+  auto fracBits = [&](u32 i) { return pow2 ? i * (hi + 1) - 1 : i * hi + u32((u64(i) * lo) >> 32) - 1; };
+
+  const PfaAxes axes(W,H,R);
+  vector<u32> table(mode == 3 ? N : N / 2);
+  for (u32 line = 0; line < H; ++line) {
+    for (u32 x = 0; x < W; ++x) {
+      u32 const a = x * BH + line % BH;
+      u32 const pair = R == 1 ? x * H + line : a + L * ((line % R + R - a % R) * linv % R);
+      u32 const word = 2 * pair;
+      bool big0, big1, wrap = false, wrap1 = false;
+      if (R == 1) {
+        // carryFused's frac_bits for its i-th pair, then the tests of its two weight loops
+        u32 const lowMe = x % groupWidth, i = x / groupWidth;
+        u32 const frac = fracBits((lowMe * H + line) * 2) + 0xFFFFFFFF + i * (hi + fracBits(groupWidth * H * 2 - 1));
+        u32 const base = fracBits(lowMe * H * 2) +
+                         (nvidiaOpenCL ? fracBits(line % 64 * 2) + fracBits(line / 64 * 64 * 2) : fracBits(line * 2));
+        big0 = frac + hi <= hi;
+        big1 = frac + hi >= -hi;
+        if (wraps) { wrap = frac > base; wrap1 = frac + hi > hi; }
+      } else {
+        big0 = ceilPart(word + 1) > ceilPart(word);
+        big1 = ceilPart(word + 2) > ceilPart(word + 1);
+        if (wraps) { wrap = fracBits(word) > fracBits(2 * x * BH); wrap1 = fracBits(word) + hi > hi; }
+        if (wraps && h7.axis) {
+          const u32 X=2*axes.column(x),Y=2*axes.row(line);
+          wrap=ceilPart(X)+ceilPart(Y)>ceilPart(X+Y);
+          if(h7.axis&2)wrap1=ceilPart(X+1)+ceilPart(Y)>ceilPart(X+Y+1);
+        }    // pfaWeightsOf's tests
+      }
+      // Shifts as shr amounts: the inverse weight (with log2_NWORDS + 1) in the first loop, the weight in the second
+      u32 const k31[2] = {has31 ? rotation(word, 31, r31) : 0, has31 ? rotation(word + 1, 31, r31) : 0};
+      u32 const k61[2] = {has61 ? rotation(word, 61, r61) : 0, has61 ? rotation(word + 1, 61, r61) : 0};
+      u32 inv31[2], fwd31[2], inv61[2], fwd61[2];
+      for (u32 w = 0; w < 2; ++w) {
+        inv31[w] = has31 ? adjust(k31[w] + e, 31) : 0; fwd31[w] = has31 ? 31 - k31[w] : 0;
+        inv61[w] = has61 ? adjust(k61[w] + e, 61) : 0; fwd61[w] = has61 ? 61 - k61[w] : 0;
+      }
+      // The normal inverse amount is in 1..31.  Rotate one less to
+      // multiply this residue by two, only for the reverse CRT formula.
+      if (h7.crt) { --inv31[0]; --inv31[1]; }
+      // Bits 20..22 are free in both halves of the three-field table.
+      const u32 row = (h7.row == 1 || h7.row == 2) ? pair / L : 0;
+      // Duplicate the two FP adjustment bits in unused slots. In
+      // particular the first one is already aligned with a float exponent.
+      u32 const adjustBits = h7.weight ? (u32(wrap)<<23) | (u32(wrap1)<<24) : 0;
+      u32 cross=0;
+      if((h7.axis&1) && W==512 && H==3072 && has31 && has61){
+        const u32 y=line%1024,g=line%3,x0=x*1024;
+        const u32 X=2*(x0+524288*((g+3-x0%3)*2%3));
+        const u32 Y=2*(y+524288*((3-y%3)*2%3));
+        cross=u32(ceilPart(X)+ceilPart(Y)>ceilPart(X+Y))<<21;
+      }
+      u32 const flags = cross | adjustBits | (row << 20) | (u32(big0) << 10) | (u32(wrap) << 12) | (u32(wrap1) << 13);
+      u32 first = inv31[0] | (inv31[1] << 5) | flags | (u32(big1) << 11) | (inv61[0] << 14) | (inv61[1] << 26);
+      if (mode != 3 && !has61) { first |= (fwd31[0] << 14) | (fwd31[1] << 27); }
+      if (mode != 3 && !has31) { first |= (fwd61[0] << 20) | fwd61[1]; }
+      table[line * W + x] = first;
+      if (mode == 3) { table[N / 2 + line * W + x] = fwd31[0] | (fwd31[1] << 5) | flags | (fwd61[0] << 14) | (fwd61[1] << 26); }
+    }
+  }
+  return table;
+}
+
+Weights genWeights(FFTConfig fft, u64 E, u32 W, u32 H, u32 nW, bool nvidiaGpu, int nttTable, int carrySeeds, int hybridTable, H7Layout h7) {
+  if (nttTable < 0 || nttTable > 2) throw "NTT_WEIGHT_TABLE must be 0, 1 or 2";
   u32 const N = 2u * W * H;
   u32 const groupWidth = W / nW;
   if (nttTable && fft.shape.fft_type == FFT3161) {
@@ -99,7 +307,7 @@ Weights genWeights(FFTConfig fft, u64 E, u32 W, u32 H, u32 nW, bool nvidiaGpu, b
     // wait, the second after it.  With one shared entry the compiler keeps the first loop's decoded shifts live
     // across the wait to reuse them (on ROCm carryFused went from 84 to 172 VGPRs on gfx906); two halves give it
     // nothing to reuse, and each half is stored ready to use, so neither loop adjusts a shift.
-    result.weightsIF.resize(N / 2); // N u32 entries in double-sized slots
+    result.weightsIF.resize(nttTable == 2 ? N / 2 : N / 4); // mode1: 2 bytes/word; mode2: 4 bytes/word
     u32 const R=fft.shape.isPfa()?fft.shape.pfaRadix():1;
     u32 const BH=H/R, L=W*BH, rem=u32(E%N);
     auto inverse=[](u32 a,u32 q) { for(u32 x=1;x<q;++x)if(u64(a)*x%q==1)return x;throw "NTT weight inverse missing"; };
@@ -108,7 +316,10 @@ Weights genWeights(FFTConfig fft, u64 E, u32 W, u32 H, u32 nW, bool nvidiaGpu, b
     auto ceilPart=[&](u32 word) { u64 v=u64(word)*rem;return v/N+(v%N!=0); };
     auto rotation=[&](u32 word,u32 q,u32 inv) { return u32((ceilPart(word)%q+q-u64(word%q)*(rem%q)*inv%q)%q); };
     auto adjust=[](u32 v,u32 q) { return v>q?v-q:v; };  // adjust_m31/m61_weight_shift
-    u32* table=reinterpret_cast<u32*>(result.weightsIF.data());
+    // Preserve the double vector's object representation without type-punning stores.
+    auto store=[&](u32 index,u32 value) {
+      memcpy(reinterpret_cast<unsigned char*>(result.weightsIF.data())+sizeof(u32)*index,&value,sizeof(value));
+    };
     for(u32 line=0;line<H;++line)for(u32 x=0;x<W;++x) {
       u32 const a=x*BH+line%BH;
       u32 const pair=R==1?x*H+line:a+L*((line%R+R-a%R)*linv%R);
@@ -116,10 +327,14 @@ Weights genWeights(FFTConfig fft, u64 E, u32 W, u32 H, u32 nW, bool nvidiaGpu, b
       u32 const k0=rotation(word,31,r31), k1=rotation(word+1,31,r31), m0=rotation(word,61,r61), m1=rotation(word+1,61,r61);
       u32 const b0=ceilPart(word+1)>ceilPart(word), b1=ceilPart(word+2)>ceilPart(word+1);
       // Physical line/column order gives adjacent GPU lanes adjacent 32-bit loads.
+      if (nttTable == 1) {
+        store(line*W+x,k0|(k1<<5)|(m0<<10)|(m1<<16)|(b0<<22)|(b1<<23));
+        continue;
+      }
       // First half: the inverse weight shifts with log2_NWORDS + 1 added and adjusted, and both big-word flags.
-      table[line*W+x]=adjust(k0+e,31)|(adjust(k1+e,31)<<5)|(adjust(m0+e,61)<<10)|(adjust(m1+e,61)<<16)|(b0<<22)|(b1<<23);
+      store(line*W+x,adjust(k0+e,31)|(adjust(k1+e,31)<<5)|(adjust(m0+e,61)<<10)|(adjust(m1+e,61)<<16)|(b0<<22)|(b1<<23));
       // Second half: the weight shifts as right shifts, shl(x, k) == shr(x, q - k), and the first word's big-word flag.
-      table[N/2+line*W+x]=(31-k0)|((31-k1)<<5)|((61-m0)<<10)|((61-m1)<<16)|(b0<<22);
+      store(N/2+line*W+x,(31-k0)|((31-k1)<<5)|((61-m0)<<10)|((61-m1)<<16)|(b0<<22));
     }
     return result;
   }
@@ -131,7 +346,7 @@ Weights genWeights(FFTConfig fft, u64 E, u32 W, u32 H, u32 nW, bool nvidiaGpu, b
   // PFA hybrids (see pfaWeights in weight.cl): the weights of word 2 * x * BH for x < W (scaled as the per-thread weights below),
   // then those of word 2 * (b + L * r) minus one at W + b + BH * r, for the R rows of L = W * BH pairs.  The weight functions take
   // the word number k as "line" k / 2 of column 0.
-  bool const pfa = fft.shape.isPfa();
+  bool const pfa = fft.isPfa();
   u32 const pfaR = fft.shape.pfaRadix(), pfaBH = H / pfaR, pfaL = W * pfaBH;
   auto pfaK = [&](u32 i) { return i < W ? i * pfaBH : i - W - (i - W) / pfaBH * pfaBH + (i - W) / pfaBH * pfaL; };  // word k / 2 of entry i
 
@@ -227,6 +442,45 @@ Weights genWeights(FFTConfig fft, u64 E, u32 W, u32 H, u32 nW, bool nvidiaGpu, b
     memcpy((double *) weightsConstIF.data(), weightsConstIF32.data(), weightsConstIF32.size() * sizeof(float));
   }
 
+  if (carrySeeds) {
+    assert(fft.FFT_FP32 && pfa && weightsIF.size() == W + H);
+    appendCarrySeeds(weightsIF, u32(E % N), W, H, groupWidth, pfaR, carrySeeds == 2);
+  }
+  if (hybridTable) {
+    assert(!carrySeeds && fft.FFT_FP32 && pfa && weightsIF.size() == W + H);
+    vector<u32> const table = hybridWeightTable(fft, E, W, H, nW, false, hybridTable, h7);
+    size_t const start = weightsIF.size();
+    weightsIF.resize(start + (table.size() + 1) / 2);
+    memcpy(weightsIF.data() + start, table.data(), table.size() * sizeof(u32));
+    if (h7.axis) {
+      const PfaAxes axes(W,H,pfaR);
+      // Preserve the legacy prefix for plain carry, proof and check kernels.
+      const auto off=weightsIF.size();
+      weightsIF.resize(off+2*W+H);
+      auto storeAxis=[&](u32 i, float a,float b){
+        float data[2]={a,b};
+        memcpy(&weightsIF[off+i],data,sizeof(data));
+      };
+      for(u32 x=0;x<W;++x)for(u32 j=0;j<2;++j) {
+        const u32 a=axes.column(x);
+        storeAxis(x+W*j,invWeight32(N,E,H,a,0,j)*0x1p48f,weight32(N,E,H,a,0,j)*0x1p-24f);
+      }
+      for(u32 line=0;line<H;++line) {
+        const u32 b=axes.row(line);
+        if(h7.axis&4)storeAxis(2*W+line,invWeight32(N,E,H,b,0,0),weight32(N,E,H,b,0,0));
+        else storeAxis(2*W+line,invWeightM132(N,E,H,b,0,0),weightM132(N,E,H,b,0,0));
+      }
+    }
+    if (h7.row == 2 || h7.row == 3) {
+      // Seven row factors for the same line fit in one aligned 64-byte
+      // region. Preserve the original factors for the other kernels.
+      const size_t base = weightsIF.size();
+      weightsIF.resize(base + 8 * 512);
+      for (u32 b = 0; b < 512; ++b)
+        for (u32 r = 0; r < 7; ++r)
+          memcpy(&weightsIF[base + 8 * b + r], &weightsIF[W + b + 512 * r], sizeof(double));
+    }
+  }
   return Weights{.weightsConstIF=weightsConstIF, .weightsIF=weightsIF};
 }
 
@@ -302,12 +556,35 @@ ROE_SIZE = 100000,
 CARRY_SIZE = 100000
 };
 
+
+// Height controls are compile options of one arithmetic field, not all kernels.
+// The unsuffixed setting remains the fallback, including for combined-field carry.
+static bool isFieldHeightKey(const string& key) {
+  for (const string base : {"HOIST_H", "SHUFL_BYTES_H"})
+    for (const string field : {"31", "61", "32", "64"})
+      if (key == base + field) return true;
+  return false;
+}
+
+static string fieldHeightDefines(const Args& args, const string& shape, const string& field) {
+  auto config = args.flags;
+  if (auto it = args.perFftConfig.find(shape); it != args.perFftConfig.end())
+    config.insert(it->second.begin(), it->second.end());
+  string options;
+  for (const string base : {"HOIST_H", "SHUFL_BYTES_H"}) {
+    auto it = field.empty() ? config.end() : config.find(base + field);
+    if (it == config.end()) it = config.find(base);
+    if (it != config.end()) options += toDefine(base, it->second);
+  }
+  return options;
+}
+
 // Any setting adjusted here for this FFT or device (INPLACE, TAIL_KERNELS, WMUL, LDSPAD_W, L2_STRIPING, MULTI_Q, GRAPHS...) is changed
 // only in the local config and in the out-parameters.  args is const: writing such a change back into args.flags would carry it into
 // every later Gpu, e.g. once -tune timed a PFA FFT (which turns L2_STRIPING off) every later timing would also run without L2_STRIPING.
 string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 nH, const vector<KeyVal>& extraConf, u64 E, bool doLog,
                  bool &tail_single_wide, bool &tail_single_kernel, u32 &in_place, u32 &pad_size, u32 &wmul,
-                 u32 &multi_q, u32 &l2_striping, bool &graphs, bool &zero_q) {
+                 u32 &multi_q, u32 &fieldQueueLayout, u32 &l2_striping, u32 (&tail_split)[4], u32 &carry_split, bool &graphs, bool &zero_q) {
   map<string, string> config;
 
   // Highest priority is the requested "extra" conf
@@ -331,6 +608,19 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
     auto const it = config.find(key);
     return it == config.end() ? fallback : atoi(it->second.c_str());
   };
+  if (requestedValue("PDL", 0)) {
+    // Mutable data must use explicit coherent loads while kernels overlap.
+    // Default const-pointer loads can become ld.global.nc. These modes failed
+    // full-residue checks with PDL on sm_120; .cg/.cs/.lu loads pass. Preserve
+    // the three higher digits, which access immutable twiddle tables.
+    int loads = requestedValue("LOADS", 0), originalLoads = loads;
+    for (int place : {1, 10}) {
+      int const mode = (loads / place) % 10;
+      if (mode < 2 || mode > 4) loads += (4 - mode) * place;
+    }
+    config["LOADS"] = to_string(loads);
+    if (doLog && loads != originalLoads) log("PDL requires coherent data loads; changing LOADS=%d to %d.\n", originalLoads, loads);
+  }
   if (requestedValue("PDL", 0) && requestedValue("PDL_EARLY", 0) &&
       requestedValue("GRAPHS", 1) && requestedValue("GRAPH_BATCH", 1) > 1) {
     config["PDL_EARLY"] = "0";
@@ -339,7 +629,9 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
 #endif
   tail_single_wide = false, tail_single_kernel = true;         // Default tailSquare is double-wide in one kernel
   zero_q = false;
-  in_place = isNvidiaGpu(id) ? 1 : 0;                   // Default is in-place for nVidia, not in-place for others (must match base.cl)
+  // Default is in-place: 1 (nVidia friendly layout) for nVidia, 2 (AMD friendly layout) for wave32 AMD (RDNA); not in-place for the others,
+  // including wave64 AMD (Radeon VII, where George found nothing as good as INPLACE=0).  Must match base.cl and -tune's default.
+  in_place = isNvidiaGpu(id) ? 1 : isAmdGpu(id) && getAmdWavefrontWidth(id) == 32 ? 2 : 0;
   wmul = 2;                                             // Default is carryFused processes two lines at a time
   pad_size = isAmdGpu(id) ? 256 : 0;                    // Default is 256 bytes for AMD, 0 for others
 
@@ -347,8 +639,11 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
   // OpenCL build can say that they do nothing instead of silently ignoring them.
   initializer_list<string> const cudaOnlyKeys = {
                               "GRAPHS",
+                              "GRAPH_PRIORITY", "GRAPH_ORDER", // Host-side repeated-graph scheduling
                               "L1CUDA",
                               "L2PERSIST",              // CUDA: bitmask of buffers to mark for persisting L2 (1=buf1, 2=trig, 4=carryShuttle)
+                              "NVRTC_NTT_MIDDLE31", "NVRTC_NTT_MIDDLE61",
+                              "NVRTC_NTT_TAIL31", "NVRTC_NTT_TAIL61", "NVRTC_NTT_CARRY",
                               "L2PERSISTPCT",           // CUDA: % (0-100) of device's max persisting L2 cache size to reserve, default 100
                               "PDL",                    // CUDA, sm_90+: programmatic dependent launch
                               "PTX_VERSION",            // CUDA, undocumented: relabel the PTX for an older driver's JIT (see clwrap_cuda.cpp)
@@ -356,19 +651,53 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
                             };
   // These keys may be undocumented in help because they are either deprecated, experimental, or developer-only.
   initializer_list<string> const hiddenKeys = {
-                              "PDL_EARLY","GRAPH_TAIL","GRAPH_BATCH","NTT_WEIGHT_TABLE","NTT_TRANSPOSE31","NTT_TRANSPOSE61","INPLACE_TILE","INPLACE_TILE31","INPLACE_TILE61","TUNE_EXP","BIGLIT",                 // Deprecated
+                              "TUNE_PRESETS", "TUNE_REUSE", // Host-only tuner policy control
+                              "FIELD_QUEUES",
+                              "CARRY_FAST2", "DFT7_DOT31", "DIF61", "WIN9_61", "CF_IN", "CF_OUT", "XBUF31", "XBUF32",
+                              "XBUF61", "L2RATIO","L2BASE", "LAYOUT32", "LAYOUT61", "QROT61", "WEAVE32", "WEAVE61",
+                              "WIDE_MID", "NINE_MAD", "FASTFP", "EVEN31", "SIX61", "SIX31", "FOLD61_LEA", "GROUP_SYNC",
+                              "FASTBITS", "AXIS_WEIGHT", "QR25", "UINT_MUL61", "TW_RAW31", "PFA_LINEAR", "PFA_SLAB", "H7_ROW", "H7_CRT",
+                              "H7_WIN31", "H7_WIN61", "H7_X32", "H7_X31", "H7_X61", "H7_CARRY", "H7_WEIGHT", "H7_LINK",
+                              "H7_LT", "H7_LO", "H7_STORE32", "H7_STORE31", "H7_STORE61", "H7_SIDE", "H7_SHARED", "PAIR61",
+                              "GF61_NARROW", "GF61_SPLIT", "WIDE_SHUFFLE", "DISABLE_MUL64", "ENABLE_ALT_MUL64", "ENABLE_MAD64",
+                              "GF61_TW4", "GF31_FSHR", "GF31_CENTER", "GF31_IMAD", "GF31_SQUARE", "GF61_ROT", "GF61_CROSS",
+                              "PFA_CARRY_SEED", "HYBRID_WEIGHT_TABLE", "PFA3_FOLD31", "PFA3_FOLD61", "PFA9_FOLD61",
+                              "TAIL_MIXED31", "TAIL_FACTORED_PAIR31", "CRT_HYBRID_ORDER", "CARRY_FOLD3261",
+                              "SCALE61_DOT7", "VECTORPAD61", "VECTOR_EXCHANGE61",
+                              "SCALE31_FOLD",
+                              "SCALE31_PFA",
+                              "SCALE31_SMALL",
+                              "SCALE61_BXLOAD",
+                              "FIELD_LOAD31", "FIELD_LOAD61",
+                              "PDL_EARLY","GRAPH_TAIL","GRAPH_BATCH","PFA_QLOAD","SCALE61_PFA","BIAS61","SCALE61_FOLD","SCALE61_SMALL","SCALE61_MUL","PFA_TABLE31","PFA_TABLE61","PFA_DEFER61","PFA_TABLE_IN","PFA_TABLE_OUT","NTT_WEIGHT_TABLE","NTT_TRANSPOSE31","NTT_TRANSPOSE61","INPLACE_TILE","INPLACE_TILE31","INPLACE_TILE61","TUNE_EXP","BIGLIT",                 // Deprecated
                               "ENABLE_SUBBARRIER",      // Experimental, nVidia: LDSbar syncs only its sub-workgroup, 1 = each, 2 = four in pairs (see base.cl)
                               "NONTEMPORAL",            // Deprecated
 			      "HOIST_W","HOIST_H",
+                              "HOIST_H31", "HOIST_H61", "HOIST_H32", "HOIST_H64",
+                              "SHUFL_BYTES_H31", "SHUFL_BYTES_H61", "SHUFL_BYTES_H32", "SHUFL_BYTES_H64",
+                              "BCAST_SLOT_W","BCAST_SLOT_H",   // Experimental, FFT variant 2: broadcast the f > 1 twiddles through a private LDS slot (see base.cl)
+                              "TAIL_RELABEL",           // Experimental, single-wide FP64 tailSquare: the partner line's lanes relabeled instead of reverseLine (see tailsquare.cl)
+                              "DD_TRIG",                // Experimental, FP64-only FFTs: tabMul twiddles as hi + lo (see fftbase.cl)
+                              "SHUFL_BYTES_W","SHUFL_BYTES_H",   // Bytes per LDS transpose step of fft_WIDTH/fft_HEIGHT (-tune sweeps them)
+                              "FUSE_WEIGHT_BUTTERFLY",  // -tune sweeps it
+                              "OLD_FENCE",              // -tune sweeps it on nVidia (see the OLD_FENCE check below)
 			      "LDSPAD_W","LDSPAD_H",
 			      "LDSSWIZ_W","LDSSWIZ_H",
 			      "L2_STRIPING",
+                              "TAIL_SPLIT",             // Launch each tail kernel as this many dispatches (see Gpu::replay_one)
+                              "CARRY_SPLIT",            // Launch carryFused as this many dispatches (see Gpu::runCarryFused)
 			      "MIDDLE_CHAIN31",
                               "MIDDLE_CHAIN61",
                               "CS_FENCE",               // Device-scope fences in carryFused's hand-offs (see carryfused.cl).  Required for Intel Arc GPUs.
-                              "CS_ATOMIC"               // Experimental: carryFused's carry shuttle accessed with atomics (see carryfused.cl)
+                              "CS_ATOMIC",              // Experimental: carryFused's carry shuttle accessed with atomics (see carryfused.cl)
+                              "CS_RING"                 // Experimental: carryFused's carry shuttle as a ring of this many groups' slots (see carryfused.cl)
                             };
   for (const auto& [k, v] : config) {
+    if (isFieldHeightKey(k)) {
+      bool const valid = k.starts_with("HOIST_H") ? (v == "0" || v == "1" || v == "2" || v == "3")
+                                                 : (v == "4" || v == "8" || v == "16");
+      if (!valid) throw k + " has an invalid height-transform setting";
+    }
     bool const isCudaOnly = isInList(k, cudaOnlyKeys);
     bool const isHidden = isInList(k, hiddenKeys);
     bool const isValid = isCudaOnly || isHidden || Args::isRegisterKey(k) || Args::isRadixKey(k) || isInList(k, {
@@ -383,6 +712,7 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
                               "ZEROHACK_H",
                               "ZEROHACK_W",
                               "NO_ASM",
+                              "NO_INT128",
                               "DEBUG",
                               "CARRY64",
                               "INPLACE",
@@ -463,11 +793,15 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
   // Maximum WMUL is 32KB / (WIDTH * SHUFL_BYTES_W).  If using the 32KB maximum, LDS padding must be disabled.
   // Furthermore, I've seen the CUDA compiler refuse to create a kernel with 1024 threads.  Thus, we limit WMUL to 2 for a 1K width and to 1 for a 4K width.
   // carryFused's workgroup is G_W * WMUL threads, which must not exceed the device's maximum workgroup size.  WMUL must be at
-  // least 1, and must divide BIG_HEIGHT as carryFused is launched with BIG_HEIGHT / WMUL + 1 workgroups.
+  // least 1, and must divide BIG_HEIGHT (PFA_BH for PFA) so carry rotations occur only at workgroup starts.
   {
     u32 const shufl_bytes_w = config.contains("SHUFL_BYTES_W") ? atoi(config["SHUFL_BYTES_W"].c_str()) : 8;
     u32 const lds_limit = u32(std::min<u64>(32768, getLocalMemSize(id)));
     u32 const big_h = fft.shape.height * fft.shape.middle;
+    // PFA rotates the incoming carry at every row boundary. Only the first
+    // line in a workgroup reads a rotated carry; its other lines use LDS.
+    // Keep every boundary at a workgroup start, including FP64 variant3 PFA.
+    u32 const carry_rows = fft.isPfa() ? big_h / fft.shape.pfaRadix() : big_h;
     if (fft.shape.width * shufl_bytes_w > getLocalMemSize(id)) {
       log("SHUFL_BYTES_W=%u needs %u bytes of local memory at width %u, the device has %u\n",
           shufl_bytes_w, fft.shape.width * shufl_bytes_w, fft.shape.width, u32(getLocalMemSize(id)));
@@ -488,7 +822,7 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
     u32 const requested = wmul;
     if (wmul > max_wmul) wmul = max_wmul;
     if (wmul < 1) wmul = 1;
-    while (big_h % wmul) --wmul;
+    while (carry_rows % wmul) --wmul;
     if (wmul != requested) {
       config["WMUL"] = to_string(wmul);
       if (doLog) { log("WMUL=%u is not usable for this FFT on this device.  Changing to WMUL=%u\n", requested, wmul); }
@@ -535,7 +869,7 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
 #endif
 
   // L2_STRIPING's stripe order and special lines assume the stock tail pairing (line with H - line), not PFA's
-  if (fft.shape.isPfa() && configValue("L2_STRIPING", 0)) {
+  if (fft.isPfa() && configValue("L2_STRIPING", 0)) {
     log("L2_STRIPING does not support a non-power-of-two MIDDLE.  Changing to L2_STRIPING=0.\n");
     config["L2_STRIPING"] = to_string(0);
   }
@@ -576,12 +910,60 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
     }
   }
 
+  // Read host-side settings with the same precedence as the other per-shape configuration.
+  const int layout = configValue("FIELD_QUEUES", 0);
+  if (layout < 0 || layout > 4) throw "FIELD_QUEUES expects a layout from 0 through 4";
+  fieldQueueLayout = multi_q && !l2_striping && fft.shape.fft_type == FFT323161 ? u32(layout) : 0;
+  if (doLog && layout) log("FIELD_QUEUES requested %d, effective %u\n", layout, fieldQueueLayout);
+
+  // TAIL_SPLIT and CARRY_SPLIT: launch each tail kernel and carryFused in this many parts.  With ROCm 7.2.4 on an RX 7900 XTX
+  // (gfx1100, which schedules its queues with MES) a dispatch that runs longer than about 1 ms is followed by ~250 us of idle GPU;
+  // a split costs a few tens of us (an extra launch and a partly filled last wave).  Unless set, gfx11 and gfx12 split the kernels
+  // whose run time on the XTX is above 1 ms into parts of at most 750 us.  carryFused's workgroups hand their carries on in
+  // workgroup order, which the parts keep; they are numbered from a global work offset, which the CUDA build does not have.
+  // L2_STRIPING already launches the tail in parts.
+  {
+    string const gfx = isAmdGpu(id) ? getDeviceName(id) : "";
+    bool const autoSplit = gfx.starts_with("gfx11") || gfx.starts_with("gfx12");
+    auto const parts = [](double us) { return us > 1000 ? u32(std::ceil(us / 750)) : 1u; };
+    // RX 7900 XTX microseconds per million words of FFT size: the tail kernel of each number type, carryFused per number type
+    double const mwords = fft.shape.size() / double(1 << 20);
+    double const tailUs[4] = {0, (fft.FFT_FP64 ? 63 : 11) * mwords, 18 * mwords, 41 * mwords};
+    double const carryUs = (fft.FFT_FP64 * 67 + fft.FFT_FP32 * 17 + fft.NTT_GF31 * 18 + fft.NTT_GF61 * 36) * mwords;
+    u32 const tailKey = configValue("TAIL_SPLIT", 0), carryKey = configValue("CARRY_SPLIT", 0);
+    for (int g = 1; g <= 3; ++g) { tail_split[g] = l2_striping ? 1 : tailKey ? tailKey : autoSplit ? parts(tailUs[g]) : 1; }
+    carry_split = carryKey ? carryKey : autoSplit ? parts(carryUs) : 1;
+#if CUDA_BACKEND
+    if (carry_split > 1) { log("CARRY_SPLIT is not supported in the CUDA build.  Changing to CARRY_SPLIT=1.\n"); carry_split = 1; }
+#endif
+    // carryfused.cl numbers the workgroups of a part from the global offset only when CARRY_SPLIT > 1
+    config.erase("CARRY_SPLIT");
+    if (carry_split > 1) { config["CARRY_SPLIT"] = to_string(carry_split); }
+    if (!(fft.FFT_FP64 || fft.FFT_FP32)) { tail_split[1] = 1; }
+    if (!fft.NTT_GF31) { tail_split[2] = 1; }
+    if (!fft.NTT_GF61) { tail_split[3] = 1; }
+    if (doLog && (carry_split > 1 || tail_split[1] > 1 || tail_split[2] > 1 || tail_split[3] > 1)) {
+      log("Launching carryFused in %u parts, the tail kernels in %u (FP) / %u (GF31) / %u (GF61) parts (CARRY_SPLIT, TAIL_SPLIT)\n",
+          carry_split, tail_split[1], tail_split[2], tail_split[3]);
+    }
+  }
+
   // The register limits are applied per kernel (numRegisters), not as defines: as defines they would change every kernel's
   // compile options, and so its kernel cache entry, whenever one kernel's limit changed.
   // Nor can the radix keys be defines (a macro name cannot start with a digit); the .cl code sees NW and NH.
-  std::erase_if(config, [](const auto& kv) { return Args::isRegisterKey(kv.first) || Args::isRadixKey(kv.first) || kv.first == "SMEM_SPILL"; });
+  std::erase_if(config, [](const auto& kv) { return kv.first == "TUNE_PRESETS" || kv.first == "TUNE_REUSE" || Args::isRegisterKey(kv.first) || Args::isRadixKey(kv.first) || kv.first == "SMEM_SPILL" || kv.first == "FIELD_QUEUES" || (kv.first.starts_with("NVRTC_NTT_") || kv.first=="CF_IN" || kv.first=="CF_OUT" || kv.first=="XBUF31" || kv.first=="XBUF32" || kv.first=="XBUF61" || kv.first=="AXIS_WEIGHT" || kv.first=="QR25" || kv.first=="H7_LT" || kv.first.starts_with("H7_STORE") || kv.first=="H7_SHARED" || kv.first=="H7_SIDE" || kv.first=="H7_LO" || kv.first=="H7_LINK" || kv.first=="H7_WEIGHT" || kv.first=="H7_CARRY" || kv.first=="PAIR61" || kv.first=="H7_X32" || kv.first=="H7_X31" || kv.first=="H7_X61" || kv.first=="H7_WIN31" || kv.first=="H7_WIN61" || kv.first=="H7_ROW" || kv.first=="H7_CRT" || kv.first=="PFA_CARRY_SEED" || kv.first=="HYBRID_WEIGHT_TABLE" || kv.first=="PFA3_FOLD31" || kv.first=="PFA3_FOLD61" || kv.first=="PFA9_FOLD61") || kv.first == "TAIL_SPLIT"; });
+  if (doLog) { log("config: %s\n", toDefine(config).c_str()); }
+  // Keep unrelated fields' cache entries independent of each other's settings.
+  std::erase_if(config, [](const auto& kv) {
+    // These affect queues, graph construction or driver cache policy.
+    // They are applied above or through args, never read by device code.
+    const auto& k = kv.first;
+    if (k == "GRAPHS" || k == "GRAPH_BATCH" || k == "GRAPH_TAIL" || k == "GRAPH_ORDER" ||
+        k == "GRAPH_PRIORITY" || k == "L1CUDA" || k == "L2RATIO" || k == "L2BASE" || k == "L2PERSIST" || k == "L2PERSISTPCT" ||
+        k == "SLEEP_WAIT") return true;
+    return isFieldHeightKey(kv.first) || kv.first == "HOIST_H" || kv.first == "SHUFL_BYTES_H";
+  });
   string defines = toDefine(config);
-  if (doLog) { log("config: %s\n", defines.c_str()); }
 
   defines += toDefine("EXP", E);
   defines += toDefine(initializer_list<pair<string, u32>>{
@@ -667,7 +1049,7 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
   if (fft.NTT_GF61) {
     defines += toDefine("TAILTGF61", root1GF61(fft.shape.height * 2, 1));
   }
-  if (fft.shape.isPfa()) {
+  if (fft.isPfa()) {
     // MIDDLE = R * 2^k as a Good-Thomas transform (see base.cl).  The root of unity of the radix-R comes from pfaRootOfUnity,
     // as the tail trig tables do (TrigBufCache.cpp).
     u32 const R = fft.shape.pfaRadix();
@@ -750,6 +1132,13 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
     defines += toDefine("DISTMTRIGGF61", 0);
     defines += toDefine("DISTHTRIGGF61", 0);
   }
+
+  defines += toDefine("PFA_PRE31_OFFSET", MIDDLETRIG_GF31_BASE(fft.shape.width, fft.shape.middle, fft.shape.height));
+  defines += toDefine("PFA_PRE61_OFFSET", MIDDLETRIG_GF61_SIZE(fft.shape.width, fft.shape.middle, fft.shape.height));
+  defines += toDefine("SCALE31_WOFFSET", SMALLTRIG_GF31_BASE(fft.shape.width, fft.shape.middle, fft.shape.height, nW, nH));
+  defines += toDefine("SCALE31_HOFFSET", SMALLTRIGCOMBO_GF31_BASE(fft.shape.width, fft.shape.middle, fft.shape.height, nH));
+  defines += toDefine("SCALE61_WOFFSET", SMALLTRIG_GF61_SIZE(fft.shape.width, fft.shape.middle, fft.shape.height, nW, nH));
+  defines += toDefine("SCALE61_HOFFSET", SMALLTRIGCOMBO_GF61_SIZE(fft.shape.width, fft.shape.middle, fft.shape.height, nH));
 
   // Calculate fractional bits-per-word = (E % N) / N * 2^64
   u32 const bpw_hi = (u64(E % N) << 32) / N;
@@ -870,8 +1259,48 @@ string formatSecsPerIter(float secsPerIter) {
 // --------
 
 // A Gpu's own args: the shared args, then the FFT's tune.txt settings (not over the command line), then extraConf over everything
-static Args gpuArgs(const Args& shared, const string& fftSpec, const vector<KeyVal>& fftUses, const vector<KeyVal>& extraConf, bool doLog = true) {
+static Args gpuArgs(const Args& shared, const string& fftSpec, const vector<KeyVal>& fftUses, const vector<KeyVal>& extraConf, bool doLog = true, u64 exponent = 0, cl_device_id device = nullptr) {
   Args ret = shared.withFftUses(fftSpec, fftUses, doLog);
+  // One transform may be used at both ends of its range. Only apply the
+  // alternate choices where the smaller field has a proved coefficient bound.
+  bool active = false;
+#ifdef CUDA_BACKEND
+  int const mode = ret.value("QR25",0);
+  active = (mode==1) && fftSpec=="4:512:6:512:202" &&
+      exponent>=144967297 && exponent<=146000000 && device &&
+      !ret.value("NO_ASM",0) && getNvidiaComputeCapability(device)==1200;
+#endif
+  static constexpr const char* keys[] = {
+    "AXIS_WEIGHT", "BIAS61", "CF_IN", "CF_OUT", "CRT_HYBRID_ORDER",
+    "DIF61", "EVEN31", "FASTFP", "FIELD_LOAD31", "FIELD_LOAD61",
+    "FIELD_QUEUES", "FUSE_WEIGHT_BUTTERFLY", "GF31_CENTER", "GF31_FSHR", "GF31_IMAD",
+    "GF31_SQUARE", "GRAPHS", "GRAPH_BATCH", "GRAPH_ORDER", "GRAPH_PRIORITY",
+    "GRAPH_TAIL", "H7_CARRY", "H7_CRT", "H7_LINK", "H7_LO",
+    "H7_LT", "H7_SHARED", "HOIST_H", "HOIST_H31", "HOIST_H32",
+    "HOIST_H61", "HYBRID_WEIGHT_TABLE", "INPLACE", "INPLACE_TILE", "INPLACE_TILE31",
+    "INPLACE_TILE61", "L1CUDA", "L2BASE", "L2PERSIST", "L2PERSISTPCT",
+    "L2RATIO", "LAYOUT32", "LAYOUT61", "LOADS", "MODM31",
+    "MULTI_Q", "NOREG", "NTT_TRANSPOSE31", "NTT_TRANSPOSE61", "NTT_WEIGHT_TABLE",
+    "NVRTC_NTT_MIDDLE31", "NVRTC_NTT_MIDDLE61", "NVRTC_NTT_TAIL31", "NVRTC_NTT_TAIL61", "PAIR61",
+    "PDL", "PDL_EARLY", "PFA3_FOLD31", "PFA3_FOLD61", "PFA_CARRY_SEED",
+    "PFA_LINEAR", "PFA_SLAB", "PFA_TABLE61", "QROT61", "REGCF323161",
+    "REGMI31", "REGMI32", "REGMI61", "REGMO31", "REGMO32",
+    "REGMO61", "REGTS31", "REGTS32", "REGTS61", "SCALE31_FOLD",
+    "SCALE31_SMALL", "SCALE61_BXLOAD", "SCALE61_FOLD", "SCALE61_MUL", "SCALE61_SMALL",
+    "SHUFL_BYTES_H", "SHUFL_BYTES_H31", "SHUFL_BYTES_H32", "SHUFL_BYTES_H61", "SHUFL_BYTES_W",
+    "SIX31", "SIX61", "STORES", "TABMUL_CHAIN32", "TAIL_FACTORED_PAIR31",
+    "TAIL_KERNELS", "TAIL_MIXED31", "TAIL_TRIGS31", "TAIL_TRIGS32", "TAIL_TRIGS61",
+    "TW_RAW31", "UINT_MUL61", "WEAVE32", "WEAVE61", "WIDE_MID",
+    "WMUL", "ZEROHACK_H",
+  };
+  if (!active) ret.flags.erase("QR25");
+  for (auto it=ret.flags.begin(); it!=ret.flags.end();) {
+    if (!it->first.starts_with("Q25_")) { ++it; continue; }
+    string const key=it->first.substr(4);
+    if (active && !ret.isCommandLineUse(key) && std::ranges::find(keys,key)!=std::end(keys))
+      ret.flags[key]=it->second;
+    it=ret.flags.erase(it);
+  }
   for (const auto& [key, val] : extraConf) { ret.flags[key] = val; }
   return ret;
 }
@@ -892,6 +1321,12 @@ unique_ptr<Gpu> Gpu::make(u64 E, GpuCommon shared, FFTConfig fftConfig, const ve
   if (fftConfig.FFT_FP64 && (variant_W(v) == 0 || variant_H(v) == 0) && missingVariant0Support) {
     FFTConfig const fallback{fftConfig.shape, variant_WMH(max(variant_W(v), 1u), variant_M(v), max(variant_H(v), 1u)), fftConfig.carry};
     log("%s: this OpenCL compiler lacks what FFT variant 0 needs, using %s\n", fftConfig.spec().c_str(), fallback.spec().c_str());
+    fftConfig = fallback;
+  }
+  // Middle variant 3 (PFA) is only for FFT64 with a MIDDLE of 3, 5, 7, 9, 11 or 15 times 1, 2 or 4.  Elsewhere it is middle variant 1.
+  if (variant_M(fftConfig.variant) == 3 && !fftConfig.shape.hasVariant3M()) {
+    FFTConfig const fallback{fftConfig.shape, fftConfig.variant - 20, fftConfig.carry};
+    log("%s: there is no middle variant 3 for this FFT, using %s\n", fftConfig.spec().c_str(), fallback.spec().c_str());
     fftConfig = fallback;
   }
   // No variant 0 for radix 8 at 256: an explicit one (with -use 256RADIX8_W on the command line, say) becomes variant 1
@@ -968,6 +1403,77 @@ string Gpu::regKey(enum WHICH_KERNEL which_kernel) const {
   return "";
 }
 
+// An NVRTC compile option belongs in the individual kernel's compileArgs
+// (included in both cache keys). Register limits remain post-cache PTX options.
+static string pair61Option(const Args& args, const FFTConfig& fft) {
+  const auto& a = fft.shape;
+  if (a.width != 512 || a.height != 512 ||
+      !((a.fft_type == FFT323161 && (a.middle == 7 || a.middle == 6)) || (a.fft_type == FFT3161 && a.middle == 8) ||
+        (a.fft_type == FFT3261 && a.middle == 9))) return {};
+  const int mode=args.value("PAIR61",0);
+  if (mode < 0 || mode > 3) throw "PAIR61 expects 0..3";
+  return mode ? " -DPAIR61=" + to_string(mode) + " " : string{};
+}
+
+static string h7Direct(const Args& args, const FFTConfig& fft, int direction, int field) {
+  const auto& a=fft.shape;
+  if (a.width!=512 || a.height!=512 || !(args.value("H7_SIDE",3)&direction)) return {};
+  if (!((a.fft_type==FFT323161 && (a.middle==7 || a.middle==6)) || (a.fft_type==FFT3161 && a.middle==8) ||
+        (a.fft_type==FFT3261 && a.middle==9))) return {};
+  string def;
+  for(int q : {31,32,61}) if(field==q || (field==0 && q!=61)) {
+    const string buffers="XBUF"+to_string(q);
+    const int count=args.value(buffers,0);
+    if(count<0 || count>9) throw "Bad transpose buffer count";
+    if(count>1) def+=" -D"+buffers+"="+to_string(count)+" ";
+    string key="H7_STORE"+to_string(q);
+    int mode=args.value(key,0);
+    if(mode && !(mode>=1 && mode<=13 && (mode&7)>=1 && (mode&7)<=5)) throw "Invalid H7_STORE";
+    if(mode) def+=" -D"+key+"="+to_string(mode)+" ";
+  }
+  return def;
+}
+
+static string h7Transpose(const Args& args, const FFTConfig& fft, const char* key, int limit) {
+  const auto& a = fft.shape;
+  if (a.width != 512 || a.height != 512 ||
+      !((a.fft_type == FFT323161 && a.middle == 7) || (a.fft_type == FFT3161 && a.middle == 8) ||
+        (a.fft_type == FFT3261 && a.middle == 9))) return {};
+  const int mode = args.value(key, 0);
+  if (mode < 0 || mode > limit) throw string("Invalid ") + key;
+  return mode ? " -D" + string(key) + "=" + to_string(mode) + " " : string{};
+}
+
+static string oddMiddleFold(const Args& args,const FFTConfig& fft,bool gf61) {
+  const auto m=fft.shape.middle;
+  if (m==7 && fft.shape.fft_type==FFT323161 && fft.shape.width==512 && fft.shape.height==512) {
+    const char* key=gf61 ? "H7_WIN61" : "H7_WIN31";
+    const int mode=args.value(key,0);
+    if (mode<0 || mode>(gf61 ? 4 : 1)) throw string("Invalid ")+key;
+    return mode ? " -D"+string(key)+"="+to_string(mode)+" " : string{};
+  }
+  if (m!=3 && m!=6 && !(gf61 && m==9)) return {};
+  const char* key=gf61 ? "PFA3_FOLD61" : "PFA3_FOLD31";
+  const int mode=args.value(key,0);
+  if (mode<0 || mode>2) throw string(key)+" expects 0, 1 or 2";
+  string options=mode ? " -D"+string(key)+"="+to_string(mode)+" " : string{};
+  if (gf61 && m==9) {
+    const int nine=args.value("PFA9_FOLD61",0);
+    if (nine<0 || nine>1) throw string("PFA9_FOLD61 expects 0 or 1");
+    if (nine) options+=" -DPFA9_FOLD61=1 ";
+  }
+  return options;
+}
+
+static string nttCompileOption([[maybe_unused]] const Args& args, [[maybe_unused]] const char* key) {
+#ifdef CUDA_BACKEND
+  int const mode=args.value(key,0);
+  if (mode<0 || mode>2) throw std::string(key)+" expects 0, 1 or 2";
+  if (mode && cudaHasNttCompileModes()) return mode==1 ? " --Ofast-compile=min " : " --Ofast-compile=mid ";
+#endif
+  return {};
+}
+
 string Gpu::numRegisters(enum WHICH_KERNEL which_kernel) {
   // Allow command line to prefer the compiler's default number of registers
   if (args.value("NOREG", 0)) return string("");
@@ -1011,7 +1517,10 @@ vector<Gpu::RegTunable> Gpu::regTunables() {
 // A minimum-waves request caps VGPR usage.  On gfx9 (256 VGPRs per lane, allocated in units of 4) the occupancy crossovers are:
 // 128 VGPRs for 2 waves, 84 for 3, 64 for 4, 48 for 5.  A kernel a few VGPRs above the 128 boundary runs with one wave per SIMD;
 // capping it costs a few spills but doubles occupancy.  Only that one-wave cliff is worth a default: on a Radeon VII / MI50 the in-place
-// fftMiddleIn / fftMiddleOut kernels use 133 VGPRs, and requiring 2 waves per SIMD recovers most of their slowdown.  Capping to reach 3 or more
+// fftMiddleIn / fftMiddleOut kernels use 133 VGPRs, and requiring 2 waves per SIMD recovers most of their slowdown.  The out-of-place FP64
+// fftMiddleIn at MIDDLE 16 sits on the same cliff (129-133 VGPRs, ROCm 7.2.4): asking for 2 waves gives 127 VGPRs with no spill and otherwise
+// the same code.  Smaller FP64 middles and the NTT middles are left alone: they already fit 2 waves, and the request can let the compiler use
+// more registers there (e.g. 256:14:256 fftMiddleIn 81 -> 85 VGPRs, 3 -> 2 waves).  Capping to reach 3 or more
 // waves, or capping tailSquare / carryFused, was measured slower.  An explicit VGPR count makes rocm generate its usual code and then spill to fit.
 string Gpu::amdRegisterOption([[maybe_unused]] enum WHICH_KERNEL which_kernel, int override_regs) {
   cl_device_id const id = shared.context->deviceId();
@@ -1019,13 +1528,22 @@ string Gpu::amdRegisterOption([[maybe_unused]] enum WHICH_KERNEL which_kernel, i
   if (override_regs < 0) return string("");
   if (override_regs > REG_MAX_OCCUPANCY) return string("-DAMD_NUM_VGPR=") + to_string(override_regs) + " ";
   if (override_regs > 0) return string("-DAMD_WAVES_PER_EU=") + to_string(override_regs) + " ";
-  // Default: 2 waves per SIMD for the in-place middle kernels on Vega class GPUs (gfx900/902/904/906/909/90c: 256 VGPRs per lane).
-  // Other architectures are untested.
+  // Default: 2 waves per SIMD for the in-place middle kernels, and the FP64 middle kernels from MIDDLE 16 up, on Vega class GPUs
+  // (gfx900/902/904/906/909/90c: 256 VGPRs per lane).  Other architectures are untested.
   bool const is_middle = which_kernel == MIDIN || which_kernel == MIDIN31 || which_kernel == MIDIN61 ||
                          which_kernel == MIDOUT || which_kernel == MIDOUT31 || which_kernel == MIDOUT61;
+  bool const big_fp64_middle = (which_kernel == MIDIN || which_kernel == MIDOUT) && fft.FFT_FP64 && fft.shape.middle >= 16;
   string const name = getDeviceName(id);
   bool const vega = name.rfind("gfx90", 0) == 0 && name.size() > 5 && string("02469c").find(name[5]) != string::npos;
-  return (in_place && is_middle && vega) ? string("-DAMD_WAVES_PER_EU=2 ") : string("");
+  if (((in_place && is_middle) || big_fp64_middle) && vega) return string("-DAMD_WAVES_PER_EU=2 ");
+  // RDNA3 with 1536 VGPRs per SIMD (gfx1100, gfx1101): left alone, the GF61 middle kernels at MIDDLE 16 can take 197-256 VGPRs (5-7 waves
+  // per SIMD, and 92 bytes of scratch in-place) for no fewer instructions.  Asking for 8 waves gives 91-126 VGPRs, no scratch, and about
+  // 0.3 % more VALU work; on an RX 7900 XTX 1:, 2: and 3:512:16:512 got 1.4-2.7 % faster (4-7 % with INPLACE=2).  Where these kernels
+  // already fit 8 waves the request changes nothing (more than 8 waves measured no faster there).
+  bool const rdna3_big_vgpr_file = name.rfind("gfx1100", 0) == 0 || name.rfind("gfx1101", 0) == 0;
+  bool const gf61_middle = which_kernel == MIDIN61 || which_kernel == MIDOUT61;
+  if (rdna3_big_vgpr_file && gf61_middle && fft.shape.middle >= 16) return string("-DAMD_WAVES_PER_EU=8 ");
+  return string("");
 }
 
 // Kernels are compiled one at a time, but OpenCL source files contain multiple kernels.  This routine set the #defines necessary so that only one kernel is compiled.
@@ -1034,6 +1552,13 @@ string Gpu::kernelDefines(enum WHICH_KERNEL_TYPE which_kernel) {
   string defines;
   // Determine the kernel specific #defines
   switch (which_kernel) {
+  case KLINK:
+    defines += toDefine("FFT_FP64", 0);
+    defines += toDefine("FFT_FP32", 1);
+    defines += toDefine("NTT_GF31", 1);
+    defines += toDefine("NTT_GF61", 0);
+
+    break;
   case KFP:         // FP64 or FP32 kernel
     defines += toDefine("FFT_FP64", (int) fft.FFT_FP64);
     defines += toDefine("FFT_FP32", (int) fft.FFT_FP32);
@@ -1059,14 +1584,129 @@ string Gpu::kernelDefines(enum WHICH_KERNEL_TYPE which_kernel) {
     defines += toDefine("NTT_GF61", (int) fft.NTT_GF61);
     break;
   }
+  string const field = which_kernel == K31 ? "31" : which_kernel == K61 ? "61" :
+                       which_kernel == KFP ? (fft.FFT_FP64 ? "64" : "32") : "";
+  defines += fieldHeightDefines(args, fft.shape.spec(), field);
   return defines + " ";
 }
 
 
+
+// Auxiliary field for the 512 x 6 x 512 PRP square. The ordinary fields
+// are still used by the Gerbicz check, general products and on-disk state.
+namespace Small25 {
+constexpr u32 q = 39845887, g = 13192195, omega = 1036246;
+constexpr u32 words = 3u << 20, R = (1ULL << 32) % q;
+constexpr u32 dwBase = 393216;
+struct Val { u32 x, y; };
+static_assert(sizeof(Val) == sizeof(double));
+
+static u32 power(u64 a, u32 n) {
+  u64 b = 1;
+  while (n) {
+    if (n & 1) b = b * a % q;
+    a = a * a % q;
+    n >>= 1;
+  }
+  return u32(b);
+}
+
+static vector<double> tables(bool enabled, u64 exp) {
+  if (!enabled) return vector<double>(2);
+  vector<Val> data(dwBase + 3072);
+  auto rep = [](u64 a) { return u32(a > q / 2 ? a - q : a); };
+  auto put = [&](u32 i, u64 a, u64 b) {
+    data.at(i) = {rep(a), rep(b)};
+  };
+  auto mul = [](Val a, Val b) {
+    return Val{u32((u64(a.x)*b.x + u64(q-a.y)*b.y) % q),
+               u32((u64(a.x)*b.y + u64(a.y)*b.x) % q)};
+  };
+
+  // Unit-norm root with order 2^19 in F_q[i], i^2 = -1.
+  constexpr Val root{31402802, 28623562};
+  vector<Val> w(1u << 19);
+  w[0] = {R, 0};
+  for (u32 i = 1; i < w.size(); ++i) w[i] = mul(w[i-1], root);
+  if (w[1<<17].x || w[1<<17].y != R || power(g, words) != 2 ||
+      power(omega, 3) != 1 || omega == 1) throw "Invalid small-field root";
+  auto tw = [&](u32 dest, u32 pos, u64 scale = 1) {
+    auto a = w[pos & 524287u];
+    put(dest, a.x * scale % q, a.y * scale % q);
+  };
+  for (u32 i=1; i<8; ++i)
+    for (u32 k=0; k<64; ++k) tw((i-1)*64+k, i*k*1024);
+  for (u32 k=0; k<512; ++k) tw(512+k, k*512);
+
+  // The paired complex square carries a factor 1/4, canceled in the inverse.
+  const u64 quarter = power(4, q-2);
+  for (u32 row=0; row<3; ++row) {
+    const u64 b = power(omega, row) * quarter % q;
+    for (u32 x=0; x<=512; ++x) {
+      for (u32 side=0; side<2; ++side) {
+        const u32 u = side ? (x ? 1024-x : 512) : x;
+        for (u32 t=0; t<64; ++t) tw(4096+(row*513+x)*128+64*side+t, u+1024*t, b);
+      }
+    }
+  }
+
+  const u32 rem = u32(exp % words);
+  auto weight = [rem](u32 i) {
+    const u32 r = u32(u64(i)*rem % words);
+    return u64(power(g, r ? words-r : 0));
+  };
+  auto inv = [](u64 a) { return u64(power(a, q-2)); };
+  const u64 fw = power(R, 3);
+  const u64 iv = 4 * inv(((1ULL<<61)-1) % q * (2*words) % q) % q;
+  // Split the DWT factor into a column/ternary-row term, a line term,
+  // and at most one wrap. Adjacent words differ by g^(-p) and one bit.
+  for (u32 row=0; row<3; ++row) {
+    for (u32 x=0; x<512; ++x) {
+      const u32 a = x*1024, b = a+524288*((row+3-a%3)*2%3);
+      const u64 z = weight(2*b), v = z * inv(power(g, rem)) % q;
+      const u64 F = fw*((q+1)/2) % q, D = iv*((q+1)/2) % q;
+      put(dwBase+512*row+x, z*F%q, v*F%q);
+      put(dwBase+1536+512*row+x, inv(z)*iv%q, inv(v)*D%q);
+    }
+  }
+
+  // Factor w^(xy) at x = 16h + l. Each direction stores the table
+  // in its own load order. The other half-line needs just one bit.
+  auto lineWeight = [&](u32 y) { return weight(2*(y+524288*((3-y%3)*2%3))); };
+  const u64 shift = lineWeight(512);
+  for (u32 y=0; y<512; ++y) {
+    const u64 z = lineWeight(y), v = inv(z);
+    for (u32 j=0; j<16; ++j) {
+      tw(270336+y*16+j, j*y, z);
+      tw(286720+j*1024+y, j*y, v);
+    }
+    for (u32 j=0; j<32; ++j) {
+      tw(303104+y*32+j, 16*j*y);
+      tw(335872+j*1024+y, 16*j*y);
+    }
+    const u64 step = lineWeight(y+512)*v%q;
+    const u32 half = step != shift;
+    if (step*(1+half)%q != shift) throw "Invalid small-field half-line";
+    data[368640+y] = {half, half};
+  }
+  for (u32 x=0; x<512; ++x) {
+    for (u32 j=0; j<2; ++j) {
+      const u64 d = shift * inv(j+1) % q;
+      tw(369152+512*j+x, x*512, d);
+      tw(370176+512*j+x, x*512, inv(d));
+    }
+  }
+
+  vector<double> buf(data.size());
+  std::memcpy(buf.data(), data.data(), data.size()*sizeof(Val));
+  return buf;
+}
+}
+
 Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, bool logFftSize, const vector<KeyVal>& fftUses) :
   shared(s),
   background{shared.background},
-  args{gpuArgs(*shared.args, fft.spec(), fftUses, extraConf)},
+  args{gpuArgs(*shared.args, fft.spec(), fftUses, extraConf, true, E, shared.context->deviceId())},
   E(E),
   N(fft.shape.size()),
   fft(fft),
@@ -1080,16 +1720,39 @@ Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, boo
   queue{*shared.context, args.profile, false, args.value("SLEEP_WAIT", -1)},
       
   compiler{args, shared.context, clDefines(args, shared.context->deviceId(), fft, nW, nH, extraConf, E, logFftSize, tail_single_wide, tail_single_kernel, in_place, pad_size, wmul,
-                               multi_q, l2_striping, graphs, zero_q)},
+                               multi_q, fieldQueueLayout, l2_striping, tail_split, carry_split, graphs, zero_q)},
 
 #define K(name, ...) name(#name, &compiler, profile.make(#name), &queue, __VA_ARGS__)
 
-  K(kfftMidIn,             "fftmiddlein.cl",  "fftMiddleIn",  hN / (BIG_H / SMALL_H), kernelDefines(KFP) + numRegisters(MIDIN)),
+  small25(fft.shape.fft_type==FFT323161 && WIDTH==512 && SMALL_H==512 && BIG_H==3072 &&
+           E>=144967297 && E<=146000000 && nH==8 && nW==8 && in_place==1 &&
+           tail_single_kernel && !tail_single_wide && multi_q && !l2_striping &&
+           fieldQueueLayout==0 && args.value("H7_LINK",0)>=1 && args.value("H7_LINK",0)<=8 && !args.value("PDL",0) &&
+           args.value("PFA_LINEAR",0)==1 && args.value("HYBRID_WEIGHT_TABLE",0)==3 &&
+           (args.value("FASTFP",0)&1) && args.value("H7_CRT",0)==1 &&
+           args.value("H7_CARRY",0)==3 && args.value("CRT_HYBRID_ORDER",0)==1 &&
+           args.value("INPLACE_TILE",16)==16 && args.value("INPLACE_TILE31",16)==16 &&
+           !args.value("H7_ROW",0) && !args.value("FASTBITS",0) &&
+           args.value("H7_LT",3)>=1 && args.value("H7_LT",3)<=8 &&
+           args.value("H7_LO",3)>=1 && args.value("H7_LO",3)<=8 &&
+           args.value("AXIS_WEIGHT",0)==5 && !args.value("NTT_TRANSPOSE31",0) && !useLongCarry ? args.value("QR25",0):0),
+#define DUALSH(key) (kernelDefines(key)+toDefine("QR25",small25)+" ")
+  K(kSmallIn,   "fftmiddlein.cl", "fftMiddleInGF31",2*hN/(BIG_H/SMALL_H),DUALSH(KLINK)+toDefine("H7_LINK",args.value("H7_LINK",0))+" "+numRegisters(MIDIN31) + h7Direct(args,fft,1,0)),
+  K(kSmallTail, "tailsquare.cl","tailSquareGF31",2*hN/nH,DUALSH(KLINK)+toDefine("H7_LINK",args.value("H7_LT",args.value("H7_LINK",0)))+toDefine("H7_SHARED",args.value("H7_SHARED",0))+" "+numRegisters(TAIL31)),
+  K(kSmallOut, "fftmiddleout.cl","fftMiddleOutGF31",2*hN/(BIG_H/SMALL_H),DUALSH(KLINK)+toDefine("H7_LINK",args.value("H7_LO",args.value("H7_LINK",0)))+" "+numRegisters(MIDOUT31) + h7Direct(args,fft,2,0)),
+  K(kSmallCarry,"carryfused.cl","carryFused",WIDTH*(BIG_H+wmul)/nW,DUALSH(KALL)+numRegisters(CARRYFUSED)+carrySeedOption(args,fft,nW)),
+  K(kSmallCarryROE,"carryfused.cl","carryFused",WIDTH*(BIG_H+wmul)/nW,DUALSH(KALL)+numRegisters(CARRYFUSED)+carrySeedOption(args,fft,nW)+"-DROE=1"),
+  K(kSmallConvert,"carryfused.cl","dualConvert",hN/nW,DUALSH(KALL)+carrySeedOption(args,fft,nW)+toDefine("QR25_CONVERT",1)),
+#undef DUALSH
+  K(kLinkIn,   "fftmiddlein.cl", "fftMiddleInGF31", 2*hN/(BIG_H/SMALL_H), kernelDefines(KLINK)+toDefine("H7_LINK",args.value("H7_LINK",0))+" "+numRegisters(MIDIN31) + h7Direct(args,fft,1,0)),
+  K(kLinkTail, "tailsquare.cl", "tailSquareGF31", 2*hN/nH, kernelDefines(KLINK)+toDefine("H7_LINK",args.value("H7_LT",args.value("H7_LINK",0)))+toDefine("H7_SHARED",args.value("H7_SHARED",0))+" "+numRegisters(TAIL31)),
+  K(kLinkOut,  "fftmiddleout.cl", "fftMiddleOutGF31", 2*hN/(BIG_H/SMALL_H), kernelDefines(KLINK)+toDefine("H7_LINK",args.value("H7_LO",args.value("H7_LINK",0)))+" "+numRegisters(MIDOUT31) + h7Direct(args,fft,2,0)),
+  K(kfftMidIn,             "fftmiddlein.cl",  "fftMiddleIn",  hN / (BIG_H / SMALL_H), kernelDefines(KFP) + numRegisters(MIDIN) + h7Transpose(args,fft,"H7_X32",2) + h7Direct(args,fft,1,32)),
 // With PFA every row frequency has its own pair of self-paired tail lines, see tailSquareZero
-#define PFA_ROWS (fft.shape.isPfa() ? fft.shape.pfaRadix() : 1u)
+#define PFA_ROWS (fft.isPfa() ? fft.shape.pfaRadix() : 1u)
 // The FP side of a PFA hybrid pairs the tail rows k3 and R - k3 (see base.cl): tailSquareZero does 2 + (R - 1) / 2 workgroups, the
 // two-kernel tailSquare PFA_FP_TAIL_PAIRS pairs of lines
-#define PFA_FP (fft.shape.isPfa() && (fft.FFT_FP64 || fft.FFT_FP32))
+#define PFA_FP (fft.isPfa() && (fft.FFT_FP64 || fft.FFT_FP32))
 #define PFA_FP2 (PFA_FP && !tail_single_kernel)      // The two-kernel FP tail; with one kernel the stock H/2 pairs apply
 #define PFA_FP_TW (WIDTH * (fft.shape.middle / fft.shape.pfaRadix()))
 #define PFA_FP_ZERO_THREADS (SMALL_H / nH * (2 + (fft.shape.pfaRadix() - 1) / 2))
@@ -1116,17 +1779,17 @@ Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, boo
                                                !tail_single_wide ? hN / nH :                                           // Double-wide tailMul with one kernel
                                                !tail_single_kernel ? hN / nH / 2 - SMALL_H / nH * PFA_ROWS :                      // Single-wide tailMul with two kernels
                                                hN / nH / 2, kernelDefines(KFP) + "-DMUL_LOW=1"),                       // Single-wide tailMul with one kernel
-  K(kfftMidOut,            "fftmiddleout.cl", "fftMiddleOut", hN / (BIG_H / SMALL_H), kernelDefines(KFP) + numRegisters(MIDOUT)),
+  K(kfftMidOut,            "fftmiddleout.cl", "fftMiddleOut", hN / (BIG_H / SMALL_H), kernelDefines(KFP) + numRegisters(MIDOUT) + h7Transpose(args,fft,"H7_X32",2) + h7Direct(args,fft,2,32)),
   K(kfftW,                 "fftw.cl", "fftW", hN / nW, kernelDefines(KFP)),
 
-  K(kfftMidInGF31,         "fftmiddlein.cl",  "fftMiddleInGF31",  hN / (BIG_H / SMALL_H), kernelDefines(K31) + numRegisters(MIDIN31)),
+  K(kfftMidInGF31,         "fftmiddlein.cl",  "fftMiddleInGF31",  hN / (BIG_H / SMALL_H), kernelDefines(K31) + numRegisters(MIDIN31) + h7Transpose(args,fft,"H7_X31",1) + nttCompileOption(args,"NVRTC_NTT_MIDDLE31") + oddMiddleFold(args,fft,false) + h7Direct(args,fft,1,31)),
   K(kfftHinGF31,           "ffthin.cl",  "fftHinGF31",  hN / nH, kernelDefines(K31)),
   K(ktailSquareZeroGF31,   "tailsquare.cl", "tailSquareZeroGF31", SMALL_H / nH * 2 * PFA_ROWS, kernelDefines(K31)),
   K(ktailSquareGF31,       "tailsquare.cl", "tailSquareGF31",
                                                !tail_single_wide && !tail_single_kernel ? hN / nH - SMALL_H / nH * 2 * PFA_ROWS : // Double-wide tailSquare with two kernels
                                                !tail_single_wide ? hN / nH :                                           // Double-wide tailSquare with one kernel
                                                !tail_single_kernel ? hN / nH / 2 - SMALL_H / nH * PFA_ROWS :                      // Single-wide tailSquare with two kernels
-                                               hN / nH / 2, kernelDefines(K31) + numRegisters(TAIL31)),            // Single-wide tailSquare with one kernel
+                                               hN / nH / 2, kernelDefines(K31) + numRegisters(TAIL31) + nttCompileOption(args,"NVRTC_NTT_TAIL31")),            // Single-wide tailSquare with one kernel
   K(ktailMulZeroGF31,      "tailmul.cl", "tailMulZeroGF31", SMALL_H / nH * 2 * PFA_ROWS, kernelDefines(K31)),
   K(ktailMulLowZeroGF31,   "tailmul.cl", "tailMulZeroGF31", SMALL_H / nH * 2 * PFA_ROWS, kernelDefines(K31) + "-DMUL_LOW=1"),
   K(ktailMulGF31,          "tailmul.cl", "tailMulGF31",
@@ -1139,17 +1802,17 @@ Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, boo
                                                !tail_single_wide ? hN / nH :                                           // Double-wide tailMul with one kernel
                                                !tail_single_kernel ? hN / nH / 2 - SMALL_H / nH * PFA_ROWS :                      // Single-wide tailMul with two kernels
                                                hN / nH / 2, kernelDefines(K31) + "-DMUL_LOW=1"),                       // Single-wide tailMul with one kernel
-  K(kfftMidOutGF31,        "fftmiddleout.cl", "fftMiddleOutGF31", hN / (BIG_H / SMALL_H), kernelDefines(K31) + numRegisters(MIDOUT31)),
+  K(kfftMidOutGF31,        "fftmiddleout.cl", "fftMiddleOutGF31", hN / (BIG_H / SMALL_H), kernelDefines(K31) + numRegisters(MIDOUT31) + h7Transpose(args,fft,"H7_X31",1) + nttCompileOption(args,"NVRTC_NTT_MIDDLE31") + oddMiddleFold(args,fft,false) + h7Direct(args,fft,2,31)),
   K(kfftWGF31,             "fftw.cl", "fftWGF31", hN / nW, kernelDefines(K31)),
 
-  K(kfftMidInGF61,         "fftmiddlein.cl",  "fftMiddleInGF61",  hN / (BIG_H / SMALL_H), kernelDefines(K61) + numRegisters(MIDIN61)),
+  K(kfftMidInGF61,         "fftmiddlein.cl",  "fftMiddleInGF61",  hN / (BIG_H / SMALL_H), kernelDefines(K61) + numRegisters(MIDIN61) + h7Transpose(args,fft,"H7_X61",1) + nttCompileOption(args,"NVRTC_NTT_MIDDLE61") + oddMiddleFold(args,fft,true) + h7Direct(args,fft,1,61)),
   K(kfftHinGF61,           "ffthin.cl",  "fftHinGF61",  hN / nH, kernelDefines(K61)),
-  K(ktailSquareZeroGF61,   "tailsquare.cl", "tailSquareZeroGF61", SMALL_H / nH * 2 * PFA_ROWS, kernelDefines(K61)),
+  K(ktailSquareZeroGF61,   "tailsquare.cl", "tailSquareZeroGF61", SMALL_H / nH * 2 * PFA_ROWS, kernelDefines(K61) + pair61Option(args,fft)),
   K(ktailSquareGF61,       "tailsquare.cl", "tailSquareGF61",
                                                !tail_single_wide && !tail_single_kernel ? hN / nH - SMALL_H / nH * 2 * PFA_ROWS : // Double-wide tailSquare with two kernels
                                                !tail_single_wide ? hN / nH :                                           // Double-wide tailSquare with one kernel
                                                !tail_single_kernel ? hN / nH / 2 - SMALL_H / nH * PFA_ROWS :                      // Single-wide tailSquare with two kernels
-                                               hN / nH / 2, kernelDefines(K61) + numRegisters(TAIL61)),            // Single-wide tailSquare with one kernel
+                                               hN / nH / 2, kernelDefines(K61) + numRegisters(TAIL61) + pair61Option(args,fft) + nttCompileOption(args,"NVRTC_NTT_TAIL61")),            // Single-wide tailSquare with one kernel
   K(ktailMulZeroGF61,      "tailmul.cl", "tailMulZeroGF61", SMALL_H / nH * 2 * PFA_ROWS, kernelDefines(K61)),
   K(ktailMulLowZeroGF61,   "tailmul.cl", "tailMulZeroGF61", SMALL_H / nH * 2 * PFA_ROWS, kernelDefines(K61) + "-DMUL_LOW=1"),
   K(ktailMulGF61,          "tailmul.cl", "tailMulGF61",
@@ -1162,7 +1825,7 @@ Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, boo
                                                !tail_single_wide ? hN / nH :                                           // Double-wide tailMul with one kernel
                                                !tail_single_kernel ? hN / nH / 2 - SMALL_H / nH * PFA_ROWS :                      // Single-wide tailMul with two kernels
                                                hN / nH / 2, kernelDefines(K61) + "-DMUL_LOW=1"),                       // Single-wide tailMul with one kernel
-  K(kfftMidOutGF61,        "fftmiddleout.cl", "fftMiddleOutGF61", hN / (BIG_H / SMALL_H), kernelDefines(K61) + numRegisters(MIDOUT61)),
+  K(kfftMidOutGF61,        "fftmiddleout.cl", "fftMiddleOutGF61", hN / (BIG_H / SMALL_H), kernelDefines(K61) + numRegisters(MIDOUT61) + h7Transpose(args,fft,"H7_X61",1) + nttCompileOption(args,"NVRTC_NTT_MIDDLE61") + oddMiddleFold(args,fft,true) + h7Direct(args,fft,2,61)),
   K(kfftWGF61,             "fftw.cl", "fftWGF61", hN / nW, kernelDefines(K61)),
 
   K(kfftP,                 "fftp.cl", "fftP", hN / nW, kernelDefines(KALL)),
@@ -1171,11 +1834,11 @@ Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, boo
   K(kCarryM,               "carry.cl", "carry", hN / CARRY_LEN, kernelDefines(KALL) + "-DMUL3=1"),
   K(kCarryMROE,            "carry.cl", "carry", hN / CARRY_LEN, kernelDefines(KALL) + "-DMUL3=1 -DROE=1"),
   K(kCarryLL,              "carry.cl", "carry", hN / CARRY_LEN, kernelDefines(KALL) + "-DLL=1"),
-  K(kCarryFused,           "carryfused.cl", "carryFused", WIDTH * (BIG_H + wmul) / nW, kernelDefines(KALL) + numRegisters(CARRYFUSED)),
-  K(kCarryFusedROE,        "carryfused.cl", "carryFused", WIDTH * (BIG_H + wmul) / nW, kernelDefines(KALL) + numRegisters(CARRYFUSED) + "-DROE=1"),
-  K(kCarryFusedMul,        "carryfused.cl", "carryFused", WIDTH * (BIG_H + wmul) / nW, kernelDefines(KALL) + numRegisters(CARRYFUSED) + "-DMUL3=1"),
-  K(kCarryFusedMulROE,     "carryfused.cl", "carryFused", WIDTH * (BIG_H + wmul) / nW, kernelDefines(KALL) + numRegisters(CARRYFUSED) + "-DMUL3=1 -DROE=1"),
-  K(kCarryFusedLL,         "carryfused.cl", "carryFused", WIDTH * (BIG_H + wmul) / nW, kernelDefines(KALL) + numRegisters(CARRYFUSED) + "-DLL=1"),
+  K(kCarryFused,           "carryfused.cl", "carryFused", WIDTH * (BIG_H + wmul) / nW, kernelDefines(KALL) + numRegisters(CARRYFUSED) + carrySeedOption(args, fft, nW) + (fft.shape.fft_type==FFT3161 ? nttCompileOption(args,"NVRTC_NTT_CARRY") : string{})),
+  K(kCarryFusedROE,        "carryfused.cl", "carryFused", WIDTH * (BIG_H + wmul) / nW, kernelDefines(KALL) + numRegisters(CARRYFUSED) + carrySeedOption(args, fft, nW) + (fft.shape.fft_type==FFT3161 ? nttCompileOption(args,"NVRTC_NTT_CARRY") : string{}) + "-DROE=1"),
+  K(kCarryFusedMul,        "carryfused.cl", "carryFused", WIDTH * (BIG_H + wmul) / nW, kernelDefines(KALL) + numRegisters(CARRYFUSED) + carrySeedOption(args, fft, nW) + (fft.shape.fft_type==FFT3161 ? nttCompileOption(args,"NVRTC_NTT_CARRY") : string{}) + "-DMUL3=1"),
+  K(kCarryFusedMulROE,     "carryfused.cl", "carryFused", WIDTH * (BIG_H + wmul) / nW, kernelDefines(KALL) + numRegisters(CARRYFUSED) + carrySeedOption(args, fft, nW) + (fft.shape.fft_type==FFT3161 ? nttCompileOption(args,"NVRTC_NTT_CARRY") : string{}) + "-DMUL3=1 -DROE=1"),
+  K(kCarryFusedLL,         "carryfused.cl", "carryFused", WIDTH * (BIG_H + wmul) / nW, kernelDefines(KALL) + numRegisters(CARRYFUSED) + carrySeedOption(args, fft, nW) + (fft.shape.fft_type==FFT3161 ? nttCompileOption(args,"NVRTC_NTT_CARRY") : string{}) + "-DLL=1"),
 
   K(carryB,                "carryb.cl", "carryB",   hN / CARRY_LEN, kernelDefines(KALL)),
 
@@ -1202,9 +1865,10 @@ Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, boo
   bufTrigM{shared.bufCache->middleTrig(&args, fft, SMALL_H, BIG_H / SMALL_H, WIDTH)},
   bufTrigW{shared.bufCache->smallTrig(&args, fft, WIDTH, nW, fft.shape.middle, SMALL_H, nH, tail_single_wide)},
 
-  weights{genWeights(fft, E, WIDTH, BIG_H, nW, isNvidiaGpu(shared.context->deviceId()), args.value("NTT_WEIGHT_TABLE",0)!=0)},
+  weights{genWeights(fft, E, WIDTH, BIG_H, nW, isNvidiaGpu(shared.context->deviceId()), args.value("NTT_WEIGHT_TABLE",0), carrySeedMode(args, fft, nW), hybridWeightTableMode(args, fft), h7Layout(args, fft))},
   bufConstWeights{shared.context, std::move(weights.weightsConstIF)},
   bufWeights{shared.context,      std::move(weights.weightsIF)},
+  bufSmall25{shared.context,Small25::tables(small25,E)},
 
 #define BUF(name, ...) name{profile.make(#name), &queue, __VA_ARGS__}
 
@@ -1277,6 +1941,9 @@ Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, boo
 
   if (fft.NTT_GF31) {
     kfftMidInGF31.setFixedArgs(3, bufTrigM);
+    kLinkIn.setFixedArgs(3,bufTrigM);
+    kLinkTail.setFixedArgs(3,bufTrigH);
+    kLinkOut.setFixedArgs(3,bufTrigM);
     kfftHinGF31.setFixedArgs(3, bufTrigH);
     ktailSquareZeroGF31.setFixedArgs(2, bufTrigH);
     ktailSquareGF31.setFixedArgs(3, bufTrigH);
@@ -1327,6 +1994,16 @@ Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, boo
     for (Kernel* k : {&kCarryFused, &kCarryFusedROE, &kCarryFusedMul, &kCarryFusedMulROE, &kCarryFusedLL}) k->setFixedArgs(7, bufWeights);
   }
 
+  if (small25) {
+    kSmallIn.setFixedArgs(3,bufTrigM,bufSmall25);
+    kSmallTail.setFixedArgs(3,bufTrigH,bufSmall25);
+    kSmallOut.setFixedArgs(3,bufTrigM,bufSmall25);
+    for(Kernel* k:{&kSmallCarry,&kSmallCarryROE})k->setFixedArgs(3,bufCarry,bufReady,bufTrigW,bufConstWeights,bufWeights);
+    kSmallCarry.setFixedArgs(8,bufStatsCarry,bufSmall25);
+    kSmallCarryROE.setFixedArgs(8,bufROE,bufSmall25);
+    kSmallConvert.setFixedArgs(2,bufTrigW,bufWeights,bufSmall25);
+    log("Small-25 PRP inner loop (q=39845887). Normal checks use the original fields.\n");
+  }
   carryB.setFixedArgs(1, bufCarry);
 
   kernIsEqual.setFixedArgs(2, bufTrue);
@@ -1340,9 +2017,20 @@ Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, boo
     selftestTrig();
   }
 
-  // Create aux queues.  For now, we only have one auxiliary queue.  We could do more.
   if (multi_q) {
-    auxQueues.push_back(Queue{*shared.context, args.profile, true});
+    const bool threeQueues = fieldQueueLayout == 1 || fieldQueueLayout == 4;
+    auxQueues.reserve(threeQueues ? 2 : 1);
+    auxQueues.emplace_back(*shared.context, args.profile, true);
+    if (threeQueues) auxQueues.emplace_back(*shared.context, args.profile, true);
+    fieldQueues[1] = &queue;
+    fieldQueues[2] = (fft.shape.fft_type == FFT323161 || fft.shape.fft_type == FFT3161) ? &queue : &auxQueues[0];
+    fieldQueues[3] = &auxQueues[0];
+    if (threeQueues) {
+      fieldQueues[2] = &auxQueues[1];
+    } else if (fieldQueueLayout == 2 || fieldQueueLayout == 3) {
+      fieldQueues[2] = &auxQueues[0];
+      if (fieldQueueLayout == 2) fieldQueues[3] = &queue;
+    }
   }
   if (zero_q) {
     for (size_t i = 0; i <= auxQueues.size(); ++i) { zeroQueues.push_back(Queue{*shared.context, args.profile, true}); }
@@ -1372,9 +2060,11 @@ Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, boo
       // The access-policy window is a per-STREAM setting. With MULTI_Q, GF61 work (the larger
       // share of buf1's data) runs on auxQueues[0], a separate stream from the main queue -- so
       // it must get the same window too, or its buf1 traffic gets no persisting treatment at all.
-      cudaSetL2Persistent(queue.get(), l2bufs);
-      for (auto& auxQueue : auxQueues) { cudaSetL2Persistent(auxQueue.get(), l2bufs); }
-      for (auto& zeroQueue : zeroQueues) { cudaSetL2Persistent(zeroQueue.get(), l2bufs); }
+      const auto l2ratio=args.value("L2RATIO",0),l2base=args.value("L2BASE",0);
+      if(l2ratio < -100 || l2ratio > 100 || l2base < 0 || l2base > 4)throw "Invalid window";
+      cudaSetL2Persistent(queue.get(), l2bufs,l2ratio,l2base);
+      for (auto& auxQueue : auxQueues) { cudaSetL2Persistent(auxQueue.get(), l2bufs,l2ratio,l2base); }
+      for (auto& zeroQueue : zeroQueues) { cudaSetL2Persistent(zeroQueue.get(), l2bufs,l2ratio,l2base); }
     }
 #endif
 
@@ -1414,6 +2104,35 @@ void Gpu::endBottomHalf() {
 void Gpu::replay() {
   // If there are no recorded kernels to replay, we're done
   if (recorded_kernels.size() == 0) return;
+#ifdef CUDA_BACKEND
+  const auto link=args.value("H7_LINK",0);
+  const auto lt=args.value("H7_LT",link), lo=args.value("H7_LO",link);
+  if (lt>=1 && lt<=8 && lo>=1 && lo<=8 && link<=8 && link>0 && fft.shape.fft_type==FFT323161 &&
+      fft.shape.width==512 && fft.shape.height==512 && (fft.shape.middle==7 || fft.shape.middle==6) &&
+      nH==8 && nW==8 && in_place && tail_single_kernel && !tail_single_wide &&
+      !l2_striping && multi_q && fieldQueueLayout==0 && !args.value("PDL",0) &&
+      args.value("INPLACE_TILE",16)==args.value("INPLACE_TILE31",args.value("INPLACE_TILE",16)) &&
+      recorded_kernels.size()==3 && recorded_kernel_args.size()==3 &&
+      recorded_kernels[0]==KMIDIN && recorded_kernels[1]==KTAILSQUARE && recorded_kernels[2]==KMIDOUT &&
+      recorded_kernel_args[0]==recorded_kernel_args[1] && recorded_kernel_args[1]==recorded_kernel_args[2]) {
+    auto& buf=*recorded_kernel_args[0];
+    splitQueue();
+    if (small25Square) {
+      kSmallIn(buf,buf,0u); kSmallTail(buf,buf,0u); kSmallOut(buf,buf,0u);
+    } else {
+    kLinkIn(buf,buf,0u);
+    kLinkTail(buf,buf,0u);
+    kLinkOut(buf,buf,0u);
+    }
+    for(int i=0;i<3;i++) replay_one(recorded_kernels[i],3,i,fieldQueues[3]);
+    mergeQueue();
+    static thread_local bool reported=false;
+    if(!reported){reported=true; log("Linked FP32/GF31 grid %d/%d/%d\n",link,lt,lo);}
+    recorded_kernels.clear();recorded_kernel_args.clear();
+    return;
+  }
+  if (small25Square) throw "Dual square requires linked grids";
+#endif
 
   // MULTI_Q and L2_STRIPING settings are this Gpu's (see clDefines), not args'
 
@@ -1442,19 +2161,17 @@ void Gpu::replay() {
   // workgroup size, register usage, and local memory usage.  This case requires an FFT using at least two data types.
 
   else if (multi_q && !l2_striping) {
-    // Switch tp using multiple command queues.
+    // Split all active field queues from the main stream.
     splitQueue();
-    for (int cache_group = 1; cache_group <= NUM_CACHE_GROUPS; ++cache_group) {
+    for (int pass = 1; pass <= NUM_CACHE_GROUPS; ++pass) {
+      // Layout 4 submits the longest field first, using the same independent streams as layout 1.
+      const int cache_group = fieldQueueLayout == 4 ? NUM_CACHE_GROUPS + 1 - pass : pass;
       // Check for irrelevant cache group
       if (cache_group == 1 && !(fft.FFT_FP64 || fft.FFT_FP32)) continue;
       if (cache_group == 2 && !fft.NTT_GF31) continue;
       if (cache_group == 3 && !fft.NTT_GF61) continue;
 
-      // To better balance the load on the two command queues, put a 64-bit data type in one queue and two 32-bit data types in the other queue.
-      Queue *q;
-      if (cache_group == 1) q = &queue;
-      if (cache_group == 2) q = (fft.shape.fft_type == FFT323161 || fft.shape.fft_type == FFT3161) ? &queue : &auxQueues[0];
-      if (cache_group == 3) q = &auxQueues[0];
+      Queue* const q = fieldQueues[cache_group];
 
       // Iterate over the recorded kernels.  Execute each.
       int arg = 0;
@@ -1795,6 +2512,22 @@ Queue* Gpu::zeroQueueFor(const Queue* q) {
 void Gpu::replay_one(enum BOTTOM_HALF_KERNELS kern, int cache_group, int arg, Queue *q, int base, int kernelsToExecuteX, int kernelsToExecuteY) {
   Queue* const tailQ = q ? q : &queue;
 
+  // Launch a tail kernel, in tail_split parts of consecutive workgroups (TAIL_SPLIT) unless L2 striping has already sized it.
+  // launch(b) runs the kernel with base b, the first workgroup of the part.
+  auto tailLaunch = [&](Kernel& k, Queue* tq, auto launch) {
+    k.setQueue(tq);
+    u32 const split = tail_split[cache_group];
+    if (split <= 1) { k.setKernelsToExecute(kernelsToExecuteX, kernelsToExecuteY); launch(base); return; }
+    u32 const groups = k.defaultGroups();
+    for (u32 i = 0, first = 0; i < split; ++i) {
+      u32 const end = u32(u64(groups) * (i + 1) / split);
+      if (end == first) { continue; }
+      k.setKernelsToExecute(end - first);
+      launch(first);
+      first = end;
+    }
+  };
+
   // The tail kernels: with two tail kernels (TAIL_KERNELS 1 or 3) the tail*Zero kernel does the self-paired lines.  With 11 or 13 it runs
   // in its own queue, forked from the tail queue and joined back before the next kernel there, and the tail kernel, which has more work,
   // is queued first.  Measured 2-7% faster for NTTs on a TITAN V but 3% slower for FP64, and 60-70% slower on a Radeon VII (ROCm).
@@ -1836,9 +2569,9 @@ void Gpu::replay_one(enum BOTTOM_HALF_KERNELS kern, int cache_group, int arg, Qu
     Buffer<double> const *in = buf;
     Buffer<double> const *out = in_place ? buf : &buf3;
     tailWithZero([&](Queue* tq) {
-      if (cache_group == 1) { ktailSquare.setQueue(tq); ktailSquare.setKernelsToExecute(kernelsToExecuteX, kernelsToExecuteY); ktailSquare(*out, *in, base); }
-      if (cache_group == 2) { ktailSquareGF31.setQueue(tq); ktailSquareGF31.setKernelsToExecute(kernelsToExecuteX, kernelsToExecuteY); ktailSquareGF31(*out, *in, base); }
-      if (cache_group == 3) { ktailSquareGF61.setQueue(tq); ktailSquareGF61.setKernelsToExecute(kernelsToExecuteX, kernelsToExecuteY); ktailSquareGF61(*out, *in, base); }
+      if (cache_group == 1) { tailLaunch(ktailSquare, tq, [&](u32 b) { ktailSquare(*out, *in, b); }); }
+      if (cache_group == 2) { tailLaunch(ktailSquareGF31, tq, [&](u32 b) { ktailSquareGF31(*out, *in, b); }); }
+      if (cache_group == 3) { tailLaunch(ktailSquareGF61, tq, [&](u32 b) { ktailSquareGF61(*out, *in, b); }); }
     }, [&](Queue* zq) {
       if (cache_group == 1) { ktailSquareZero.setQueue(zq); ktailSquareZero(*out, *in); }
       if (cache_group == 2) { ktailSquareZeroGF31.setQueue(zq); ktailSquareZeroGF31(*out, *in); }
@@ -1853,9 +2586,9 @@ void Gpu::replay_one(enum BOTTOM_HALF_KERNELS kern, int cache_group, int arg, Qu
     Buffer<double> const *in1 = buf;
     Buffer<double> const *out = in_place ? buf : &buf3;
     tailWithZero([&](Queue* tq) {
-      if (cache_group == 1) { ktailMul.setQueue(tq); ktailMul.setKernelsToExecute(kernelsToExecuteX, kernelsToExecuteY); ktailMul(*out, *in1, *in2, base); }
-      if (cache_group == 2) { ktailMulGF31.setQueue(tq); ktailMulGF31.setKernelsToExecute(kernelsToExecuteX, kernelsToExecuteY); ktailMulGF31(*out, *in1, *in2, base); }
-      if (cache_group == 3) { ktailMulGF61.setQueue(tq); ktailMulGF61.setKernelsToExecute(kernelsToExecuteX, kernelsToExecuteY); ktailMulGF61(*out, *in1, *in2, base); }
+      if (cache_group == 1) { tailLaunch(ktailMul, tq, [&](u32 b) { ktailMul(*out, *in1, *in2, b); }); }
+      if (cache_group == 2) { tailLaunch(ktailMulGF31, tq, [&](u32 b) { ktailMulGF31(*out, *in1, *in2, b); }); }
+      if (cache_group == 3) { tailLaunch(ktailMulGF61, tq, [&](u32 b) { ktailMulGF61(*out, *in1, *in2, b); }); }
     }, [&](Queue* zq) {
       if (cache_group == 1) { ktailMulZero.setQueue(zq); ktailMulZero(*out, *in1, *in2); }
       if (cache_group == 2) { ktailMulZeroGF31.setQueue(zq); ktailMulZeroGF31(*out, *in1, *in2); }
@@ -1870,9 +2603,9 @@ void Gpu::replay_one(enum BOTTOM_HALF_KERNELS kern, int cache_group, int arg, Qu
     Buffer<double> const *in1 = buf;
     Buffer<double> const *out = in_place ? buf : &buf3;
     tailWithZero([&](Queue* tq) {
-      if (cache_group == 1) { ktailMulLow.setQueue(tq); ktailMulLow.setKernelsToExecute(kernelsToExecuteX, kernelsToExecuteY); ktailMulLow(*out, *in1, *in2, base); }
-      if (cache_group == 2) { ktailMulLowGF31.setQueue(tq); ktailMulLowGF31.setKernelsToExecute(kernelsToExecuteX, kernelsToExecuteY); ktailMulLowGF31(*out, *in1, *in2, base); }
-      if (cache_group == 3) { ktailMulLowGF61.setQueue(tq); ktailMulLowGF61.setKernelsToExecute(kernelsToExecuteX, kernelsToExecuteY); ktailMulLowGF61(*out, *in1, *in2, base); }
+      if (cache_group == 1) { tailLaunch(ktailMulLow, tq, [&](u32 b) { ktailMulLow(*out, *in1, *in2, b); }); }
+      if (cache_group == 2) { tailLaunch(ktailMulLowGF31, tq, [&](u32 b) { ktailMulLowGF31(*out, *in1, *in2, b); }); }
+      if (cache_group == 3) { tailLaunch(ktailMulLowGF61, tq, [&](u32 b) { ktailMulLowGF61(*out, *in1, *in2, b); }); }
     }, [&](Queue* zq) {
       if (cache_group == 1) { ktailMulLowZero.setQueue(zq); ktailMulLowZero(*out, *in1, *in2); }
       if (cache_group == 2) { ktailMulLowZeroGF31.setQueue(zq); ktailMulLowZeroGF31(*out, *in1, *in2); }
@@ -1986,6 +2719,23 @@ void Gpu::carryLL(Buffer<Word>& out, Buffer<double>& in) {
   kCarryLL(out, in, updateCarryPos(1 << 2));
 }
 
+// Launch a carryFused kernel, in carry_split parts of consecutive workgroups (CARRY_SPLIT).  The parts are queued in order, so every
+// workgroup still finds the carries of the one before it ready, and the last one finds group 0 done with the lines it rewrites.
+template<typename... A> void Gpu::runCarryFused(Kernel& k, const A&... args) {
+  if (carry_split <= 1) { k(args...); return; }
+  u32 const groups = k.defaultGroups();
+  for (u32 i = 0, first = 0; i < carry_split; ++i) {
+    u32 const end = u32(u64(groups) * (i + 1) / carry_split);
+    if (end == first) { continue; }
+    k.setGroupOffset(first);
+    k.setKernelsToExecute(end - first);
+    k(args...);
+    first = end;
+  }
+  k.setGroupOffset(0);
+  k.setKernelsToExecute(groups);
+}
+
 void Gpu::carryFused(Buffer<double>& buf) {
   // This kernel always ends the "bottom half".  Replay the recorded kernel calls.
   endBottomHalf();
@@ -1993,8 +2743,13 @@ void Gpu::carryFused(Buffer<double>& buf) {
   Buffer<double> const *in = &buf;
   Buffer<double> const *out = in_place ? &buf : &buf3;
   assert(roePos <= ROE_SIZE);
-  roePos < wantROE ? kCarryFusedROE(*out, *in, roePos++)
-                   : kCarryFused(*out, *in, updateCarryPos(1 << 0));
+  if(small25Square) {
+    if(roePos<wantROE)runCarryFused(kSmallCarryROE,*out,*in,roePos++);
+    else runCarryFused(kSmallCarry,*out,*in,updateCarryPos(1<<0));
+    return;
+  }
+  roePos < wantROE ? runCarryFused(kCarryFusedROE, *out, *in, roePos++)
+                   : runCarryFused(kCarryFused, *out, *in, updateCarryPos(1 << 0));
 }
 
 void Gpu::carryFusedMul(Buffer<double>& buf) {
@@ -2004,8 +2759,8 @@ void Gpu::carryFusedMul(Buffer<double>& buf) {
   Buffer<double> const *in = &buf;
   Buffer<double> const *out = in_place ? &buf : &buf3;
   assert(roePos <= ROE_SIZE);
-  roePos < wantROE ? kCarryFusedMulROE(*out, *in, roePos++)
-                   : kCarryFusedMul(*out, *in, updateCarryPos(1 << 1));
+  roePos < wantROE ? runCarryFused(kCarryFusedMulROE, *out, *in, roePos++)
+                   : runCarryFused(kCarryFusedMul, *out, *in, updateCarryPos(1 << 1));
 }
 
 void Gpu::carryFusedLL(Buffer<double>& buf) {
@@ -2014,7 +2769,7 @@ void Gpu::carryFusedLL(Buffer<double>& buf) {
   // Like fftP, if not in place write the output to the scratch buffer
   Buffer<double> const *in = &buf;
   Buffer<double> const *out = in_place ? &buf : &buf3;
-  kCarryFusedLL(*out, *in, updateCarryPos(1 << 0));
+  runCarryFused(kCarryFusedLL, *out, *in, updateCarryPos(1 << 0));
 }
 
 
@@ -2169,6 +2924,7 @@ void Gpu::modMul(Buffer<Word>& ioA, Buffer<Word>& inB, bool mul3) {
 
 // ioA := ioA * inB; inB will end up in buf1 in the LEAD_MIDDLE state
 void Gpu::modMul(Buffer<Word>& ioA, Buffer<Word>& inB, enum LEAD_TYPE leadInB, bool mul3) {
+  if(small25Active && leadInB==LEAD_WIDTH){kSmallConvert(buf1,0u);small25Active=false;}
   if (leadInB == LEAD_NONE) fftP(buf1, inB);
   if (leadInB != LEAD_MIDDLE) fftMidIn(buf1);
   mul(ioA, buf1, buf2, mul3);
@@ -2287,7 +3043,7 @@ static vector<u32> pfaPairMap(const FFTShape& shape) {
 vector<Word> Gpu::readOut(Buffer<Word> &buf) {
   transpOut(bufAux, buf);
   vector<Word> words = readWords(bufAux);
-  if (fft.shape.isPfa()) {
+  if (fft.isPfa()) {
     vector<u32> const map = pfaPairMap(fft.shape);
     vector<Word> logical(words.size());
     for (u32 i = 0; i < map.size(); ++i) { logical[2 * map[i]] = words[2 * i]; logical[2 * map[i] + 1] = words[2 * i + 1]; }
@@ -2299,7 +3055,7 @@ vector<Word> Gpu::readOut(Buffer<Word> &buf) {
 void Gpu::writeIn(Buffer<Word>& buf, const vector<u32>& words) { writeIn(buf, expandBits(words, N, E)); }
 
 void Gpu::writeIn(Buffer<Word>& buf, vector<Word>&& words) {
-  if (fft.shape.isPfa()) {
+  if (fft.isPfa()) {
     vector<u32> const map = pfaPairMap(fft.shape);
     vector<Word> stock(words.size());
     for (u32 i = 0; i < map.size(); ++i) { stock[2 * i] = words[2 * map[i]]; stock[2 * i + 1] = words[2 * map[i] + 1]; }
@@ -2355,6 +3111,7 @@ void Gpu::exponentiate(Buffer<Word>& bufInOut, u64 exp) {
     fftP(buf1, bufInOut);
     fftMidIn(buf1);
     fftHin(buf2, buf1); // save fully FFTed "base" to buf2
+    if (l2_striping) { replay(); }
     bool midInAlreadyDone = true;
 
     int p = 63;
@@ -2405,6 +3162,18 @@ void Gpu::square(Buffer<Word>& out, Buffer<Word>& in, enum LEAD_TYPE leadIn, enu
 
   // Use CUDA graphs for some common squarings
   // NOTE: assumes that if doLL is set, it will always be set
+  const bool privateOutput=small25 && !doLL && !doMul3 && leadOut==LEAD_WIDTH;
+  const bool privateSquare=privateOutput && leadIn==LEAD_WIDTH;
+  // Keep the private field only for successive PRP squares. Enter and
+  // leave at the width boundary. Never expose it to external products,
+  // an LL subtraction, a multiply-by-three, or a saved residue.
+  if (small25) {
+    if(leadIn!=LEAD_WIDTH)small25Active=false;
+    if(small25Active!=privateSquare) {
+      kSmallConvert(buf1,privateSquare?1u:0u);
+      small25Active=privateSquare;
+    }
+  }
   bool graph_recording = false;
   Graph *graph = NULL;
   if (use_graphs && (&out == &bufData || &out == &bufAux) && &in == &out && leadIn == LEAD_WIDTH && leadOut == LEAD_WIDTH && !doMul3) {
@@ -2430,6 +3199,7 @@ void Gpu::square(Buffer<Word>& out, Buffer<Word>& in, enum LEAD_TYPE leadIn, enu
   // If leadIn is LEAD_WIDTH, buf1 (or buf3 if not in place) contains the input data, squaring starts at fftMidIn
   // If leadIn is LEAD_MIDDLE, buf1 contains the input data, squaring starts at tailSquare
   // If leadOut is LEAD_WIDTH, then buf1 (or buf3 if not in place) will contain the output of carryFused -- to be used as input to the next squaring.
+  small25Square=privateSquare;
   if (leadIn == LEAD_NONE) fftP(buf1, in);
   if (leadIn != LEAD_MIDDLE) fftMidIn(buf1);
   tailSquare(buf1);
@@ -2461,6 +3231,11 @@ void Gpu::square(Buffer<Word>& out, Buffer<Word>& in, enum LEAD_TYPE leadIn, enu
   }
 
   // End CUDA graph recording (and execute the just recorded graph)
+  small25Square=false;
+  if (privateOutput && !small25Active) {
+    kSmallConvert(buf1,1u);
+    small25Active=true;
+  }
   if (graph_recording) {
     graph->endRecording(&queue);
     graph->launch(&queue);
@@ -2947,6 +3722,8 @@ double Gpu::timePRP(int quick) {        // Quick varies from 1 (slowest, longest
   u32 blockSize{}, iters{}, warmup{};
   u32 const graphBatch = std::clamp(args.value("GRAPH_BATCH", 1), 1, 256);
   bool const graphTail = args.value("GRAPH_TAIL", 0);
+  int const graphPriority = args.value("GRAPH_PRIORITY", -1);
+  int const graphOrder = args.value("GRAPH_ORDER", -1);
 
   if (quick == 10)     iters =   400, blockSize = 200;
   else if (quick == 9) iters =   600, blockSize = 300;
@@ -2993,7 +3770,7 @@ double Gpu::timePRP(int quick) {        // Quick varies from 1 (slowest, longest
   bool const batch = graphBatch > 1 && use_graphs && !useLongCarry && !args.profile &&
                      !(statsBits & 1) && graph_square[1].isRecorded();
   if (batch) {
-    for (u32 n = graphBatch; n > 1; n = graphTail ? n / 2 : 1) graph_square[1].prepareRepeated(n);
+    for (u32 n = graphBatch; n > 1; n = graphTail ? n / 2 : 1) graph_square[1].prepareRepeated(n, graphPriority, graphOrder);
   }
   // Per-kernel times (with profiling, as -tune regs uses) count only the timed iterations: the warmup holds each kernel's first launch,
   // whose one-time costs would otherwise add several percent to a short timing
@@ -3008,7 +3785,7 @@ double Gpu::timePRP(int quick) {        // Quick varies from 1 (slowest, longest
         u32 const remaining = blockSize - 1 - k % blockSize;
         if (graphTail) while (count > remaining) count /= 2;
         if (count > 1 && count <= remaining) {
-          graph_square[1].launchRepeated(&queue, count);
+          graph_square[1].launchRepeated(&queue, count, graphPriority, graphOrder);
           queue.incSquareCount(count);
           k += count;
           continue;
@@ -3018,8 +3795,11 @@ double Gpu::timePRP(int quick) {        // Quick varies from 1 (slowest, longest
       leadIn = leadOut;
       ++k;
     }
-    square(bufData, bufData, leadIn, LEAD_NONE);
-    leadIn = LEAD_NONE;
+    // Production passes a width-transformed residue directly to the next
+    // block's check-product update. Only the final residue must be in words.
+    LEAD_TYPE const boundaryOut = k + 1 == iters ? LEAD_NONE : leadOut;
+    square(bufData, bufData, leadIn, boundaryOut);
+    leadIn = boundaryOut;
     ++k;
 
     if (k >= iters) { break; }
@@ -3117,6 +3897,8 @@ PRPResult Gpu::isPrimePRP([[maybe_unused]] const Task& task) {
   const u64 startK = k;
   u32 const graphBatch = std::clamp(args.value("GRAPH_BATCH", 1), 1, 256);
   bool const graphTail = args.value("GRAPH_TAIL", 0);
+  int const graphPriority = args.value("GRAPH_PRIORITY", -1);
+  int const graphOrder = args.value("GRAPH_ORDER", -1);
   IterationTimer iterationTimer{k};
 
   wantROE = 0; // skip the initial iterations
@@ -3144,7 +3926,7 @@ PRPResult Gpu::isPrimePRP([[maybe_unused]] const Task& task) {
         k % blockSize && k + repeat < roundUp(k + 1, blockSize) &&
         k + repeat < persistK && k + repeat < kEnd &&
         (!args.iters || k + repeat - startK < args.iters)) {
-      graph_square[1].launchRepeated(&queue, repeat);
+      graph_square[1].launchRepeated(&queue, repeat, graphPriority, graphOrder);
       queue.incSquareCount(repeat);
       k += repeat;
       continue;
@@ -3170,13 +3952,13 @@ PRPResult Gpu::isPrimePRP([[maybe_unused]] const Task& task) {
     leadIn = leadOut;
 
     if (k == persistK) {
-      vector<Word> const rawData = readChecked(bufData);
+      vector<Word> rawData = readChecked(bufData);
       if (rawData.empty()) {
         log("Data error ZERO\n");
         ++nErrors;
         goto reload;
       }
-      (*background)([=, this] {
+      (*background)([=, this, rawData = std::move(rawData)] {
         try {
           ProofSet::save(E, power, k, compactBits(rawData, E));
         } catch (const FileError&) {
@@ -3216,7 +3998,7 @@ PRPResult Gpu::isPrimePRP([[maybe_unused]] const Task& task) {
     if (proofSaveFailed) { throw "proof residue write failed"; }
 
     if (!doCheck) {
-      (*background)([=, this] {
+      (*background)([=, this, rawCheck = std::move(rawCheck)] {
         if (proofSaveFailed) { return; }
         getSaver()->saveUnverified({.exponent=E, .k=k, .blockSize=blockSize, .res64=res, .check=compactBits(rawCheck, E), .nErrors=nErrors,
                                     .elapsed=elapsedBefore + elapsedTimer.at()});

@@ -6,6 +6,7 @@
 #endif
 // Copyright (C) Mihai Preda and George Woltman
 
+#define MIDDLE_KERNEL 1   // see weakModM61 and middleMul
 #include "base.cl"
 #include "fft-middle.cl"
 
@@ -139,7 +140,7 @@ KERNEL_CAP(OUT_WG) fftMiddleOut(P(T2) out, CP(T2) in, u32 base, Trig trig) {
 
 #if MIDDLE_OUT_LDS_TRANSPOSE
   // Transpose the x and y values
-  local F lds[OUT_WG / 2 * (MIDDLE <= 16 ? 2 * MIDDLE : MIDDLE)];
+  local F lds[OUT_WG / 2 * (MIDDLE <= 16 ? 2 * MIDDLE : (MIDDLE + 1) / 2 * 2)];
   middleShuffle(lds, u, OUT_WG, OUT_SIZEX, MIDDLE <= 16, x);   // With PFA, also rotates the rows (not above MIDDLE 16, see pfaMiddleOut)
   outF2 += me;  // Threads write sequentially to memory since x and y values are already transposed
 #else
@@ -206,7 +207,7 @@ KERNEL_CAP(OUT_WG) fftMiddleOutGF31(P(T2) out, CP(T2) in, u32 base, Trig trig) {
 
 #if MIDDLE_OUT_LDS_TRANSPOSE
   // Transpose the x and y values
-  local Z31 lds[OUT_WG / 2 * (MIDDLE <= 16 ? 2 * MIDDLE : MIDDLE)];
+  local Z31 lds[OUT_WG / 2 * (MIDDLE <= 16 ? 2 * MIDDLE : (MIDDLE + 1) / 2 * 2)];
   middleShuffle(lds, u, OUT_WG, OUT_SIZEX, MIDDLE <= 16, x);   // With PFA, also rotates the rows (not above MIDDLE 16, see pfaMiddleOut)
   out31 += me;  // Threads write sequentially to memory since x and y values are already transposed
 #else
@@ -370,7 +371,7 @@ KERNEL_CAP((INPLACE_TILE*INPLACE_TILE)) fftMiddleOut(P(T2) out, P(T2) in, u32 ba
   double factor = 1.0 / (4 * 4 * NWORDS);
 
 #if PFA
-  pfaMiddleOut(u, y, x, factor, trig, true);       // y is the width position, x the height position
+  pfaMiddleOut(u, y, x, factor, trig, false);      // y is the width position, x the height position.  writeMiddleOutLine rotates the rows
 #else
   middleMul2(u, y, x, factor, trig);
 #endif
@@ -393,7 +394,12 @@ KERNEL_CAP((INPLACE_TILE*INPLACE_TILE)) fftMiddleOut(P(T2) out, P(T2) in, u32 ba
 
 #if FFT_FP32
 
+#if H7_LINK
+void linkBodyFP(P(T2) out, P(T2) in, u32 base, Trig trig,u32 linkGroup) {
+#else
 KERNEL_CAP((INPLACE_TILE*INPLACE_TILE)) fftMiddleOut(P(T2) out, P(T2) in, u32 base, Trig trig) {
+  u32 linkGroup=get_group_id(0);
+#endif
   assert(out == in);
   F2 u[MIDDLE];
 
@@ -401,7 +407,7 @@ KERNEL_CAP((INPLACE_TILE*INPLACE_TILE)) fftMiddleOut(P(T2) out, P(T2) in, u32 ba
   P(F2) outF2 = (P(F2)) out;
   TrigFP32 trigF2 = (TrigFP32) trig;
 
-  u32 g = get_group_id(0);
+  u32 g = linkGroup;
 #if L2_STRIPING
   u32 startx, starty;
   map_striping_group_id(base, g, &startx, &starty);
@@ -416,12 +422,35 @@ KERNEL_CAP((INPLACE_TILE*INPLACE_TILE)) fftMiddleOut(P(T2) out, P(T2) in, u32 ba
 #endif
 
   u32 me = get_local_id(0);
+#if HAS_PTX >= 700 && !L2_STRIPING && (INPLACE_TILE == 8 || INPLACE_TILE == 16) && (H7_STORE32 & 7) && (H7_STORE32 & 7) <= 5 && !H7_X32
+  // A warp owns a contiguous group of smaller rectangles. In
+  // layout 5 the two 4x4 squares in each warp are a transposed
+  // pair or two diagonal squares, closed under the permutation.
+  const u32 size=INPLACE_TILE, layout=H7_STORE32&7;
+  u32 ix,iy;
+  if (layout==5) {
+    const u32 block=me>>5, halfId=(me>>4)&1;
+    const u32 delta=(size==8)?block:(block>>1), v=block&1;
+    const u32 col=size==8?halfId:(delta<2?2*v+halfId:2*halfId+(v^((delta&1)*halfId)));
+    ix=4*col+(me&3); iy=4*(col^delta)+((me>>2)&3);
+  } else {
+    const u32 w=layout==1?size:layout==2?8:layout==3?4:(size==8?4:2);
+    const u32 h=32/w, block=me>>5;
+    ix=(block%(size/w))*w+(me%w);
+    iy=(block/(size/w))*h+((me&31)/w);
+  }
+  u32 x=startx+ix, y=starty+iy;
+#else
   u32 x = startx + me % INPLACE_TILE;
   u32 y = starty + me / INPLACE_TILE;
+#endif
 
   dependentLaunchWait();   // Previous kernel was tailSquareFP32 that launched dependents before writing FP64 data
 
   readMiddleOutLine(u, inF2, y, x);
+#if HAS_PTX >= 700 && !L2_STRIPING && (INPLACE_TILE == 8 || INPLACE_TILE == 16) && (H7_STORE32 & 7) && (H7_STORE32 & 7) <= 5 && !H7_X32 && (H7_STORE32 & 8)
+  if (layout==5) __syncwarp(0xffffffffu); else __syncthreads();
+#endif
 
 #if !PFA
   middleMul(u, x, trigF2);
@@ -433,18 +462,40 @@ KERNEL_CAP((INPLACE_TILE*INPLACE_TILE)) fftMiddleOut(P(T2) out, P(T2) in, u32 ba
   const float factor = 1.0f / (NWORDS * 2);
 
 #if PFA
-  pfaMiddleOut(u, y, x, factor, trigF2, true);       // y is the width position, x the height position
+  pfaMiddleOut(u, y, x, factor, trigF2, false);      // y is the width position, x the height position.  writeMiddleOutLine rotates the rows
 #else
   middleMul2(u, y, x, factor, trigF2);
 #endif
 
   dependentLaunch();       // Next kernel will be carryFused which must dependentLaunchWait before reading data
 
+#if HAS_PTX >= 700 && !L2_STRIPING && (INPLACE_TILE == 8 || INPLACE_TILE == 16) && (H7_STORE32 & 7) && (H7_STORE32 & 7) <= 5 && !H7_X32
+  // Every source address in the tile has been consumed. Each
+  // lane can now write its seven rows at the transposed address.
+#if !(H7_STORE32 & 8)
+  if (layout==5) __syncwarp(0xffffffffu); else __syncthreads();
+#endif
+  writeMiddleOutLine(inF2, u, starty+ix, startx+iy);
+#else
   // Transpose the x and y values
-  local F2 lds[(INPLACE_TILE*INPLACE_TILE)];
+#if H7_X32 == 1
+  local F2 lds[(INPLACE_TILE*INPLACE_TILE)*MIDDLE];
+  const u32 area = INPLACE_TILE*INPLACE_TILE;
+  u32 p1,p2;
+  middleShuffleIdx(area,INPLACE_TILE,&p1,&p2);
+  for (u32 i=0;i<MIDDLE;++i) lds[MIDDLE_IN_INDEX(i,x)*area+p1]=u[i];
+  bar();
+  for (u32 i=0;i<MIDDLE;++i) u[i]=lds[i*area+p2];
+#elif H7_X32 == 2
+  local F lds[(INPLACE_TILE*INPLACE_TILE)*MIDDLE];
+  middleShuffle(lds,u,INPLACE_TILE*INPLACE_TILE,INPLACE_TILE,true,x);
+#else
+  local F2 lds[(INPLACE_TILE*INPLACE_TILE)*XBUF32];
   middleShuffle(lds, u);
+#endif
 
   writeMiddleOutLine(outF2, u, y, x);
+#endif
 }
 
 #endif
@@ -456,15 +507,24 @@ KERNEL_CAP((INPLACE_TILE*INPLACE_TILE)) fftMiddleOut(P(T2) out, P(T2) in, u32 ba
 
 #if NTT_GF31
 
+#if H7_LINK
+void linkBodyInteger(P(T2) out, P(T2) in, u32 base, Trig trig,u32 linkGroup) {
+#else
 KERNEL_CAP((INPLACE_TILE31*INPLACE_TILE31)) fftMiddleOutGF31(P(T2) out, P(T2) in, u32 base, Trig trig) {
+  u32 linkGroup=get_group_id(0);
+#endif
   assert(out == in);
   GF31 u[MIDDLE];
 
   P(GF31) in31 = (P(GF31)) (in + DISTGF31);
   P(GF31) out31 = (P(GF31)) (out + DISTGF31);
+#if QR25
+  TrigGF31 trig31=(TrigGF31)trig;
+#else
   TrigGF31 trig31 = (TrigGF31) (trig + DISTMTRIGGF31);
+#endif
 
-  u32 g = get_group_id(0);
+  u32 g = linkGroup;
 #if L2_STRIPING
   u32 startx, starty;
   map_striping_group_id(base, g, &startx, &starty);
@@ -479,12 +539,35 @@ KERNEL_CAP((INPLACE_TILE31*INPLACE_TILE31)) fftMiddleOutGF31(P(T2) out, P(T2) in
 #endif
 
   u32 me = get_local_id(0);
+#if HAS_PTX >= 700 && !L2_STRIPING && (INPLACE_TILE31 == 8 || INPLACE_TILE31 == 16) && (H7_STORE31 & 7) && (H7_STORE31 & 7) <= 5 && !NTT_MIDDLE_TRANSPOSE(NTT_TRANSPOSE31)
+  // A warp owns a contiguous group of smaller rectangles. In
+  // layout 5 the two 4x4 squares in each warp are a transposed
+  // pair or two diagonal squares, closed under the permutation.
+  const u32 size=INPLACE_TILE31, layout=H7_STORE31&7;
+  u32 ix,iy;
+  if (layout==5) {
+    const u32 block=me>>5, halfId=(me>>4)&1;
+    const u32 delta=(size==8)?block:(block>>1), v=block&1;
+    const u32 col=size==8?halfId:(delta<2?2*v+halfId:2*halfId+(v^((delta&1)*halfId)));
+    ix=4*col+(me&3); iy=4*(col^delta)+((me>>2)&3);
+  } else {
+    const u32 w=layout==1?size:layout==2?8:layout==3?4:(size==8?4:2);
+    const u32 h=32/w, block=me>>5;
+    ix=(block%(size/w))*w+(me%w);
+    iy=(block/(size/w))*h+((me&31)/w);
+  }
+  u32 x=startx+ix, y=starty+iy;
+#else
   u32 x = startx + me % INPLACE_TILE31;
   u32 y = starty + me / INPLACE_TILE31;
+#endif
 
   dependentLaunchWait();   // Previous kernel was tailSquareGF31 that launched dependents before writing GF31 data
 
   readMiddleOutLine(u, in31, y, x);
+#if HAS_PTX >= 700 && !L2_STRIPING && (INPLACE_TILE31 == 8 || INPLACE_TILE31 == 16) && (H7_STORE31 & 7) && (H7_STORE31 & 7) <= 5 && !NTT_MIDDLE_TRANSPOSE(NTT_TRANSPOSE31) && (H7_STORE31 & 8)
+  if (layout==5) __syncwarp(0xffffffffu); else __syncthreads();
+#endif
 
 #if !PFA
   middleMul(u, x, trig31);
@@ -493,29 +576,69 @@ KERNEL_CAP((INPLACE_TILE31*INPLACE_TILE31)) fftMiddleOutGF31(P(T2) out, P(T2) in
 #endif
 
 #if PFA
-  pfaMiddleOut(u, y, x, trig31, !(PFA == 7 && MIDDLE == 7 && NTT_TRANSPOSE31));       // y is the width position, x the height position
+#if QR25
+  runQMiddle(u,y,x,trig31,true);
+#else
+  pfaMiddleOut(u, y, x, trig31, false);      // y is the width position, x the height position.  writeMiddleOutLine rotates the rows
+#endif
 #else
   middleMul2(u, y, x, trig31);
 #endif
 
   dependentLaunch();       // Next kernel will be carryFused which must dependentLaunchWait before reading data
 
+#if HAS_PTX >= 700 && !L2_STRIPING && (INPLACE_TILE31 == 8 || INPLACE_TILE31 == 16) && (H7_STORE31 & 7) && (H7_STORE31 & 7) <= 5 && !NTT_MIDDLE_TRANSPOSE(NTT_TRANSPOSE31)
+  // Every source address in the tile has been consumed. Each
+  // lane can now write its seven rows at the transposed address.
+#if !(H7_STORE31 & 8)
+  if (layout==5) __syncwarp(0xffffffffu); else __syncthreads();
+#endif
+  writeMiddleOutLine(in31, u, starty+ix, startx+iy);
+#else
   // Transpose the x and y values
-#if PFA == 7 && MIDDLE == 7 && NTT_TRANSPOSE31
-#if NTT_TRANSPOSE31 == 1
-  local GF31 lds[(INPLACE_TILE31*INPLACE_TILE31)*MIDDLE];
+#if NTT_MIDDLE_TRANSPOSE(NTT_TRANSPOSE31)
+#if NTT_MIDDLE_TRANSPOSE(NTT_TRANSPOSE31) == 1
+  local GF31 lds[(INPLACE_TILE31*INPLACE_TILE31)*NTT_TILE_ROWS(NTT_TRANSPOSE31)];
   middleShuffleTile31(lds,u,true,x);
 #else
   local Z31 lds[(INPLACE_TILE31*INPLACE_TILE31)*MIDDLE];
   middleShuffle(lds,u,(INPLACE_TILE31*INPLACE_TILE31),INPLACE_TILE31,true,x);
 #endif
 #else
-  local GF31 lds[(INPLACE_TILE31*INPLACE_TILE31)];
+  local GF31 lds[(INPLACE_TILE31*INPLACE_TILE31)*XBUF31];
   middleShuffle(lds, u);
 #endif
 
   writeMiddleOutLine(out31, u, y, x);
+#endif
 }
+#if H7_LINK
+// Two fields use independent blocks. Both have the same 512x7x512
+// geometry but retain their original, different PFA partner mappings.
+KERNEL_CAP((INPLACE_TILE31*INPLACE_TILE31)) fftMiddleOutGF31(P(T2) out, P(T2) in, u32 base, Trig trig
+#if QR25
+    ,Trig qtab
+#endif
+  ) {
+  const u32 block=get_group_id(0);
+  const u32 n=WIDTH*SMALL_HEIGHT/(INPLACE_TILE*INPLACE_TILE);
+#if (H7_LINK & 3) == 3
+  const bool isF=block<n;
+  const u32 id=isF?block:block-n;
+#else
+  const u32 tile=(H7_LINK & 3)==1 ? 1 : ((H7_LINK & 3)==2 ? 16 : 64);
+  const bool isF=(block&tile)==0;
+  const u32 id=(block/(tile*2))*tile+(block&(tile-1));
+#endif
+  if (isF != (H7_LINK > 4)) linkBodyFP(out,in,base,trig,id);
+#if QR25
+  else linkBodyInteger(out,in,base,qtab,id);
+#else
+  else linkBodyInteger(out,in,base,trig,id);
+#endif
+}
+#endif
+
 
 #endif
 
@@ -549,12 +672,35 @@ KERNEL_CAP((INPLACE_TILE61*INPLACE_TILE61)) fftMiddleOutGF61(P(T2) out, P(T2) in
 #endif
 
   u32 me = get_local_id(0);
+#if HAS_PTX >= 700 && !L2_STRIPING && (INPLACE_TILE61 == 8 || INPLACE_TILE61 == 16) && (H7_STORE61 & 7) && (H7_STORE61 & 7) <= 5 && !NTT_MIDDLE_TRANSPOSE(NTT_TRANSPOSE61)
+  // A warp owns a contiguous group of smaller rectangles. In
+  // layout 5 the two 4x4 squares in each warp are a transposed
+  // pair or two diagonal squares, closed under the permutation.
+  const u32 size=INPLACE_TILE61, layout=H7_STORE61&7;
+  u32 ix,iy;
+  if (layout==5) {
+    const u32 block=me>>5, halfId=(me>>4)&1;
+    const u32 delta=(size==8)?block:(block>>1), v=block&1;
+    const u32 col=size==8?halfId:(delta<2?2*v+halfId:2*halfId+(v^((delta&1)*halfId)));
+    ix=4*col+(me&3); iy=4*(col^delta)+((me>>2)&3);
+  } else {
+    const u32 w=layout==1?size:layout==2?8:layout==3?4:(size==8?4:2);
+    const u32 h=32/w, block=me>>5;
+    ix=(block%(size/w))*w+(me%w);
+    iy=(block/(size/w))*h+((me&31)/w);
+  }
+  u32 x=startx+ix, y=starty+iy;
+#else
   u32 x = startx + me % INPLACE_TILE61;
   u32 y = starty + me / INPLACE_TILE61;
+#endif
 
   dependentLaunchWait();   // Previous kernel was tailSquareGF61 that launched dependents before writing GF61 data
 
   readMiddleOutLine(u, in61, y, x);
+#if HAS_PTX >= 700 && !L2_STRIPING && (INPLACE_TILE61 == 8 || INPLACE_TILE61 == 16) && (H7_STORE61 & 7) && (H7_STORE61 & 7) <= 5 && !NTT_MIDDLE_TRANSPOSE(NTT_TRANSPOSE61) && (H7_STORE61 & 8)
+  if (layout==5) __syncwarp(0xffffffffu); else __syncthreads();
+#endif
 
 #if !PFA
   middleMul(u, x, trig61);
@@ -563,28 +709,40 @@ KERNEL_CAP((INPLACE_TILE61*INPLACE_TILE61)) fftMiddleOutGF61(P(T2) out, P(T2) in
 #endif
 
 #if PFA
-  pfaMiddleOut(u, y, x, trig61, !(PFA == 7 && MIDDLE == 7 && NTT_TRANSPOSE61));       // y is the width position, x the height position
+  pfaMiddleOut(u, y, x, trig61, false);      // y is the width position, x the height position.  writeMiddleOutLine rotates the rows
+#if HAS_ASM    // Keep writeMiddleOutLine's row addresses out of the radix-PFA (else up to 256 VGPRs and scratch at MIDDLE 15 on gfx1100)
+  for (u32 i = 0; i < MIDDLE; ++i) { OPAQUE(u[i].x); OPAQUE(u[i].y); }
+#endif
 #else
   middleMul2(u, y, x, trig61);
 #endif
 
   dependentLaunch();       // Next kernel will be carryfused which must dependentLaunchWait before reading data
 
+#if HAS_PTX >= 700 && !L2_STRIPING && (INPLACE_TILE61 == 8 || INPLACE_TILE61 == 16) && (H7_STORE61 & 7) && (H7_STORE61 & 7) <= 5 && !NTT_MIDDLE_TRANSPOSE(NTT_TRANSPOSE61)
+  // Every source address in the tile has been consumed. Each
+  // lane can now write its seven rows at the transposed address.
+#if !(H7_STORE61 & 8)
+  if (layout==5) __syncwarp(0xffffffffu); else __syncthreads();
+#endif
+  writeMiddleOutLine(in61, u, starty+ix, startx+iy);
+#else
   // Transpose the x and y values
-#if PFA == 7 && MIDDLE == 7 && NTT_TRANSPOSE61
-#if NTT_TRANSPOSE61 == 1
-  local GF61 lds[(INPLACE_TILE61*INPLACE_TILE61)*MIDDLE];
+#if NTT_MIDDLE_TRANSPOSE(NTT_TRANSPOSE61)
+#if NTT_MIDDLE_TRANSPOSE(NTT_TRANSPOSE61) == 1
+  local GF61 lds[(INPLACE_TILE61*INPLACE_TILE61)*NTT_TILE_ROWS(NTT_TRANSPOSE61)];
   middleShuffleTile61(lds,u,true,x);
 #else
   local Z61 lds[(INPLACE_TILE61*INPLACE_TILE61)*MIDDLE];
   middleShuffle(lds,u,(INPLACE_TILE61*INPLACE_TILE61),INPLACE_TILE61,true,x);
 #endif
 #else
-  local GF61 lds[(INPLACE_TILE61*INPLACE_TILE61)];
+  local GF61 lds[(INPLACE_TILE61*INPLACE_TILE61)*XBUF61];
   middleShuffle(lds, u);
 #endif
 
   writeMiddleOutLine(out61, u, y, x);
+#endif
 }
 
 #endif

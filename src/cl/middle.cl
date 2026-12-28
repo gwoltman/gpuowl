@@ -1,4 +1,7 @@
-// The memory-layout examples below describe the default 16x16 tiles. INPLACE_TILE31 and INPLACE_TILE61 vary tile dimensions, not element sizes.
+// The memory-layout examples below describe default 16x16 tiles. expand.cl
+// supplies this field's tile and transpose mode: FP32/FP64 use INPLACE_TILE,
+// while GF31/GF61 use their independent integer settings. A shared carry kernel
+// can instantiate several fields with different tile sizes.
 // Copyright (C) Mihai Preda and George Woltman
 
 #if !IN_WG
@@ -694,8 +697,8 @@ void OVERLOAD readCarryFusedLine(CP(F2_GF31) in, F2_GF31 *u, u32 line, u32 me) {
 //#define SIZEM   (MIDDLE * SIZEB + (1 - (MIDDLE & 1)) * 16)     // Pad 256 bytes if MIDDLE is even
 // Place middle rows after all width rows
 #define SIZEBLK   (SMALL_HEIGHT + 0)                           // No pad needed when swizzling
-#define SIZEW   (INPLACE_TILE61 * SIZEBLK + INPLACE_TILE61)                            // Pad 256 bytes
-#define SIZEM   (WIDTH / INPLACE_TILE61 * SIZEW + INPLACE_TILE61)                      // Pad 256 bytes
+#define SIZEW   (EXPAND_INPLACE_TILE * SIZEBLK + EXPAND_INPLACE_TILE)                            // Pad 256 bytes
+#define SIZEM   (WIDTH / EXPAND_INPLACE_TILE * SIZEW + EXPAND_INPLACE_TILE)                      // Pad 256 bytes
 #define SWIZ(a,m) ((m) ^ (a))                                  // Swizzle 16 rows (remove "^ (a)" to turn swizzling off)
 #else                                                          // AMD friendly padding
 // Place middle rows after first 16 rows
@@ -704,9 +707,66 @@ void OVERLOAD readCarryFusedLine(CP(F2_GF31) in, F2_GF31 *u, u32 line, u32 me) {
 //#define SIZEW   (MIDDLE * SIZEM + (1 - (MIDDLE & 1)) * 16)     // Pad 256 bytes if MIDDLE is even
 // Place middle rows after all width rows
 #define SIZEBLK (SMALL_HEIGHT + 0)                             // No pad needed when swizzling
-#define SIZEW   (INPLACE_TILE61 * SIZEBLK + INPLACE_TILE61)                            // Pad 256 bytes
-#define SIZEM   (WIDTH / INPLACE_TILE61 * SIZEW + 0)                       // Pad 0 bytes
+#define SIZEW   (EXPAND_INPLACE_TILE * SIZEBLK + EXPAND_INPLACE_TILE)                            // Pad 256 bytes
+#define SIZEM   (WIDTH / EXPAND_INPLACE_TILE * SIZEW + 0)                       // Pad 0 bytes
 #define SWIZ(a,m) ((m) ^ (a))                                  // Swizzle 16 rows (remove "^ (a)" to turn swizzling off)
+#endif
+
+// Optionally keep the MIDDLE tile planes of each width slab adjacent.
+// The new stride fits within the original padding allowance.
+#if INPLACE == 1 && PFA && WIDTH==512 && SMALL_HEIGHT==512 && (PFA_SLAB & 2)
+#undef SIZEW
+#undef SIZEM
+#define SIZEM (EXPAND_INPLACE_TILE * (SMALL_HEIGHT + 1))
+#define SIZEW (MIDDLE * SIZEM)
+#endif
+#if LAYOUT61 && INPLACE==1 && PFA && WIDTH==512 && SMALL_HEIGHT==512
+#undef SIZEBLK
+#undef SWIZ
+#undef SIZEM
+#undef SIZEW
+#define HOW (LAYOUT61 & 7)
+#define ROWLEN ((512*EXPAND_INPLACE_TILE) + ((LAYOUT61&8)?0:((LAYOUT61&16)?8:EXPAND_INPLACE_TILE)))
+#if PFA_SLAB & 2
+#define SIZEM ROWLEN
+#define SIZEW (MIDDLE*SIZEM)
+#else
+#define SIZEW ROWLEN
+#define SIZEM (WIDTH/EXPAND_INPLACE_TILE*SIZEW)
+#endif
+#if LAYOUT61 >= 32
+#undef ROWLEN
+#define ROWLEN ((512u*EXPAND_INPLACE_TILE)+((LAYOUT61&128)?EXPAND_INPLACE_TILE:0))
+#define SIZEBLK 0u
+#define GRP (1u<<(LAYOUT61&7))
+#define AX(a,m) ((a)^((LAYOUT61&64)?((m)&(EXPAND_INPLACE_TILE-1)):0u))
+#define YY(a,m) ((m)^((LAYOUT61&16)?(a):0u)^((LAYOUT61&8)?((a)&(GRP-1)):0u))
+#define SWIZ(a,m) ((YY(AX(a,m),m)/GRP)*GRP*EXPAND_INPLACE_TILE+AX(a,m)*GRP+(YY(AX(a,m),m)%GRP))
+#elif HOW == 0
+#define SIZEBLK 512u
+#define SWIZ(a,m) ((m)^(a))
+#elif HOW == 1
+#define SIZEBLK 512u
+#define SWIZ(a,m) (m)
+#elif HOW == 2
+#define SIZEBLK EXPAND_INPLACE_TILE
+#define SWIZ(a,m) ((m)*EXPAND_INPLACE_TILE)
+#elif HOW == 3
+#define SIZEBLK 0u
+#define SWIZ(a,m) (((m)*EXPAND_INPLACE_TILE)+(((a)^(m))&(EXPAND_INPLACE_TILE-1)))
+#elif HOW == 4
+#define SIZEBLK 0u
+#define SWIZ(a,m) (((m)/2u)*(2u*EXPAND_INPLACE_TILE)+(a)*2u+((m)&1u))
+#elif HOW == 5
+#define SIZEBLK 0u
+#define SWIZ(a,m) (((m)/4u)*(4u*EXPAND_INPLACE_TILE)+(a)*4u+(((m)^(a))&3u))
+#elif HOW == 6
+#define SIZEBLK 512u
+#define SWIZ(a,m) ((m)^((a)*(32/EXPAND_INPLACE_TILE)))
+#else
+#define SIZEBLK 0u
+#define SWIZ(a,m) ((((a)>>1)*2u)*(512/EXPAND_INPLACE_TILE)+2u*(m)+((a)&1u))
+#endif
 #endif
 
 //      me        ranges 0...WIDTH/NW-1 (multiples of BIG_HEIGHT)
@@ -714,19 +774,61 @@ void OVERLOAD readCarryFusedLine(CP(F2_GF31) in, F2_GF31 *u, u32 line, u32 me) {
 //      line      ranges 0...BIG_HEIGHT-1 (multiples of one)
 
 // Read a line for carryFused or FFTW.  This line was written by writeMiddleOutLine above.
+
+#if WEAVE61 && INPLACE == 1 && PFA && WIDTH == 512 && SMALL_HEIGHT == 512 && (EXPAND_INPLACE_TILE == 8 || EXPAND_INPLACE_TILE == 16)
+#undef SIZEW
+#undef SIZEBLK
+#undef SIZEM
+#undef SWIZ
+#define WV WEAVE61
+#define WK (1u << (WV&3))
+#define WJ (1u << ((WV>>2)&7))
+#if WK*EXPAND_INPLACE_TILE>64 || WJ>32 || NW!=8 || ((WV&64) && (WV&256))
+#error Unsupported weave pattern
+#endif
+#define WP (EXPAND_INPLACE_TILE*(512u+((WV&256)?1u:0u)))
+#define WR (WK*WJ*EXPAND_INPLACE_TILE)
+#define SIZEBLK (WR)
+#if WV&64
+#define SIZEW (MIDDLE*WP)
+#define SIZEM (WR*EXPAND_INPLACE_TILE)
+#define WMJ MIDDLE
+#elif PFA_SLAB & 2
+#define SIZEW (MIDDLE*WP)
+#define SIZEM (WK*WP)
+#define WMJ 1u
+#else
+#define SIZEW WP
+#define SIZEM ((WIDTH/EXPAND_INPLACE_TILE)*SIZEW)
+#define WMJ 1u
+#endif
+#define WIDX(w) (((w)/WK)*(WK*SIZEW)+((w)%WK)*((WV&32)?WJ:1u)*EXPAND_INPLACE_TILE)
+#define WMASK(a,b) ((b)^((WV&128)?((a)&(WJ-1)):0u))
+#define SWIZ(a,b) (((b)/WJ)*(WR*WMJ)+(WMASK(a,b)%WJ)*((WV&32)?1u:WK))
+#else
+#define WIDX(w) ((w)*SIZEW)
+#endif
 void OVERLOAD readCarryFusedLine(CP(T2_GF61) in, T2_GF61 *u, u32 line, u32 me) {
+#ifdef PFA_PHYSICAL_ROW
+  u32 middle = PFA_PHYSICAL_ROW(line);
+#else
   u32 middle = line / SMALL_HEIGHT;     // Multiples of SMALL_HEIGHT
+#endif
   line = line % SMALL_HEIGHT;           // Multiples of one
-  in += (me / INPLACE_TILE61 * SIZEW) + (middle * SIZEM) + (line % INPLACE_TILE61 * SIZEBLK) + SWIZ(line % INPLACE_TILE61, line / INPLACE_TILE61) * INPLACE_TILE61 + (me % INPLACE_TILE61);
-  for (u32 i = 0; i < NW; ++i) { u[i] = FFTLOAD(&in[i * G_W / INPLACE_TILE61 * SIZEW]); }
+  in += WIDX(me / EXPAND_INPLACE_TILE) + (middle * SIZEM) + (line % EXPAND_INPLACE_TILE * SIZEBLK) + SWIZ(line % EXPAND_INPLACE_TILE, line / EXPAND_INPLACE_TILE) * EXPAND_INPLACE_TILE + (me % EXPAND_INPLACE_TILE);
+  for (u32 i = 0; i < NW; ++i) { u[i] = FFTLOAD(&in[i * G_W / EXPAND_INPLACE_TILE * SIZEW]); }
 }
 
 // Write a line from carryFused.  This data will be read by fftMiddleIn.
 void OVERLOAD writeCarryFusedLine(T2_GF61 *u, P(T2_GF61) out, u32 line, u32 me) {  // me is multiples of BIG_HEIGHT
+#ifdef PFA_PHYSICAL_ROW
+  u32 middle = PFA_PHYSICAL_ROW(line);
+#else
   u32 middle = line / SMALL_HEIGHT;     // Multiples of SMALL_HEIGHT
+#endif
   line = line % SMALL_HEIGHT;           // Multiples of one
-  out += (me / INPLACE_TILE61 * SIZEW) + (middle * SIZEM) + (line % INPLACE_TILE61 * SIZEBLK) + SWIZ(line % INPLACE_TILE61, line / INPLACE_TILE61) * INPLACE_TILE61 + (me % INPLACE_TILE61);
-  for (i32 i = 0; i < NW; ++i) { FFTSTORE(&out[i * G_W / INPLACE_TILE61 * SIZEW], u[i]); }
+  out += WIDX(me / EXPAND_INPLACE_TILE) + (middle * SIZEM) + (line % EXPAND_INPLACE_TILE * SIZEBLK) + SWIZ(line % EXPAND_INPLACE_TILE, line / EXPAND_INPLACE_TILE) * EXPAND_INPLACE_TILE + (me % EXPAND_INPLACE_TILE);
+  for (i32 i = 0; i < NW; ++i) { FFTSTORE(&out[i * G_W / EXPAND_INPLACE_TILE * SIZEW], u[i]); }
 }
 
 //****************************************************************************************
@@ -738,14 +840,14 @@ void OVERLOAD writeCarryFusedLine(T2_GF61 *u, P(T2_GF61) out, u32 line, u32 me) 
 //      y         ranges 0...SMALL_HEIGHT-1 (multiples of one)
 
 void OVERLOAD readMiddleInLine(T2_GF61 *u, CP(T2_GF61) in, u32 y, u32 x) {
-  in += (x / INPLACE_TILE61 * SIZEW) + (y % INPLACE_TILE61 * SIZEBLK) + (SWIZ(y % INPLACE_TILE61, y / INPLACE_TILE61) * INPLACE_TILE61) + (x % INPLACE_TILE61);
+  in += WIDX(x / EXPAND_INPLACE_TILE) + (y % EXPAND_INPLACE_TILE * SIZEBLK) + (SWIZ(y % EXPAND_INPLACE_TILE, y / EXPAND_INPLACE_TILE) * EXPAND_INPLACE_TILE) + (x % EXPAND_INPLACE_TILE);
   for (i32 i = 0; i < MIDDLE; ++i) { u[i] = FFTLOAD(&in[MIDDLE_IN_INDEX(i, y) * SIZEM]); }
 }
 
 // NOTE:  writeMiddleInLine uses the same definition of x,y as readMiddleInLine.  Caller transposes 16x16 blocks of FFT data before calling writeMiddleInLine.
 void OVERLOAD writeMiddleInLine(P(T2_GF61) out, T2_GF61 *u, u32 y, u32 x)
 {
-  out += (x / INPLACE_TILE61 * SIZEW) + (y % INPLACE_TILE61 * SIZEBLK) + (SWIZ(y % INPLACE_TILE61, y / INPLACE_TILE61) * INPLACE_TILE61) + (x % INPLACE_TILE61);
+  out += WIDX(x / EXPAND_INPLACE_TILE) + (y % EXPAND_INPLACE_TILE * SIZEBLK) + (SWIZ(y % EXPAND_INPLACE_TILE, y / EXPAND_INPLACE_TILE) * EXPAND_INPLACE_TILE) + (x % EXPAND_INPLACE_TILE);
   for (i32 i = 0; i < MIDDLE; ++i) { FFTSTORE(&out[i * SIZEM], u[i]); }
 }
 
@@ -761,15 +863,15 @@ void OVERLOAD writeMiddleInLine(P(T2_GF61) out, T2_GF61 *u, u32 y, u32 x)
 void OVERLOAD readTailFusedLine(CP(T2_GF61) in, T2_GF61 *u, u32 line, u32 me) {
   u32 width = line % WIDTH;            // Multiples of BIG_HEIGHT
   u32 middle = line / WIDTH;           // Multiples of SMALL_HEIGHT
-  in += (width / INPLACE_TILE61 * SIZEW) + (middle * SIZEM) + (width % INPLACE_TILE61 * SIZEBLK) + (me % INPLACE_TILE61);
-  for (i32 i = 0; i < NH; ++i) { u[i] = FFTLOAD(&in[SWIZ(width % INPLACE_TILE61, (i * SMALL_HEIGHT / NH + me) / INPLACE_TILE61) * INPLACE_TILE61]); }
+  in += WIDX(width / EXPAND_INPLACE_TILE) + (middle * SIZEM) + (width % EXPAND_INPLACE_TILE * SIZEBLK) + (me % EXPAND_INPLACE_TILE);
+  for (i32 i = 0; i < NH; ++i) { u[i] = FFTLOAD(&in[SWIZ(width % EXPAND_INPLACE_TILE, (i * SMALL_HEIGHT / NH + me) / EXPAND_INPLACE_TILE) * EXPAND_INPLACE_TILE]); }
 }
 
 void OVERLOAD writeTailFusedLine(T2_GF61 *u, P(T2_GF61) out, u32 line, u32 me) {
   u32 width = line % WIDTH;            // Multiples of BIG_HEIGHT
   u32 middle = line / WIDTH;           // Multiples of SMALL_HEIGHT
-  out += (width / INPLACE_TILE61 * SIZEW) + (middle * SIZEM) + (width % INPLACE_TILE61 * SIZEBLK) + (me % INPLACE_TILE61);
-  for (i32 i = 0; i < NH; ++i) { FFTSTORE(&out[SWIZ(width % INPLACE_TILE61, (i * SMALL_HEIGHT / NH + me) / INPLACE_TILE61) * INPLACE_TILE61], u[i]); }
+  out += WIDX(width / EXPAND_INPLACE_TILE) + (middle * SIZEM) + (width % EXPAND_INPLACE_TILE * SIZEBLK) + (me % EXPAND_INPLACE_TILE);
+  for (i32 i = 0; i < NH; ++i) { FFTSTORE(&out[SWIZ(width % EXPAND_INPLACE_TILE, (i * SMALL_HEIGHT / NH + me) / EXPAND_INPLACE_TILE) * EXPAND_INPLACE_TILE], u[i]); }
 }
 
 //****************************************************************************************
@@ -781,15 +883,23 @@ void OVERLOAD writeTailFusedLine(T2_GF61 *u, P(T2_GF61) out, u32 line, u32 me) {
 //      y         ranges 0...WIDTH-1 (multiples of BIG_HEIGHT)
 
 void OVERLOAD readMiddleOutLine(T2_GF61 *u, CP(T2_GF61) in, u32 y, u32 x) {
-  in += (y / INPLACE_TILE61 * SIZEW) + (y % INPLACE_TILE61 * SIZEBLK) + (SWIZ(y % INPLACE_TILE61, x / INPLACE_TILE61) * INPLACE_TILE61) + (x % INPLACE_TILE61);
+  in += WIDX(y / EXPAND_INPLACE_TILE) + (y % EXPAND_INPLACE_TILE * SIZEBLK) + (SWIZ(y % EXPAND_INPLACE_TILE, x / EXPAND_INPLACE_TILE) * EXPAND_INPLACE_TILE) + (x % EXPAND_INPLACE_TILE);
   for (i32 i = 0; i < MIDDLE; ++i) { u[i] = FFTLOAD(&in[i * SIZEM]); }
 }
 
 // NOTE:  writeMiddleOutLine uses the same definition of x,y as readMiddleOutLine.  Caller transposes 16x16 blocks of FFT data before calling writeMiddleOutLine.
+// With PFA the caller's pfaMiddleOut leaves out its rotation of the rows, and u[i] goes to line MIDDLE_IN_INDEX(i, xs) instead (as SHUFFLE_ROW
+// does in the out-of-place middleShuffle), xs the x of the thread whose values the 16x16 transpose brought here.
 void OVERLOAD writeMiddleOutLine(P(T2_GF61) out, T2_GF61 *u, u32 y, u32 x)
 {
-  out += (y / INPLACE_TILE61 * SIZEW) + (y % INPLACE_TILE61 * SIZEBLK) + (SWIZ(y % INPLACE_TILE61, x / INPLACE_TILE61) * INPLACE_TILE61) + (x % INPLACE_TILE61);
+#if NTT_MIDDLE_TRANSPOSE(EXPAND_NTT_TRANSPOSE)
+  out += WIDX(y / EXPAND_INPLACE_TILE) + (y % EXPAND_INPLACE_TILE * SIZEBLK) + (SWIZ(y % EXPAND_INPLACE_TILE, x / EXPAND_INPLACE_TILE) * EXPAND_INPLACE_TILE) + (x % EXPAND_INPLACE_TILE);
   for (i32 i = 0; i < MIDDLE; ++i) { FFTSTORE(&out[i * SIZEM], u[i]); }
+#else
+  u32 xs = x / EXPAND_INPLACE_TILE * EXPAND_INPLACE_TILE + y % EXPAND_INPLACE_TILE;
+  out += WIDX(y / EXPAND_INPLACE_TILE) + (y % EXPAND_INPLACE_TILE * SIZEBLK) + (SWIZ(y % EXPAND_INPLACE_TILE, x / EXPAND_INPLACE_TILE) * EXPAND_INPLACE_TILE) + (x % EXPAND_INPLACE_TILE);
+  for (i32 i = 0; i < MIDDLE; ++i) { FFTSTORE(&out[MIDDLE_IN_INDEX(i, xs) * SIZEM], u[i]); }
+#endif
 }
 
 #endif
@@ -813,8 +923,8 @@ void OVERLOAD writeMiddleOutLine(P(T2_GF61) out, T2_GF61 *u, u32 y, u32 x)
 //#define SIZEM32   (MIDDLE * SIZEB + (1 - (MIDDLE & 1)) * 16)   // Pad 128 bytes if MIDDLE is even
 // Place middle rows after all width rows
 #define SIZEBLK32   (SMALL_HEIGHT + 0)                         // No pad needed when swizzling
-#define SIZEW32   (INPLACE_TILE31 * SIZEBLK32 + INPLACE_TILE31)                        // Pad 128 bytes
-#define SIZEM32   (WIDTH / INPLACE_TILE31 * SIZEW32 + INPLACE_TILE31)                  // Pad 128 bytes
+#define SIZEW32   (EXPAND_INPLACE_TILE * SIZEBLK32 + EXPAND_INPLACE_TILE)                        // Pad 128 bytes
+#define SIZEM32   (WIDTH / EXPAND_INPLACE_TILE * SIZEW32 + EXPAND_INPLACE_TILE)                  // Pad 128 bytes
 #define SWIZ32(a,m) ((m) ^ (a))                                // Swizzle 16 rows (remove "^ (a)" to turn swizzling off)
 #else                                                          // AMD friendly padding
 // Place middle rows after first 16 rows
@@ -823,9 +933,66 @@ void OVERLOAD writeMiddleOutLine(P(T2_GF61) out, T2_GF61 *u, u32 y, u32 x)
 //#define SIZEW32   (MIDDLE * SIZEM + (1 - (MIDDLE & 1)) * 16)   // Pad 128 bytes if MIDDLE is even
 // Place middle rows after all width rows
 #define SIZEBLK32 (SMALL_HEIGHT + 0)                           // No pad needed when swizzling
-#define SIZEW32   (INPLACE_TILE31 * SIZEBLK32 + INPLACE_TILE31)                        // Pad 128 bytes
-#define SIZEM32   (WIDTH / INPLACE_TILE31 * SIZEW32 + 0)                   // Pad 0 bytes
+#define SIZEW32   (EXPAND_INPLACE_TILE * SIZEBLK32 + EXPAND_INPLACE_TILE)                        // Pad 128 bytes
+#define SIZEM32   (WIDTH / EXPAND_INPLACE_TILE * SIZEW32 + 0)                   // Pad 0 bytes
 #define SWIZ32(a,m) ((m) ^ (a))                                // Swizzle 16 rows (remove "^ (a)" to turn swizzling off)
+#endif
+
+// Optionally keep the MIDDLE tile planes of each width slab adjacent.
+// The new stride fits within the original padding allowance.
+#if INPLACE == 1 && PFA && WIDTH==512 && SMALL_HEIGHT==512 && (PFA_SLAB & 1)
+#undef SIZEW32
+#undef SIZEM32
+#define SIZEM32 (EXPAND_INPLACE_TILE * (SMALL_HEIGHT + 1))
+#define SIZEW32 (MIDDLE * SIZEM32)
+#endif
+#if LAYOUT32 && INPLACE==1 && PFA && WIDTH==512 && SMALL_HEIGHT==512
+#undef SIZEBLK32
+#undef SWIZ32
+#undef SIZEM32
+#undef SIZEW32
+#define HOW32 (LAYOUT32 & 7)
+#define ROWLEN32 ((512*EXPAND_INPLACE_TILE) + ((LAYOUT32&8)?0:((LAYOUT32&16)?8:EXPAND_INPLACE_TILE)))
+#if PFA_SLAB & 1
+#define SIZEM32 ROWLEN32
+#define SIZEW32 (MIDDLE*SIZEM32)
+#else
+#define SIZEW32 ROWLEN32
+#define SIZEM32 (WIDTH/EXPAND_INPLACE_TILE*SIZEW32)
+#endif
+#if LAYOUT32 >= 32
+#undef ROWLEN32
+#define ROWLEN32 ((512u*EXPAND_INPLACE_TILE)+((LAYOUT32&128)?EXPAND_INPLACE_TILE:0))
+#define SIZEBLK32 0u
+#define GRP32 (1u<<(LAYOUT32&7))
+#define AX32(a,m) ((a)^((LAYOUT32&64)?((m)&(EXPAND_INPLACE_TILE-1)):0u))
+#define YY32(a,m) ((m)^((LAYOUT32&16)?(a):0u)^((LAYOUT32&8)?((a)&(GRP32-1)):0u))
+#define SWIZ32(a,m) ((YY32(AX32(a,m),m)/GRP32)*GRP32*EXPAND_INPLACE_TILE+AX32(a,m)*GRP32+(YY32(AX32(a,m),m)%GRP32))
+#elif HOW32 == 0
+#define SIZEBLK32 512u
+#define SWIZ32(a,m) ((m)^(a))
+#elif HOW32 == 1
+#define SIZEBLK32 512u
+#define SWIZ32(a,m) (m)
+#elif HOW32 == 2
+#define SIZEBLK32 EXPAND_INPLACE_TILE
+#define SWIZ32(a,m) ((m)*EXPAND_INPLACE_TILE)
+#elif HOW32 == 3
+#define SIZEBLK32 0u
+#define SWIZ32(a,m) (((m)*EXPAND_INPLACE_TILE)+(((a)^(m))&(EXPAND_INPLACE_TILE-1)))
+#elif HOW32 == 4
+#define SIZEBLK32 0u
+#define SWIZ32(a,m) (((m)/2u)*(2u*EXPAND_INPLACE_TILE)+(a)*2u+((m)&1u))
+#elif HOW32 == 5
+#define SIZEBLK32 0u
+#define SWIZ32(a,m) (((m)/4u)*(4u*EXPAND_INPLACE_TILE)+(a)*4u+(((m)^(a))&3u))
+#elif HOW32 == 6
+#define SIZEBLK32 512u
+#define SWIZ32(a,m) ((m)^((a)*(32/EXPAND_INPLACE_TILE)))
+#else
+#define SIZEBLK32 0u
+#define SWIZ32(a,m) ((((a)>>1)*2u)*(512/EXPAND_INPLACE_TILE)+2u*(m)+((a)&1u))
+#endif
 #endif
 
 //      me        ranges 0...WIDTH/NW-1 (multiples of BIG_HEIGHT)
@@ -833,19 +1000,61 @@ void OVERLOAD writeMiddleOutLine(P(T2_GF61) out, T2_GF61 *u, u32 y, u32 x)
 //      line      ranges 0...BIG_HEIGHT-1 (multiples of one)
 
 // Read a line for carryFused or FFTW.  This line was written by writeMiddleOutLine above.
+
+#if WEAVE32 && INPLACE == 1 && PFA && WIDTH == 512 && SMALL_HEIGHT == 512 && (EXPAND_INPLACE_TILE == 8 || EXPAND_INPLACE_TILE == 16)
+#undef SIZEW32
+#undef SIZEBLK32
+#undef SIZEM32
+#undef SWIZ32
+#define WV32 WEAVE32
+#define WK32 (1u << (WV32&3))
+#define WJ32 (1u << ((WV32>>2)&7))
+#if WK32*EXPAND_INPLACE_TILE>64 || WJ32>32 || NW!=8 || ((WV32&64) && (WV32&256))
+#error Unsupported weave pattern
+#endif
+#define WP32 (EXPAND_INPLACE_TILE*(512u+((WV32&256)?1u:0u)))
+#define WR32 (WK32*WJ32*EXPAND_INPLACE_TILE)
+#define SIZEBLK32 (WR32)
+#if WV32&64
+#define SIZEW32 (MIDDLE*WP32)
+#define SIZEM32 (WR32*EXPAND_INPLACE_TILE)
+#define WMJ32 MIDDLE
+#elif PFA_SLAB & 1
+#define SIZEW32 (MIDDLE*WP32)
+#define SIZEM32 (WK32*WP32)
+#define WMJ32 1u
+#else
+#define SIZEW32 WP32
+#define SIZEM32 ((WIDTH/EXPAND_INPLACE_TILE)*SIZEW32)
+#define WMJ32 1u
+#endif
+#define WIDX32(w) (((w)/WK32)*(WK32*SIZEW32)+((w)%WK32)*((WV32&32)?WJ32:1u)*EXPAND_INPLACE_TILE)
+#define WMASK32(a,b) ((b)^((WV32&128)?((a)&(WJ32-1)):0u))
+#define SWIZ32(a,b) (((b)/WJ32)*(WR32*WMJ32)+(WMASK32(a,b)%WJ32)*((WV32&32)?1u:WK32))
+#else
+#define WIDX32(w) ((w)*SIZEW32)
+#endif
 void OVERLOAD readCarryFusedLine(CP(F2_GF31) in, F2_GF31 *u, u32 line, u32 me) {
+#ifdef PFA_PHYSICAL_ROW
+  u32 middle = PFA_PHYSICAL_ROW(line);
+#else
   u32 middle = line / SMALL_HEIGHT;     // Multiples of SMALL_HEIGHT
+#endif
   line = line % SMALL_HEIGHT;           // Multiples of one
-  in += (me / INPLACE_TILE31 * SIZEW32) + (middle * SIZEM32) + (line % INPLACE_TILE31 * SIZEBLK32) + SWIZ32(line % INPLACE_TILE31, line / INPLACE_TILE31) * INPLACE_TILE31 + (me % INPLACE_TILE31);
-  for (u32 i = 0; i < NW; ++i) { u[i] = FFTLOAD(&in[i * G_W / INPLACE_TILE31 * SIZEW32]); }
+  in += WIDX32(me / EXPAND_INPLACE_TILE) + (middle * SIZEM32) + (line % EXPAND_INPLACE_TILE * SIZEBLK32) + SWIZ32(line % EXPAND_INPLACE_TILE, line / EXPAND_INPLACE_TILE) * EXPAND_INPLACE_TILE + (me % EXPAND_INPLACE_TILE);
+  for (u32 i = 0; i < NW; ++i) { u[i] = FFTLOAD(&in[i * G_W / EXPAND_INPLACE_TILE * SIZEW32]); }
 }
 
 // Write a line from carryFused.  This data will be read by fftMiddleIn.
 void OVERLOAD writeCarryFusedLine(F2_GF31 *u, P(F2_GF31) out, u32 line, u32 me) {   // me is multiples of BIG_HEIGHT
+#ifdef PFA_PHYSICAL_ROW
+  u32 middle = PFA_PHYSICAL_ROW(line);
+#else
   u32 middle = line / SMALL_HEIGHT;     // Multiples of SMALL_HEIGHT
+#endif
   line = line % SMALL_HEIGHT;           // Multiples of one
-  out += (me / INPLACE_TILE31 * SIZEW32) + (middle * SIZEM32) + (line % INPLACE_TILE31 * SIZEBLK32) + SWIZ32(line % INPLACE_TILE31, line / INPLACE_TILE31) * INPLACE_TILE31 + (me % INPLACE_TILE31);
-  for (i32 i = 0; i < NW; ++i) { FFTSTORE(&out[i * G_W / INPLACE_TILE31 * SIZEW32], u[i]); }
+  out += WIDX32(me / EXPAND_INPLACE_TILE) + (middle * SIZEM32) + (line % EXPAND_INPLACE_TILE * SIZEBLK32) + SWIZ32(line % EXPAND_INPLACE_TILE, line / EXPAND_INPLACE_TILE) * EXPAND_INPLACE_TILE + (me % EXPAND_INPLACE_TILE);
+  for (i32 i = 0; i < NW; ++i) { FFTSTORE(&out[i * G_W / EXPAND_INPLACE_TILE * SIZEW32], u[i]); }
 }
 
 //****************************************************************************************
@@ -857,14 +1066,14 @@ void OVERLOAD writeCarryFusedLine(F2_GF31 *u, P(F2_GF31) out, u32 line, u32 me) 
 //      y         ranges 0...SMALL_HEIGHT-1 (multiples of one)
 
 void OVERLOAD readMiddleInLine(F2_GF31 *u, CP(F2_GF31) in, u32 y, u32 x) {
-  in += (x / INPLACE_TILE31 * SIZEW32) + (y % INPLACE_TILE31 * SIZEBLK32) + (SWIZ32(y % INPLACE_TILE31, y / INPLACE_TILE31) * INPLACE_TILE31) + (x % INPLACE_TILE31);
+  in += WIDX32(x / EXPAND_INPLACE_TILE) + (y % EXPAND_INPLACE_TILE * SIZEBLK32) + (SWIZ32(y % EXPAND_INPLACE_TILE, y / EXPAND_INPLACE_TILE) * EXPAND_INPLACE_TILE) + (x % EXPAND_INPLACE_TILE);
   for (i32 i = 0; i < MIDDLE; ++i) { u[i] = FFTLOAD(&in[MIDDLE_IN_INDEX(i, y) * SIZEM32]); }
 }
 
 // NOTE:  writeMiddleInLine uses the same definition of x,y as readMiddleInLine.  Caller transposes 16x16 blocks of FFT data before calling writeMiddleInLine.
 void OVERLOAD writeMiddleInLine(P(F2_GF31) out, F2_GF31 *u, u32 y, u32 x)
 {
-  out += (x / INPLACE_TILE31 * SIZEW32) + (y % INPLACE_TILE31 * SIZEBLK32) + (SWIZ32(y % INPLACE_TILE31, y / INPLACE_TILE31) * INPLACE_TILE31) + (x % INPLACE_TILE31);
+  out += WIDX32(x / EXPAND_INPLACE_TILE) + (y % EXPAND_INPLACE_TILE * SIZEBLK32) + (SWIZ32(y % EXPAND_INPLACE_TILE, y / EXPAND_INPLACE_TILE) * EXPAND_INPLACE_TILE) + (x % EXPAND_INPLACE_TILE);
   for (i32 i = 0; i < MIDDLE; ++i) { FFTSTORE(&out[i * SIZEM32], u[i]); }
 }
 
@@ -880,15 +1089,15 @@ void OVERLOAD writeMiddleInLine(P(F2_GF31) out, F2_GF31 *u, u32 y, u32 x)
 void OVERLOAD readTailFusedLine(CP(F2_GF31) in, F2_GF31 *u, u32 line, u32 me) {
   u32 width = line % WIDTH;            // Multiples of BIG_HEIGHT
   u32 middle = line / WIDTH;           // Multiples of SMALL_HEIGHT
-  in += (width / INPLACE_TILE31 * SIZEW32) + (middle * SIZEM32) + (width % INPLACE_TILE31 * SIZEBLK32) + (me % INPLACE_TILE31);
-  for (i32 i = 0; i < NH; ++i) { u[i] = FFTLOAD(&in[SWIZ32(width % INPLACE_TILE31, (i * SMALL_HEIGHT / NH + me) / INPLACE_TILE31) * INPLACE_TILE31]); }
+  in += WIDX32(width / EXPAND_INPLACE_TILE) + (middle * SIZEM32) + (width % EXPAND_INPLACE_TILE * SIZEBLK32) + (me % EXPAND_INPLACE_TILE);
+  for (i32 i = 0; i < NH; ++i) { u[i] = FFTLOAD(&in[SWIZ32(width % EXPAND_INPLACE_TILE, (i * SMALL_HEIGHT / NH + me) / EXPAND_INPLACE_TILE) * EXPAND_INPLACE_TILE]); }
 }
 
 void OVERLOAD writeTailFusedLine(F2_GF31 *u, P(F2_GF31) out, u32 line, u32 me) {
   u32 width = line % WIDTH;            // Multiples of BIG_HEIGHT
   u32 middle = line / WIDTH;           // Multiples of SMALL_HEIGHT
-  out += (width / INPLACE_TILE31 * SIZEW32) + (middle * SIZEM32) + (width % INPLACE_TILE31 * SIZEBLK32) + (me % INPLACE_TILE31);
-  for (i32 i = 0; i < NH; ++i) { FFTSTORE(&out[SWIZ32(width % INPLACE_TILE31, (i * SMALL_HEIGHT / NH + me) / INPLACE_TILE31) * INPLACE_TILE31], u[i]); }
+  out += WIDX32(width / EXPAND_INPLACE_TILE) + (middle * SIZEM32) + (width % EXPAND_INPLACE_TILE * SIZEBLK32) + (me % EXPAND_INPLACE_TILE);
+  for (i32 i = 0; i < NH; ++i) { FFTSTORE(&out[SWIZ32(width % EXPAND_INPLACE_TILE, (i * SMALL_HEIGHT / NH + me) / EXPAND_INPLACE_TILE) * EXPAND_INPLACE_TILE], u[i]); }
 }
 
 //****************************************************************************************
@@ -900,15 +1109,22 @@ void OVERLOAD writeTailFusedLine(F2_GF31 *u, P(F2_GF31) out, u32 line, u32 me) {
 //      y         ranges 0...WIDTH-1 (multiples of BIG_HEIGHT)
 
 void OVERLOAD readMiddleOutLine(F2_GF31 *u, CP(F2_GF31) in, u32 y, u32 x) {
-  in += (y / INPLACE_TILE31 * SIZEW32) + (y % INPLACE_TILE31 * SIZEBLK32) + (SWIZ32(y % INPLACE_TILE31, x / INPLACE_TILE31) * INPLACE_TILE31) + (x % INPLACE_TILE31);
+  in += WIDX32(y / EXPAND_INPLACE_TILE) + (y % EXPAND_INPLACE_TILE * SIZEBLK32) + (SWIZ32(y % EXPAND_INPLACE_TILE, x / EXPAND_INPLACE_TILE) * EXPAND_INPLACE_TILE) + (x % EXPAND_INPLACE_TILE);
   for (i32 i = 0; i < MIDDLE; ++i) { u[i] = FFTLOAD(&in[i * SIZEM32]); }
 }
 
 // NOTE:  writeMiddleOutLine uses the same definition of x,y as readMiddleOutLine.  Caller transposes 16x16 blocks of FFT data before calling writeMiddleOutLine.
+// With PFA, u[i] goes to line MIDDLE_IN_INDEX(i, xs), see writeMiddleOutLine above.
 void OVERLOAD writeMiddleOutLine(P(F2_GF31) out, F2_GF31 *u, u32 y, u32 x)
 {
-  out += (y / INPLACE_TILE31 * SIZEW32) + (y % INPLACE_TILE31 * SIZEBLK32) + (SWIZ32(y % INPLACE_TILE31, x / INPLACE_TILE31) * INPLACE_TILE31) + (x % INPLACE_TILE31);
+#if NTT_MIDDLE_TRANSPOSE(EXPAND_NTT_TRANSPOSE)
+  out += WIDX32(y / EXPAND_INPLACE_TILE) + (y % EXPAND_INPLACE_TILE * SIZEBLK32) + (SWIZ32(y % EXPAND_INPLACE_TILE, x / EXPAND_INPLACE_TILE) * EXPAND_INPLACE_TILE) + (x % EXPAND_INPLACE_TILE);
   for (i32 i = 0; i < MIDDLE; ++i) { FFTSTORE(&out[i * SIZEM32], u[i]); }
+#else
+  u32 xs = x / EXPAND_INPLACE_TILE * EXPAND_INPLACE_TILE + y % EXPAND_INPLACE_TILE;
+  out += WIDX32(y / EXPAND_INPLACE_TILE) + (y % EXPAND_INPLACE_TILE * SIZEBLK32) + (SWIZ32(y % EXPAND_INPLACE_TILE, x / EXPAND_INPLACE_TILE) * EXPAND_INPLACE_TILE) + (x % EXPAND_INPLACE_TILE);
+  for (i32 i = 0; i < MIDDLE; ++i) { FFTSTORE(&out[MIDDLE_IN_INDEX(i, xs) * SIZEM32], u[i]); }
+#endif
 }
 
 #endif

@@ -1,5 +1,8 @@
 // Copyright (C) Mihai Preda and George Woltman
 
+// Unroll the GF31 twiddle loops of fft_HEIGHT (see tabMul).  Not elsewhere: carryFused and tailMul get slower or spill.
+#define TABMUL_UNROLL31 1
+
 #include "base.cl"
 #include "fftheight.cl"
 
@@ -12,7 +15,7 @@
 // If L2 striping, process lines output by fftMiddleIn.  fftMiddleIn outputs 16 * MIDDLE tailSquare lines.
 u32 get_line_number(u32 base) {
 #if PFA
-  return pfaTailLine(get_group_id(0), SINGLE_KERNEL);
+  return pfaTailLine(get_group_id(0) + base, SINGLE_KERNEL);
 #endif
   u32 g = get_group_id(0);
 #if !SINGLE_KERNEL
@@ -41,11 +44,28 @@ u32 get_line_number(u32 base) {
   half_size = MIDDLE / 2;                // For base_hi, round odd middles up.
   return g % half_size * WIDTH + base_hi + g / half_size;
 #else
-  return g;
+  return g + base;                 // base: the first group of a split launch (TAIL_SPLIT, see Gpu::replay_one)
 #endif
 }
 
+// TAIL_RELABEL=1 (single-wide tailSquare, FFT_VARIANT_H 1 or 2): the partner line v is read, transformed and written with each lane
+// acting as lane G_H - 1 - me.  Thread me then holds in v[NH - 1 - i] the element that reverseLine would leave in its v[i], so the two
+// reverseLine calls around pairSq become register renames and the tail does no LDS exchange for them.  Variant 0 is excluded: its
+// broadcasts read the hardware lanes.
+#if !defined(TAIL_RELABEL)
+#define TAIL_RELABEL 0
+#endif
+#if FFT_VARIANT_H == 0
+#undef TAIL_RELABEL
+#define TAIL_RELABEL 0
+#endif
+
 #if FFT_FP64
+
+// Swap u[i] and u[NH - 1 - i]: no instructions, only a renaming of registers
+void OVERLOAD revRegs(T2 *u) {
+  for (u32 i = 0; i < NH / 2; ++i) { T2 t = u[i]; u[i] = u[NH - 1 - i]; u[NH - 1 - i] = t; }
+}
 
 // Handle the final squaring step on a pair of complex numbers.  Swap real and imaginary results for the inverse FFT.
 // We used to conjugate the results, but swapping real and imaginary can save some negations in carry propagation.
@@ -174,7 +194,7 @@ KERNEL_CAP(G_H) tailSquare(P(T2) out, CP(T2) in, u32 base, Trig smallTrig) {
   T2 u[NH], v[NH];
 
 #if PFA
-  u32 line1 = SINGLE_KERNEL ? pfaFpTailLineAll(get_group_id(0)) : pfaFpTailLine(get_group_id(0));
+  u32 line1 = SINGLE_KERNEL ? pfaFpTailLineAll(get_group_id(0) + base) : pfaFpTailLine(get_group_id(0) + base);
   u32 line2 = line1 ? pfaFpTailPartner(line1) : PFA_TW / 2;
 #else
   u32 line1 = get_line_number(base);
@@ -184,11 +204,12 @@ KERNEL_CAP(G_H) tailSquare(P(T2) out, CP(T2) in, u32 base, Trig smallTrig) {
   u32 memline2 = transPos(line2, MIDDLE, WIDTH);
 
   u32 me = get_local_id(0);
+  u32 vMe = TAIL_RELABEL ? G_H - 1 - me : me;     // The lane this thread acts as for line v (see TAIL_RELABEL)
 
   dependentLaunchWait();   // Previous kernel was fftMiddleInFP64 that launched dependents before writing FP64 data
 
   readTailFusedLine(in, u, line1, me);
-  readTailFusedLine(in, v, line2, me);
+  readTailFusedLine(in, v, line2, vMe);
 
 #if FFT_VARIANT_H != 0
   T2 w;
@@ -200,7 +221,8 @@ KERNEL_CAP(G_H) tailSquare(P(T2) out, CP(T2) in, u32 base, Trig smallTrig) {
 
   u32 zerohack = ZEROHACK_H * (u32) get_group_id(0) / 131072;
   fft_HEIGHT1(lds + zerohack, u, smallTrig + zerohack, w, 1, me);
-  fft_HEIGHT1(lds + zerohack, v, smallTrig + zerohack, w, 1, me);
+  fft_HEIGHT1(lds + zerohack, v, smallTrig + zerohack, w, 1, vMe);
+  if (TAIL_RELABEL) revRegs(v);                   // v is now reversed, as reverseLine(lds, v) would leave it
 
   // Compute trig values from scratch.  Good on GPUs with high DP throughput.
 #if PFA
@@ -236,9 +258,11 @@ KERNEL_CAP(G_H) tailSquare(P(T2) out, CP(T2) in, u32 base, Trig smallTrig) {
 
     // Line H/2 also pairs with itself (but without offset).
     T2 trig2 = cmulFancy(trig, TAILT);
+    if (TAIL_RELABEL) reverseLine(lds, v);        // Back to the natural order for this one workgroup
     reverse(lds, v + NH/2, false);
     pairSq(NH/2, v,   v + NH/2, trig2, false, false);
     reverse(lds, v + NH/2, false);
+    if (TAIL_RELABEL) reverseLine(lds, v);
   }
   else {
 #else
@@ -246,22 +270,25 @@ KERNEL_CAP(G_H) tailSquare(P(T2) out, CP(T2) in, u32 base, Trig smallTrig) {
 #endif
 #if PFA
     bool bump = line1 % PFA_TW == 0;       // The kx = 0 lines of rows k3 and PFA - k3 pair offset by one
-    reverseLineMaybeBump(lds, v, bump);
+    if (TAIL_RELABEL && bump) reverseLine(lds, v);              // Back to the natural order, then reversed offset by one
+    if (!TAIL_RELABEL || bump) reverseLineMaybeBump(lds, v, bump);
     pairSq(NH, u, v, trig, false, false);
-    reverseLineMaybeBump(lds, v, bump);
+    if (!TAIL_RELABEL || bump) reverseLineMaybeBump(lds, v, bump);
+    if (TAIL_RELABEL && bump) reverseLine(lds, v);
 #else
-    reverseLine(lds, v);
+    if (!TAIL_RELABEL) reverseLine(lds, v);
     pairSq(NH, u, v, trig, false, false);
-    reverseLine(lds, v);
+    if (!TAIL_RELABEL) reverseLine(lds, v);
 #endif
   }
 
   dependentLaunch();       // Next kernel will be fftMiddleOutFP64 which must dependentLaunchWait before reading data
 
-  fft_HEIGHT2(lds, v, smallTrig, w, 1, me);
+  if (TAIL_RELABEL) revRegs(v);
+  fft_HEIGHT2(lds, v, smallTrig, w, 1, vMe);
   fft_HEIGHT2(lds, u, smallTrig, w, 1, me);
 
-  writeTailFusedLine(v, out, memline2, me);
+  writeTailFusedLine(v, out, memline2, vMe);
   writeTailFusedLine(u, out, memline1, me);
 }
 
@@ -282,7 +309,7 @@ KERNEL_CAP(G_H * 2) tailSquare(P(T2) out, CP(T2) in, u32 base, Trig smallTrig) {
   T2 u[NH];
 
 #if PFA
-  u32 line_u = SINGLE_KERNEL ? pfaFpTailLineAll(get_group_id(0)) : pfaFpTailLine(get_group_id(0));
+  u32 line_u = SINGLE_KERNEL ? pfaFpTailLineAll(get_group_id(0) + base) : pfaFpTailLine(get_group_id(0) + base);
   u32 line_v = line_u ? pfaFpTailPartner(line_u) : PFA_TW / 2;
 #else
   u32 line_u = get_line_number(base);
@@ -496,7 +523,7 @@ KERNEL_CAP(G_H) tailSquare(P(T2) out, CP(T2) in, u32 base, Trig smallTrig) {
   F2 u[NH], v[NH];
 
 #if PFA
-  u32 line1 = SINGLE_KERNEL ? pfaFpTailLineAll(get_group_id(0)) : pfaFpTailLine(get_group_id(0));
+  u32 line1 = SINGLE_KERNEL ? pfaFpTailLineAll(get_group_id(0) + base) : pfaFpTailLine(get_group_id(0) + base);
   u32 line2 = line1 ? pfaFpTailPartner(line1) : PFA_TW / 2;
 #else
   u32 line1 = get_line_number(base);
@@ -587,8 +614,18 @@ KERNEL_CAP(G_H) tailSquare(P(T2) out, CP(T2) in, u32 base, Trig smallTrig) {
 
 #else
 
+#if H7_LINK
+enum { linkSizeFP=LDS_BYTES(2) };
+void linkBodyFP(P(T2) out, CP(T2) in, u32 base, Trig smallTrig,u32 linkGroup, void* ldsBase) {
+#else
 KERNEL_CAP(G_H * 2) tailSquare(P(T2) out, CP(T2) in, u32 base, Trig smallTrig) {
+  u32 linkGroup=get_group_id(0);
+#endif
+#if H7_LINK && H7_SHARED
+  F2* lds=(F2*)ldsBase;
+#else
   local F2 lds[LDS_BYTES(2) / sizeof(F2)];
+#endif
   LDSinit(lds, 2);
 
   const u32 H = ND / SMALL_HEIGHT;
@@ -600,7 +637,7 @@ KERNEL_CAP(G_H * 2) tailSquare(P(T2) out, CP(T2) in, u32 base, Trig smallTrig) {
   F2 u[NH];
 
 #if PFA
-  u32 line_u = SINGLE_KERNEL ? pfaFpTailLineAll(get_group_id(0)) : pfaFpTailLine(get_group_id(0));
+  u32 line_u = SINGLE_KERNEL ? pfaFpTailLineAll(linkGroup + base) : pfaFpTailLine(linkGroup + base);
   u32 line_v = line_u ? pfaFpTailPartner(line_u) : PFA_TW / 2;
 #else
   u32 line_u = get_line_number(base);
@@ -619,7 +656,7 @@ KERNEL_CAP(G_H * 2) tailSquare(P(T2) out, CP(T2) in, u32 base, Trig smallTrig) {
   // Read lines u and v
   readTailFusedLine(inF2, u, line, lowMe);
 
-  u32 zerohack = ZEROHACK_H * (u32) get_group_id(0) / 131072;
+  u32 zerohack = ZEROHACK_H * (u32) linkGroup / 131072;
   fft_HEIGHT1(lds + zerohack, u, smallTrigF2 + zerohack, 2, lowMe);
 
   // Compute trig values from scratch.  Good on GPUs with high FP throughput.
@@ -686,12 +723,102 @@ KERNEL_CAP(G_H * 2) tailSquare(P(T2) out, CP(T2) in, u32 base, Trig smallTrig) {
 
 #if NTT_GF31
 
+#if TAIL_MIXED31
+// For q=2^31-1, |x+y-q| + |x-y| <= q. A multiple of q biases the signed
+// product into [0,2^62) even after adding either representative of zero.
+GF31 tailCenteredSquare31(GF31 a, u32 addReal, u32 addImag) {
+#if TAIL_MIXED31 & 1
+  i32 sum = as_int(a.x + a.y - M31);
+  i32 difference = as_int(a.x - a.y);
+  i64 realBias = (i64) make_u64(0x10000000u, 0x5fffffffu + addReal);
+  u64 rr = (u64) (realBias + (i64) sum * difference);
+  u32 real = modM31(rr, 62);
+#else
+  u64 rr = mad32(a.x, a.x, mad32(neg(a.y), a.y, addReal));
+  u32 real = modM31(rr, 63);
+#endif
+#if TAIL_MIXED31 & 2
+  i32 x = as_int(a.x + a.x - M31);
+  i32 y = as_int(a.y + a.y - M31);
+  i64 imagBias = (i64) make_u64(0x3fffffffu, addImag + addImag + 1u);
+  u64 ii = (u64) (imagBias + (i64) x * y);
+  u32 imag = modM31((lo32(ii) >> 1) + hi32(ii));
+#else
+  u32 imag = modM31(mad32(a.x + a.x, a.y, addImag), 63);
+#endif
+  return U2(real, imag);
+}
+#endif
+
+#if TAIL_FACTORED_PAIR31 >= 2
+u32 tailFullFold31(u64 v) {
+  // Fold the two lower31-bit chunks first; adding all three can overflow uint32.
+  u32 first=modM31((u32)(v & M31)+(u32)((v>>31) & M31));
+  return modM31(first+(u32)(v>>62));
+}
+GF31 tailFourSquare31(GF31 a, u32 addReal, u32 addImag) {
+  i32 sum = as_int(a.x + a.y - M31);
+  i32 diff = as_int(a.x - a.y);
+  i32 x = as_int(a.x + a.x - M31);
+  i32 y = as_int(a.y + a.y - M31);
+  // The first bias covers |sum*diff| <= floor(M31^2/4), the second |x*y| <= M31^2.
+  u64 real = (u64)(((i64)M31 << 29) + (i64)sum * diff);
+  u64 imag = (u64)((i64)M31 * M31 + (i64)x * y);
+  return U2(modM31((real << 2) + addReal, 63), tailFullFold31((imag << 1) + addImag));
+}
+#endif
+
 void OVERLOAD onePairSq(GF31* pa, GF31* pb, GF31 t_squared, const u32 t_squared_type) {
+#if TAIL_FACTORED_PAIR31
+  GF31 x = *pa, y = *pb;
+  GF31 delta = U2(sub(x.x, y.x), add(x.y, y.y));
+  GF31 b2 = csq(delta);
+  // E = (1 + i^r t) * (x - conj(y))^2, shared by the two output squares.
+#if TAIL_FACTORED_PAIR31 == 3
+  GF31 product = cmul(b2, t_squared);
+  if (t_squared_type == 1) product = U2(neg(product.y), product.x);
+  if (t_squared_type == 2) product = U2(neg(product.x), neg(product.y));
+  if (t_squared_type == 3) product = U2(product.y, neg(product.x));
+  GF31 e = add(b2, product);
+#else
+  GF31 w = t_squared;
+  if (t_squared_type == 1) w = U2(neg(w.y), w.x);
+  if (t_squared_type == 2) w = U2(neg(w.x), neg(w.y));
+  if (t_squared_type == 3) w = U2(w.y, neg(w.x));
+  w.x = add(w.x, (u32)1);
+  GF31 e = cmul(b2, w);
+#endif
+#if TAIL_FACTORED_PAIR31 == 1
+#if GF31_SQUARE & 2
+  GF31 ax = diamondSquare31(mul2(x),neg(e.x),neg(e.y));
+  GF31 by = diamondSquare31(mul2(y),neg(e.x),e.y);
+#else
+  GF31 ax = csq_sub(mul2(x), e);
+  GF31 by = csq_sub(mul2(y), conjugate(e));
+#endif
+#else
+  GF31 ax = tailFourSquare31(x, neg(e.x), neg(e.y));
+  GF31 by = tailFourSquare31(y, neg(e.x), e.y);
+#endif
+  *pa = SWAP_XY(ax);
+  *pb = SWAP_XY(by);
+#else
   GF31 a = *pa, b = *pb;
   GF31 b2t2, c, d;
 
   X2conjb(a, b);
   b2t2 = cmul(csq(b), t_squared);     // b2t2 = b^2 * t_squared
+#if GF31_SQUARE & 2
+  if (t_squared_type == 0) c = diamondSquare31(a,neg(b2t2.x),neg(b2t2.y));
+  if (t_squared_type == 1) c = diamondSquare31(a,b2t2.y,neg(b2t2.x));
+  if (t_squared_type == 2) c = diamondSquare31(a,b2t2.x,b2t2.y);
+  if (t_squared_type == 3) c = diamondSquare31(a,neg(b2t2.y),b2t2.x);
+#elif TAIL_MIXED31
+  if (t_squared_type == 0) c = tailCenteredSquare31(a, neg(b2t2.x), neg(b2t2.y));
+  if (t_squared_type == 1) c = tailCenteredSquare31(a, b2t2.y, neg(b2t2.x));
+  if (t_squared_type == 2) c = tailCenteredSquare31(a, b2t2.x, b2t2.y);
+  if (t_squared_type == 3) c = tailCenteredSquare31(a, neg(b2t2.y), b2t2.x);
+#else
   if (t_squared_type == 0)            // mul t_squared by 1
     c = csq_sub(a, b2t2);             // a^2 - (b^2 * t_squared)
   if (t_squared_type == 1)            // mul t_squared by i
@@ -700,9 +827,11 @@ void OVERLOAD onePairSq(GF31* pa, GF31* pb, GF31 t_squared, const u32 t_squared_
     c = csq_add(a, b2t2);             // a^2 - -1*(b^2 * t_squared)
   if (t_squared_type == 3)            // mul t_squared by -i
     c = csq_addi(a, b2t2);            // a^2 - -i*(b^2 * t_squared)
+#endif
   d = mul2(cmul(a, b));
   X2_conjb(c, d);
   *pa = SWAP_XY(c), *pb = SWAP_XY(d);
+#endif
 }
 
 void OVERLOAD pairSq(u32 N, GF31 *u, GF31 *v, GF31 base_squared, bool special) {
@@ -779,7 +908,7 @@ KERNEL(G_H) tailSquareZeroGF31(P(T2) out, CP(T2) in, Trig smallTrig) {
 
   // Calculate number of trig values used by fft_HEIGHT (see genSmallTrigCombo in trigBufCache.cpp)
   // The trig values used here are pre-computed and stored after the fft_HEIGHT trig values.
-  u32 height_trigs = SMALL_HEIGHT*1;
+  u32 height_trigs = SMALL_HEIGHT*2;
 #if TAIL_TRIGS31 >= 1
   GF31 trig = TFLOAD(&smallTrig31[height_trigs + me]);
 #if SINGLE_WIDE
@@ -840,7 +969,7 @@ KERNEL_CAP(G_H) tailSquareGF31(P(T2) out, CP(T2) in, u32 base, Trig smallTrig) {
 #if TAIL_TRIGS31 >= 1
   // Calculate number of trig values used by fft_HEIGHT (see genSmallTrigCombo in trigBufCache.cpp)
   // The trig values used here are pre-computed and stored after the fft_HEIGHT trig values.
-  u32 height_trigs = SMALL_HEIGHT*1;
+  u32 height_trigs = SMALL_HEIGHT*2;
   // Read a hopefully cached line of data and one non-cached GF31 per line
   GF31 trig = TFLOAD(&smallTrig31[height_trigs + me]);                    // Trig values for line zero, should be cached
   GF31 mult = TSLOAD(&smallTrig31[height_trigs + G_H + TAIL_TRIG_LINE(line1)]);           // Line multiplier
@@ -850,7 +979,7 @@ KERNEL_CAP(G_H) tailSquareGF31(P(T2) out, CP(T2) in, u32 base, Trig smallTrig) {
 #else
   // Calculate number of trig values used by fft_HEIGHT (see genSmallTrigCombo in trigBufCache.cpp)
   // The trig values used here are pre-computed and stored after the fft_HEIGHT trig values.
-  u32 height_trigs = SMALL_HEIGHT*1;
+  u32 height_trigs = SMALL_HEIGHT*2;
   // Read pre-computed trig values
   GF31 trig = TOLOAD(&smallTrig31[height_trigs + TAIL_TRIG_LINE(line1)*G_H + me]);
 #endif
@@ -894,19 +1023,72 @@ KERNEL_CAP(G_H) tailSquareGF31(P(T2) out, CP(T2) in, u32 base, Trig smallTrig) {
 
 #else
 
+
+#if QR25 && NTT_GF31
+// Packed complex square. The conjugate pair uses a common correction
+// e=(u-conj(v))^2*(1+t). The swap incorporates conjugation, so
+// the same 512-point transform kernel serves both directions.
+template<int Q> DUAL_FN void qpair(int2& a,int2& b,int2 t) {
+  const int2 d=make_int2(a.x-b.x,a.y+b.y);
+  const int2 v=qsquare<Q>(d);
+  // Pre-scaled t/4. Compute (1+t)/4 times d^2 before the inverse.
+  t.x-=2097125;
+  const int2 e=qmul<Q>(v,t);
+  const int2 A=qsquare<Q>(a),B=qsquare<Q>(b);
+  a=make_int2(A.y-e.y,A.x-e.x);
+  b=make_int2(B.y+e.y,B.x-e.x);
+}
+template<int Q> DUAL_FN void qtrunk(int2* u,int2 t,bool self) {
+  if(self) {
+    int2 dummy=u[0];
+    qpair<Q>(u[0],dummy,t);
+    dummy=u[4];qpair<Q>(u[4],dummy,make_int2(-t.x,-t.y));
+  } else qpair<Q>(u[0],u[4],t);
+  qpair<Q>(u[2],u[6],qj(t));
+  t=qt8<Q>(t);
+  qpair<Q>(u[1],u[5],t);
+  qpair<Q>(u[3],u[7],qj(t));
+}
+DUAL_FN void qtail(GF31* u,GF31 w,bool special) {
+  int2 x[8];
+#pragma unroll
+  for(int k=0;k<8;++k){x[k]=qpick<DQ0>(u[k]);}
+  qtrunk<DQ0>(x,qpick<DQ0>(w),special&&get_local_id(0)==0);
+#pragma unroll
+  for(int k=0;k<8;++k)u[k]=qpack(x[k]);
+}
+#endif
+
+#if H7_LINK
+enum { linkSizeInteger=LDS_BYTES(2) };
+void linkBodyInteger(P(T2) out, CP(T2) in, u32 base, Trig smallTrig,u32 linkGroup, void* ldsBase) {
+#else
 KERNEL_CAP(G_H * 2) tailSquareGF31(P(T2) out, CP(T2) in, u32 base, Trig smallTrig) {
+  u32 linkGroup=get_group_id(0);
+#endif
+#if H7_LINK && H7_SHARED
+  GF31* lds=(GF31*)ldsBase;
+#else
   local GF31 lds[LDS_BYTES(2) / sizeof(GF31)];
+#endif
   LDSinit(lds, 2);
 
   const u32 H = ND / SMALL_HEIGHT;
 
   CP(GF31) in31 = (CP(GF31)) (in + DISTGF31);
   P(GF31) out31 = (P(GF31)) (out + DISTGF31);
+#if !QR25
   TrigGF31 smallTrig31 = (TrigGF31) (smallTrig + DISTHTRIGGF31);
+#endif
 
   GF31 u[NH];
 
+#if H7_LINK && PFA
+  // Only the linked hybrid grid has remapped per-field block ids.
+  u32 line_u = pfaTailLine(linkGroup + base, SINGLE_KERNEL);
+#else
   u32 line_u = get_line_number(base);
+#endif
   u32 line_v = TAIL_PARTNER(line_u);
   u32 me = get_local_id(0);
   u32 lowMe = me % G_H;  // lane-id in one of the two halves (half-workgroups).
@@ -921,14 +1103,24 @@ KERNEL_CAP(G_H * 2) tailSquareGF31(P(T2) out, CP(T2) in, u32 base, Trig smallTri
   // Read lines u and v
   readTailFusedLine(in31, u, line, lowMe);
 
-  u32 zerohack = ZEROHACK_H * (u32) get_group_id(0) / 131072;
+  u32 zerohack = ZEROHACK_H * (u32) linkGroup / 131072;
+#if QR25
+  TrigGF31 dt=(TrigGF31)smallTrig;
+  qFFT(lds,u,dt,2,lowMe);
+  GF31 wt=TFLOAD(&dt[4096+TAIL_TRIG_LINE(line_u)*128+me]);
+  revLineOrSelf(lds,u,TAIL_SELF_PAIRED(line_u));
+  qtail(u,wt,TAIL_SELF_PAIRED(line_u));
+  revLineOrSelf(lds,u,TAIL_SELF_PAIRED(line_u));
+  dependentLaunch();
+  qFFT(lds,u,dt,2,lowMe,true);
+#else
   fft_HEIGHT1(lds + zerohack, u, smallTrig31 + zerohack, 2, lowMe);
 
   // Do a little bit of memory access and a little bit of math.  Good on a Radeon VII.
 #if TAIL_TRIGS31 >= 1
   // Calculate number of trig values used by fft_HEIGHT (see genSmallTrigCombo in trigBufCache.cpp)
   // The trig values used here are pre-computed and stored after the fft_HEIGHT trig values.
-  u32 height_trigs = SMALL_HEIGHT*1;
+  u32 height_trigs = SMALL_HEIGHT*2;
   // Read a hopefully cached line of data and one non-cached GF31 per line
   GF31 trig = TFLOAD(&smallTrig31[height_trigs + lowMe]);                                 // Trig values for line zero, should be cached
   GF31 mult = TSLOAD(&smallTrig31[height_trigs + G_H + TAIL_TRIG_LINE(line_u)*2 + isSecondHalf]);         // Two multipliers.  One for line u, one for line v.
@@ -938,7 +1130,7 @@ KERNEL_CAP(G_H * 2) tailSquareGF31(P(T2) out, CP(T2) in, u32 base, Trig smallTri
 #else
   // Calculate number of trig values used by fft_HEIGHT (see genSmallTrigCombo in trigBufCache.cpp)
   // The trig values used here are pre-computed and stored after the fft_HEIGHT trig values.
-  u32 height_trigs = SMALL_HEIGHT*1;
+  u32 height_trigs = SMALL_HEIGHT*2;
   // Read pre-computed trig values
   GF31 trig = TOLOAD(&smallTrig31[height_trigs + TAIL_TRIG_LINE(line_u)*G_H*2 + me]);
 #endif
@@ -960,8 +1152,44 @@ KERNEL_CAP(G_H * 2) tailSquareGF31(P(T2) out, CP(T2) in, u32 base, Trig smallTri
   fft_HEIGHT2(lds, u, smallTrig31, 2, lowMe);
 
   // Write lines u and v
+#endif
   writeTailFusedLine(u, out31, transPos(line, MIDDLE, WIDTH), lowMe);
 }
+#if H7_LINK
+// Two fields use independent blocks. Both have the same 512x7x512
+// geometry but retain their original, different PFA partner mappings.
+KERNEL_CAP(G_H * 2) tailSquareGF31(P(T2) out, CP(T2) in, u32 base, Trig smallTrig
+#if QR25
+    ,Trig qtab
+#endif
+  ) {
+  const u32 block=get_group_id(0);
+  const u32 n=WIDTH*MIDDLE/2;
+#if (H7_LINK & 3) == 3
+  const bool isF=block<n;
+  const u32 id=isF?block:block-n;
+#else
+  const u32 tile=(H7_LINK & 3)==1 ? 1 : ((H7_LINK & 3)==2 ? 16 : 64);
+  const bool isF=(block&tile)==0;
+  const u32 id=(block/(tile*2))*tile+(block&(tile-1));
+#endif
+  // Every thread in this block follows the same branch, so both
+  // transforms can use the same storage. Retain the larger byte count.
+#if H7_SHARED
+  local F2 scratch[((linkSizeFP>linkSizeInteger?linkSizeFP:linkSizeInteger)+sizeof(F2)-1)/sizeof(F2)];
+  void* workspace=scratch;
+#else
+  void* workspace=0;
+#endif
+  if (isF != (H7_LINK > 4)) linkBodyFP(out,in,base,smallTrig,id,workspace);
+#if QR25
+  else linkBodyInteger(out,in,base,qtab,id,workspace);
+#else
+  else linkBodyInteger(out,in,base,smallTrig,id,workspace);
+#endif
+}
+#endif
+
 
 #endif
 
@@ -975,6 +1203,40 @@ KERNEL_CAP(G_H * 2) tailSquareGF31(P(T2) out, CP(T2) in, u32 base, Trig smallTri
 #if NTT_GF61
 
 void OVERLOAD onePairSq(GF61* pa, GF61* pb, GF61 t_squared, const u32 t_squared_type) {
+#if PAIR61
+  // If a=x+conj(y), b=x-conj(y), the two squares share the correction
+  // E=(1+i^j*t)b^2. They are 4*x^2-E and 4*y^2-conj(E).
+  const GF61 x=*pa, y=*pb;
+  const GF61 delta=U2(x.x+neg(y.x,2),x.y+y.y);
+  const GF61 b2=csq(delta,4,3);
+#if PAIR61 == 1
+  const GF61 z=cmul(b2,t_squared);
+  GF61 e=addq(b2,z);
+  if (t_squared_type==1) e=addiq(b2,z);
+  if (t_squared_type==2) e=subq(b2,z);
+  if (t_squared_type==3) e=subiq(b2,z);
+#else
+  GF61 w=t_squared;
+  if (t_squared_type==1) w=U2(neg(w.y),w.x);
+  if (t_squared_type==2) w=neg(w);
+  if (t_squared_type==3) w=U2(w.y,neg(w.x));
+  ++w.x;
+  const GF61 e=cmul(b2,w);
+#endif
+#if PAIR61 == 3
+  const GF61 minusE=neg(e,2);
+  const GF61 a2=csqaq(x+x,minusE,3);
+  const GF61 bq=csqaq(y+y,U2(minusE.x,e.y),3);
+  *pa=SWAP_XY(modM61(a2)); *pb=SWAP_XY(modM61(bq));
+#else
+  // csqq(2x),csqq(2y) lie in 0..2P+epsilon. Both components of e are
+  // in -P-epsilon..2P+epsilon, so all biased sums fit in [0,7P].
+  const GF61 a2=csqq(x+x,3), bq=csqq(y+y,3);
+  const GF61 aout=modM61q(a2-e,3);
+  const GF61 bout=modM61q(U2(bq.x-e.x,bq.y+e.y),3,2);
+  *pa=SWAP_XY(aout); *pb=SWAP_XY(bout);
+#endif
+#else
   GF61 a = *pa, b = *pb;
   GF61 a2, b2, b2t2, ab, c, d;
 
@@ -1052,6 +1314,7 @@ void OVERLOAD onePairSq(GF61* pa, GF61* pb, GF61 t_squared, const u32 t_squared_
   }
 #endif
   *pa = SWAP_XY(c), *pb = SWAP_XY(d);
+#endif
 }
 
 void OVERLOAD pairSq(u32 N, GF61 *u, GF61 *v, GF61 base_squared, bool special) {
@@ -1128,7 +1391,7 @@ KERNEL(G_H) tailSquareZeroGF61(P(T2) out, CP(T2) in, Trig smallTrig) {
 
   // Calculate number of trig values used by fft_HEIGHT (see genSmallTrigCombo in trigBufCache.cpp)
   // The trig values used here are pre-computed and stored after the fft_HEIGHT trig values.
-  u32 height_trigs = SMALL_HEIGHT*1;
+  u32 height_trigs = SMALL_HEIGHT*3;
 #if TAIL_TRIGS61 >= 1
   GF61 trig = TFLOAD(&smallTrig61[height_trigs + me]);
 #if SINGLE_WIDE
@@ -1189,7 +1452,7 @@ KERNEL_CAP(G_H) tailSquareGF61(P(T2) out, CP(T2) in, u32 base, Trig smallTrig) {
 #if TAIL_TRIGS61 >= 1
   // Calculate number of trig values used by fft_HEIGHT (see genSmallTrigCombo in trigBufCache.cpp)
   // The trig values used here are pre-computed and stored after the fft_HEIGHT trig values.
-  u32 height_trigs = SMALL_HEIGHT*1;
+  u32 height_trigs = SMALL_HEIGHT*3;
   // Read a hopefully cached line of data and one non-cached GF61 per line
   GF61 trig = TFLOAD(&smallTrig61[height_trigs + me]);                    // Trig values for line zero, should be cached
   GF61 mult = TSLOAD(&smallTrig61[height_trigs + G_H + TAIL_TRIG_LINE(line1)]);           // Line multiplier
@@ -1199,7 +1462,7 @@ KERNEL_CAP(G_H) tailSquareGF61(P(T2) out, CP(T2) in, u32 base, Trig smallTrig) {
 #else
   // Calculate number of trig values used by fft_HEIGHT (see genSmallTrigCombo in trigBufCache.cpp)
   // The trig values used here are pre-computed and stored after the fft_HEIGHT trig values.
-  u32 height_trigs = SMALL_HEIGHT*1;
+  u32 height_trigs = SMALL_HEIGHT*3;
   // Read pre-computed trig values
   GF61 trig = TOLOAD(&smallTrig61[height_trigs + TAIL_TRIG_LINE(line1)*G_H + me]);
 #endif
@@ -1277,7 +1540,7 @@ KERNEL_CAP(G_H * 2) tailSquareGF61(P(T2) out, CP(T2) in, u32 base, Trig smallTri
 #if TAIL_TRIGS61 >= 1
   // Calculate number of trig values used by fft_HEIGHT (see genSmallTrigCombo in trigBufCache.cpp)
   // The trig values used here are pre-computed and stored after the fft_HEIGHT trig values.
-  u32 height_trigs = SMALL_HEIGHT*1;
+  u32 height_trigs = SMALL_HEIGHT*3;
   // Read a hopefully cached line of data and one non-cached GF61 per line
   GF61 trig = TFLOAD(&smallTrig61[height_trigs + lowMe]);                                 // Trig values for line zero, should be cached
   GF61 mult = TSLOAD(&smallTrig61[height_trigs + G_H + TAIL_TRIG_LINE(line_u)*2 + isSecondHalf]);         // Two multipliers.  One for line u, one for line v.
@@ -1287,11 +1550,16 @@ KERNEL_CAP(G_H * 2) tailSquareGF61(P(T2) out, CP(T2) in, u32 base, Trig smallTri
 #else
   // Calculate number of trig values used by fft_HEIGHT (see genSmallTrigCombo in trigBufCache.cpp)
   // The trig values used here are pre-computed and stored after the fft_HEIGHT trig values.
-  u32 height_trigs = SMALL_HEIGHT*1;
+  u32 height_trigs = SMALL_HEIGHT*3;
   // Read pre-computed trig values
   GF61 trig = TOLOAD(&smallTrig61[height_trigs + TAIL_TRIG_LINE(line_u)*G_H*2 + me]);
 #endif
 
+#if VECTOR_EXCHANGE61 >= 11 && VECTOR_EXCHANGE61 <= 14 && VECTORPAD61 == 3 && NTT_GF61 && !NTT_GF31 && !FFT_FP32 && !FFT_FP64 && G_H == 64 && NH == 8 && LDSMUL_H == 1 && LDSPAD_H && SHUFL_BYTES_H >= 8 && SINGLE_KERNEL && ZEROHACK_H == 0
+  vectorpad_exchange(lds,u,lowMe,TAIL_SELF_PAIRED(line_u),false);
+  pairSq(NH/2,u,u+NH/2,trig,TAIL_SELF_PAIRED(line_u));
+  vectorpad_exchange(lds,u,lowMe,TAIL_SELF_PAIRED(line_u),true);
+#else
 #if SINGLE_KERNEL
   // Lines 0 and H/2 are special: they pair with themselves, line 0 is offseted by 1.  They are handled by the same code as the
   // other line pairs (see revLineOrSelf) so the compiler does not size the kernel's registers for a separate line-0 path.
@@ -1304,9 +1572,15 @@ KERNEL_CAP(G_H * 2) tailSquareGF61(P(T2) out, CP(T2) in, u32 base, Trig smallTri
   revCrossLine(lds, u);
 #endif
 
+#endif
+
   dependentLaunch();       // Next kernel will be fftMiddleOutGF61 which must dependentLaunchWait before reading data
 
+#if VECTOR_EXCHANGE61 >= 11 && VECTOR_EXCHANGE61 <= 14 && VECTORPAD61 == 3 && NTT_GF61 && !NTT_GF31 && !FFT_FP32 && !FFT_FP64 && G_H == 64 && NH == 8 && LDSMUL_H == 1 && LDSPAD_H && SHUFL_BYTES_H >= 8 && SINGLE_KERNEL && ZEROHACK_H == 0
+  vectorpad_reverse_after_exchange(lds,u,smallTrig61,2,lowMe);
+#else
   fft_HEIGHT2(lds, u, smallTrig61, 2, lowMe);
+#endif
 
   // Write lines u and v
   writeTailFusedLine(u, out61, transPos(line, MIDDLE, WIDTH), lowMe);

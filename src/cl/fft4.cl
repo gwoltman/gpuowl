@@ -173,16 +173,28 @@ void OVERLOAD fft4(GF31 *u) { fft4by(u, 0, 1, 4); }
 
 #if NTT_GF61
 
+#if BIAS61
 void OVERLOAD fft4Core(GF61 *u) {
   X2q(&u[0], &u[2]);           // u[0] = 0..2+, u[2] = -1-..1+
   X2q_mul_t4(&u[1], &u[3]);    // u[1] = 0..2+, u[3] = -1-..1+
   X2q(&u[0], &u[1]);           // u[0] = 0..4+, u[1] = -2-..2+
-  X2q(&u[2], &u[3]);           // u[2] = -2..2+, u[0] = -2-..2+
+  X2q_modM61q(&u[2], &u[3], 3); // u[2] = -2..2+, u[3] = -2-..2+ before the mods
   u[0] = modM61q(u[0], 0);
-  for (u32 i = 1; i <= 3; ++i) u[i] = modM61q(u[i], 3);
+  u[1] = modM61q(u[1], 3);
 }
+#else
+void OVERLOAD fft4Core(GF61 *u) {
+  X2q(&u[0], &u[2]);           // u[0] = 0..2+, u[2] = -1-..1+
+  X2q_mul_t4(&u[1], &u[3]);    // u[1] = 0..2+, u[3] = -1-..1+
+  X2q(&u[0], &u[1]);           // u[0] = 0..4+, u[1] = -2-..2+
+  X2q_modM61q(&u[2], &u[3], 3); // u[2] = -2..2+, u[3] = -2-..2+ before the mods
+  u[0] = modM61q(u[0], 0);
+  u[1] = modM61q(u[1], 3);
+}
+#endif
 
 // 16 ADD
+#if BIAS61
 void OVERLOAD fft4by(GF61 *u, u32 base, u32 step, u32 M) {
   Z61 x0 = A(0).x + A(2).x;     // 0..2+
   Z61 x2 = A(0).x - A(2).x;     // -1-..1+
@@ -200,17 +212,41 @@ void OVERLOAD fft4by(GF61 *u, u32 base, u32 step, u32 M) {
   Z61 b0 = y0 + y1;             // 0..4+
   Z61 b1 = y0 - y1;             // -2-..2+
 
-  Z61 a2 = x2 + x3;             // -2-..2+
-  Z61 a3 = x2 - x3;             // -2-..2+
-
-  Z61 b2 = y2 + y3;             // -2-..2+
-  Z61 b3 = y2 - y3;             // -2-..2+
+  GF61 a2b2 = U2(x2, y2), a3b3 = U2(x3, y3);
+  X2q_modM61q(&a2b2, &a3b3, 3); // -2-..2+ before the mods
 
   A(0) = modM61q(U2(a0, b0), 0);
-  A(1) = modM61q(U2(a2, b2), 3);
+  A(1) = a2b2;
   A(2) = modM61q(U2(a1, b1), 3);
-  A(3) = modM61q(U2(a3, b3), 3);
+  A(3) = a3b3;
 }
+#else
+void OVERLOAD fft4by(GF61 *u, u32 base, u32 step, u32 M) {
+  Z61 x0 = A(0).x + A(2).x;     // 0..2+
+  Z61 x2 = A(0).x - A(2).x;     // -1-..1+
+  Z61 y0 = A(0).y + A(2).y;     // 0..2+
+  Z61 y2 = A(0).y - A(2).y;     // -1-..1+
+
+  Z61 x1 = A(1).x + A(3).x;     // 0..2+
+  Z61 y3 = A(1).x - A(3).x;     // -1-..1+
+  Z61 y1 = A(1).y + A(3).y;     // 0..2+
+  Z61 x3 = A(3).y - A(1).y;     // -1-..1+
+
+  Z61 a0 = x0 + x1;             // 0..4+
+  Z61 a1 = x0 - x1;             // -2-..2+
+
+  Z61 b0 = y0 + y1;             // 0..4+
+  Z61 b1 = y0 - y1;             // -2-..2+
+
+  GF61 a2b2 = U2(x2, y2), a3b3 = U2(x3, y3);
+  X2q_modM61q(&a2b2, &a3b3, 3); // -2-..2+ before the mods
+
+  A(0) = modM61q(U2(a0, b0), 0);
+  A(1) = a2b2;
+  A(2) = modM61q(U2(a1, b1), 3);
+  A(3) = a3b3;
+}
+#endif
 
 void OVERLOAD fft4(GF61 *u) { fft4by(u, 0, 1, 4); }
 

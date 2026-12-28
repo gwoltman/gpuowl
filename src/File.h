@@ -206,19 +206,18 @@ public:
   // worktodo files keep the check, as lines are appended to them and deleted by exact match (see deleteLine()).
   void allowUnterminatedLastLine() { unterminatedLastLineOK = true; }
 
-  // Returns newline-ended line.
+  // Returns a newline-ended line. Execution profiles can exceed one fixed-size buffer.
   std::string readLine() {
-    char buf[1024];
-    buf[0] = 0;
-    bool const ok = fgets(buf, sizeof(buf), this->get());
-    if (!ok) { return ""; }  // EOF or error
-    string line = buf;
-    if (line.empty() || line.back() != '\n') {
-      if (unterminatedLastLineOK && feof(this->get())) { return line + '\n'; }
-      log("%s : line \"%s\" does not end with a newline\n", name.c_str(), line.c_str());
-      throw ReadError{name};
+    string line;
+    for (int ch; (ch = fgetc(this->get())) != EOF; ) {
+      line.push_back(static_cast<char>(ch));
+      if (ch == '\n') { return line; }
     }
-    return line;
+    if (ferror(this->get())) { throw ReadError{name}; }
+    if (line.empty()) { return ""; }
+    if (unterminatedLastLineOK) { return line + '\n'; }
+    log("%s : line \"%s\" does not end with a newline\n", name.c_str(), line.c_str());
+    throw ReadError{name};
   }
 
   std::optional<std::string> maybeReadLine() {

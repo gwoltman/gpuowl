@@ -114,6 +114,9 @@ private:
 
   Queue queue;
   vector<Queue> auxQueues;
+  // Indexed by field group 1 (floating point), 2 (GF31), or 3 (GF61).
+  Queue* fieldQueues[4]{};
+  u32 fieldQueueLayout;  // set by clDefines before stream construction
   // TAIL_KERNELS 1 or 3: the tail*Zero kernels run beside tailSquare / tailMul in a queue of their own.  zeroQueues[0] pairs with
   // queue, zeroQueues[1 + i] with auxQueues[i].
   vector<Queue> zeroQueues;
@@ -121,6 +124,12 @@ private:
   KernelCompiler compiler;
 
   /* Kernels for FFT_FP64 or FFT_FP32 */
+  int small25{};
+  bool small25Active{},small25Square{};
+  Kernel kSmallIn, kSmallTail, kSmallOut, kSmallCarry, kSmallCarryROE, kSmallConvert;
+  Kernel kLinkIn;
+  Kernel kLinkTail;
+  Kernel kLinkOut;
   Kernel kfftMidIn;
   Kernel kfftHin;
   Kernel ktailSquareZero;
@@ -193,6 +202,8 @@ private:
   u32 pad_size;                         // Pad size in bytes as specified on the command line or config.txt.  Maximum value is 512.
   u32 multi_q;                          // MULTI_Q, L2_STRIPING and GRAPHS as adjusted for this FFT and device (see clDefines)
   u32 l2_striping;
+  u32 tail_split[4];                    // TAIL_SPLIT: number of dispatches per tail kernel, by cache group (see replay_one)
+  u32 carry_split;                      // CARRY_SPLIT: number of dispatches per carryFused (see runCarryFused)
   bool graphs;
   bool zero_q;          // TAIL_KERNELS 11 or 13: the tail*Zero kernels run in their own queue(s), see replay_one
 
@@ -207,6 +218,7 @@ private:
   Weights weights;
   Buffer<double> bufConstWeights;
   Buffer<double> bufWeights;
+  Buffer<double> bufSmall25;
 
   // "integer word" buffers. These are "small buffers": N x int.
   Buffer<Word> bufData;   // Main int buffer with the words.
@@ -267,6 +279,7 @@ private:
   void carryA(Buffer<Word>& out, Buffer<double>& in);
   void carryM(Buffer<Word>& out, Buffer<double>& in);
   void carryLL(Buffer<Word>& out, Buffer<double>& in);
+  template<typename... A> void runCarryFused(Kernel& k, const A&... args);
   void carryFused(Buffer<double>& buf);
   void carryFusedMul(Buffer<double>& buf);
   void carryFusedLL(Buffer<double>& buf);
@@ -396,7 +409,7 @@ private:
   [[nodiscard]] string regKey(enum WHICH_KERNEL which_kernel) const;
   string numRegisters(enum WHICH_KERNEL which_kernel);
   string amdRegisterOption(enum WHICH_KERNEL which_kernel, int override_regs);
-  enum WHICH_KERNEL_TYPE {KFP=0, K31=1, K61=2, KALL=3};
+  enum WHICH_KERNEL_TYPE {KFP=0, K31=1, K61=2, KALL=3, KLINK=4};
   string kernelDefines(enum WHICH_KERNEL_TYPE which_kernel);
 };
 

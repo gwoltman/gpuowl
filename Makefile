@@ -16,6 +16,8 @@ NVRTC_ROOT ?=
 PTXC_ROOT ?=
 CUDA_ROOT_INCS = $(foreach r,$(NVRTC_ROOT) $(PTXC_ROOT),-I$(r)/include)
 CUDA_ROOT_LIBS = $(foreach r,$(NVRTC_ROOT) $(PTXC_ROOT),-L$(r)/lib)
+NVPTX_COMPILER ?= $(if $(wildcard $(addsuffix /include/nvPTXCompiler.h,$(PTXC_ROOT) /usr/local/cuda)),1,0)
+PTXC_LIBS = $(if $(filter 1,$(NVPTX_COMPILER)),-lnvptxcompiler_static)
 
 # Uncomment below as desired to set a particular compiler or force a debug build:
 # CXX = g++-12
@@ -30,12 +32,12 @@ CXX ?= g++
 ifeq ($(CUDA), 1)
  BIN=build-cuda
  CUDASRCS1 = clwrap_cuda.cpp cudawrap.cpp
- CUDAFLAGS = -DCUDA_BACKEND -Isrc/cuda $(CUDA_ROOT_INCS) -I/usr/local/cuda/include
+ CUDAFLAGS = -DCUDA_BACKEND -DPRPLL_HAVE_NVPTXCOMPILER=$(NVPTX_COMPILER) -Isrc/cuda $(CUDA_ROOT_INCS) -I/usr/local/cuda/include
  CUDAOBJS = $(CUDASRCS1:%.cpp=$(BIN)/%.o)
  ifeq ($(STATIC_CUDA), 1)
-  OPENCL_LIBS = $(CUDA_ROOT_LIBS) -L/usr/local/cuda/lib64 -Wl,--start-group -lnvrtc_static -lnvrtc-builtins_static -lnvptxcompiler_static -Wl,--end-group -lcuda -lpthread -ldl
+  OPENCL_LIBS = $(CUDA_ROOT_LIBS) -L/usr/local/cuda/lib64 -Wl,--start-group -lnvrtc_static -lnvrtc-builtins_static $(PTXC_LIBS) -Wl,--end-group -lcuda -lpthread -ldl
  else
-  OPENCL_LIBS = $(CUDA_ROOT_LIBS) -L/usr/local/cuda/lib64 -Wl,-rpath,'$$ORIGIN' -lnvrtc -lnvptxcompiler_static -lcuda -lpthread -ldl
+  OPENCL_LIBS = $(CUDA_ROOT_LIBS) -L/usr/local/cuda/lib64 -Wl,-rpath,'$$ORIGIN' -lnvrtc $(PTXC_LIBS) -lcuda -lpthread -ldl
  endif
 else
  BIN=build-release
