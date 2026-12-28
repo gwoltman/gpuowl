@@ -21,6 +21,7 @@
 #include <memory>
 #include <filesystem>
 #include <cmath>
+#include <limits>
 #include <atomic>
 
 struct PRPResult;
@@ -411,7 +412,10 @@ public:
   // With -use PM1_JACOBI=1, gcd computes the Jacobi symbols that check a loaded savefile and the final residue.
   PM1Result pm1Stage1(const Task& task, Gcd& gcd);
 
-  double timePRP(int quick = 7, bool check = true);
+  // Microseconds per iteration, infinity when the result is wrong.  check=false:  without the error check (see Gpu.cpp).  With a finite
+  // rivalCost, squarings that take longer than that end the timing early, before the kernels of the check are compiled:  *lost is then
+  // true and the return value only an estimate, on the low side.
+  double timePRP(int quick = 7, bool check = true, double rivalCost = std::numeric_limits<double>::infinity(), bool* lost = nullptr);
   // Start compiling the kernels a PRP test runs (squaring, modMul, the check), so that they compile in parallel
   void prefetchPRPKernels(bool squaringsOnly = false);
 

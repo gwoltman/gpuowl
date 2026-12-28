@@ -121,6 +121,21 @@ void checkGpuCanRun(u64 exponent, GpuCommon shared, FFTConfig fft, bool candidat
         " e.g. a CUDA/NVRTC version that no longer supports this GPU, or a bad -use setting)";
 }
 
+// A candidate loses to the best one so far when its squarings alone are this much slower (see Gpu::timePRP), which is well above the
+// differences between two timings of the same thing
+constexpr double LOST = 1.05;
+constexpr double NO_RIVAL = numeric_limits<double>::infinity();
+
+// The rivalCost of a candidate for the best cost so far, below 0 when there is none yet
+double rivalOf(double bestCost) { return bestCost < 0 ? NO_RIVAL : bestCost * LOST; }
+
+// The rivalCost of an FFT for a tune.txt entry:  it earns one only if it is cheaper than every entry that handles its exponents.
+// The entries are in the order of both their max exponent and their cost.
+double rivalOf(const FFTConfig& fft, const vector<TuneEntry>& results) {
+  auto const it = std::ranges::find_if(results, [maxExp = fft.maxExp()](const TuneEntry& e) { return e.fft.maxExp() >= maxExp; });
+  return it == results.end() ? NO_RIVAL : rivalOf(it->cost);
+}
+
 // Time one tune candidate.  A candidate the GPU can't run (a kernel that fails to compile or link, an
 // out-of-memory or out-of-resources error) is logged and costs infinity, so it never wins and the tune
 // moves on to the next candidate instead of aborting.  Deliberate stops ("stop requested") still propagate, and a stop is checked before
@@ -129,9 +144,10 @@ void checkGpuCanRun(u64 exponent, GpuCommon shared, FFTConfig fft, bool candidat
 // fftUses are the FFT's tune.txt settings (see Gpu::make).
 // kernels, if given, receives the FFT's main kernels with their time per call, by REGxxxx key.  The timing then runs as with -time (without
 // MULTI_Q and graphs), so its cost can't be compared with one without kernels.
+// rivalCost, lost:  see Gpu::timePRP.  A candidate that took longer than rivalCost has lost, and its cost is an estimate.  Not with kernels.
 using KernelTimes = map<string, Gpu::RegTunable>;
 double timeConfig(u64 exponent, GpuCommon shared, FFTConfig fft, const vector<KeyVal>& config, int quick = 7, u32* usedWmul = nullptr,
-                  const vector<KeyVal>& fftUses = {}, KernelTimes* kernels = nullptr) {
+                  const vector<KeyVal>& fftUses = {}, KernelTimes* kernels = nullptr, double rivalCost = NO_RIVAL, bool* lost = nullptr) {
   int const requestedExponent = shared.args->value("TUNE_EXP", 0);
   if (requestedExponent > 0) {
     if ((u64)requestedExponent > fft.maxExp()) return numeric_limits<double>::infinity();
@@ -154,7 +170,10 @@ double timeConfig(u64 exponent, GpuCommon shared, FFTConfig fft, const vector<Ke
 #endif
     auto gpu = Gpu::make(exponent, shared, fft, config, false, fftUses);
     if (usedWmul) { *usedWmul = gpu->effectiveWmul(); }
-    double const cost = gpu->timePRP(quick, checkTimings);
+    bool stopped = false;
+    double const cost = gpu->timePRP(quick, checkTimings, kernels ? NO_RIVAL : rivalCost, &stopped);
+    if (stopped) { log("%s is slower than the best so far (%.1f against at most %.1f):  not timed any further\n", fft.spec().c_str(), cost, rivalCost); }
+    if (lost) { *lost = stopped; }
     if (kernels && std::isfinite(cost)) { for (const Gpu::RegTunable& t : gpu->regTunables()) { kernels->insert_or_assign(t.key, t); } }
     anyCandidateRan = true;
     ++timingsRun;
@@ -551,7 +570,9 @@ static void configsUpdate(double current_cost, double best_cost, double threshol
 // The FFT runs with the WMUL found for its type and width (config, if given, overrides it).
 // clock:  time the option by one kernel (see KernelClock).  The result is the time of the kernel plus the same rest of the iteration for all
 // of the option's values.  With several workers the others' kernels would be in the kernel's time, so it is the whole iteration.
-double Tune::timeOption(u64 exponent, FFTConfig fft, int quick, u32* usedWmul, KernelClock* clock, const vector<KeyVal>& config) {
+// bestCost:  of this option's settings timed so far, below 0 for none.  A setting that is clearly slower gets only an estimate (not with
+// clock, whose sums need exact times, nor with several workers).
+double Tune::timeOption(u64 exponent, FFTConfig fft, int quick, double bestCost, u32* usedWmul, KernelClock* clock, const vector<KeyVal>& config) {
   vector<KeyVal> const conf = config.empty() ? knownWmul(fft) : config;
   if (workers == 1 && clock) {
     KernelTimes kernels;
@@ -561,7 +582,7 @@ double Tune::timeOption(u64 exponent, FFTConfig fft, int quick, u32* usedWmul, K
     if (clock->rest < 0) { clock->rest = cost - us; }
     return clock->rest + us;
   }
-  if (workers == 1) { return timeConfig(exponent, shared, fft, conf, quick, usedWmul); }
+  if (workers == 1) { return timeConfig(exponent, shared, fft, conf, quick, usedWmul, {}, nullptr, rivalOf(bestCost)); }
 
   // Same error handling as timeConfig: a worker that can't be built or run makes the option a failure
   if (Signal::stopRequested()) { throw "stop requested"; }
@@ -705,7 +726,7 @@ u32 Tune::bestWmul(FFTConfig fft, int quick) {
   auto const time = [&](u32 wmul) {
     if (costs.contains(wmul)) { return; }
     u32 used = wmul;
-    double const cost = timeOption(exponent, fft, quickFor(exponent, quick), &used, &clock, {{"WMUL", to_string(wmul)}});
+    double const cost = timeOption(exponent, fft, quickFor(exponent, quick), -1, &used, &clock, {{"WMUL", to_string(wmul)}});
     ranAs[wmul] = used;
     costs.try_emplace(used, cost);
   };
@@ -977,9 +998,9 @@ void Tune::tune() {
         ntt = smallest(FFT3161, 202, ntt);
         log("Timing them at %" PRIu64 ", the middle of the exponent range\n", probe_exponent);
       }
-      double const fp64_time = timeOption(probe_exponent, fft, quick);
+      double const fp64_time = timeOption(probe_exponent, fft, quick, -1);
       log("Time for FP64 FFT %12s is %6.1f\n", fft.spec().c_str(), fp64_time);
-      double const ntt_time = timeOption(probe_exponent, ntt, quick);
+      double const ntt_time = timeOption(probe_exponent, ntt, quick, -1);
       log("Time for M31*M61 NTT %12s is %6.1f\n", ntt.spec().c_str(), ntt_time);
       if (fp64_time < ntt_time) {
         defaultShape = &defaultFFTShape;
@@ -1066,7 +1087,7 @@ void Tune::tune() {
           for (u32 const l2 : l2Values) {
             args->flags["MULTI_Q"] = to_string(mq);
             if (withL2) { args->flags["L2PERSIST"] = to_string(l2); }
-            double const cost = timeOption(exponent, fft, quick);
+            double const cost = timeOption(exponent, fft, quick, best_cost);
             string const l2Text = withL2 ? ", L2PERSIST=" + to_string(l2) : "";
             log("Time for %12s using MULTI_Q=%u%s is %6.1f\n", fft.spec().c_str(), mq, l2Text.c_str(), cost);
             if (mq == current_mq && l2 == current_l2) { current_cost = cost; }
@@ -1103,7 +1124,7 @@ void Tune::tune() {
         for (u32 const in_sizex : {8, 16, 32}) {
           args->flags["IN_WG"] = to_string(in_wg);
           args->flags["IN_SIZEX"] = to_string(in_sizex);
-          double const cost = timeOption(exponent, fft, quick);
+          double const cost = timeOption(exponent, fft, quick, best_cost);
           log("Time for %12s using IN_WG=%u, IN_SIZEX=%u is %6.1f\n", fft.spec().c_str(), in_wg, in_sizex, cost);
           if (in_wg == current_in_wg && in_sizex == current_in_sizex) current_cost = cost;
           if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_in_wg = in_wg; best_in_sizex = in_sizex; }
@@ -1125,7 +1146,7 @@ void Tune::tune() {
         for (u32 const out_sizex : {8, 16, 32}) {
           args->flags["OUT_WG"] = to_string(out_wg);
           args->flags["OUT_SIZEX"] = to_string(out_sizex);
-          double const cost = timeOption(exponent, fft, quick);
+          double const cost = timeOption(exponent, fft, quick, best_cost);
           log("Time for %12s using OUT_WG=%u, OUT_SIZEX=%u is %6.1f\n", fft.spec().c_str(), out_wg, out_sizex, cost);
           if (out_wg == current_out_wg && out_sizex == current_out_sizex) current_cost = cost;
           if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_out_wg = out_wg; best_out_sizex = out_sizex; }
@@ -1148,7 +1169,7 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 const pad : {0, 64, 128, 256, 512}) {
         args->flags["PAD"] = to_string(pad);
-        double const cost = timeOption(exponent, fft, quick);
+        double const cost = timeOption(exponent, fft, quick, best_cost);
         log("Time for %12s using PAD=%u is %6.1f\n", fft.spec().c_str(), pad, cost);
         if (pad == current_pad) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_pad = pad; }
@@ -1168,7 +1189,7 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 const middle_in_lds_transpose : {0, 1}) {
         args->flags["MIDDLE_IN_LDS_TRANSPOSE"] = to_string(middle_in_lds_transpose);
-        double const cost = timeOption(exponent, fft, quick);
+        double const cost = timeOption(exponent, fft, quick, best_cost);
         log("Time for %12s using MIDDLE_IN_LDS_TRANSPOSE=%u is %6.1f\n", fft.spec().c_str(), middle_in_lds_transpose, cost);
         if (middle_in_lds_transpose == current_middle_in_lds_transpose) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_middle_in_lds_transpose = middle_in_lds_transpose; }
@@ -1188,7 +1209,7 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 const middle_out_lds_transpose : {0, 1}) {
         args->flags["MIDDLE_OUT_LDS_TRANSPOSE"] = to_string(middle_out_lds_transpose);
-        double const cost = timeOption(exponent, fft, quick);
+        double const cost = timeOption(exponent, fft, quick, best_cost);
         log("Time for %12s using MIDDLE_OUT_LDS_TRANSPOSE=%u is %6.1f\n", fft.spec().c_str(), middle_out_lds_transpose, cost);
         if (middle_out_lds_transpose == current_middle_out_lds_transpose) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_middle_out_lds_transpose = middle_out_lds_transpose; }
@@ -1214,7 +1235,7 @@ void Tune::tune() {
       for (u32 const inplace : {0, 1, 2, 3}) {     // 1 = nVidia friendly layout, 2 = AMD friendly layout, 3 = padded layout
         if (minimal && (inplace == 1 || inplace == 2)) { continue; }     // Minimal:  not in place (default IN/OUT/PAD settings) or padded
         args->flags["INPLACE"] = to_string(inplace);
-        double const cost = timeOption(exponent, fft, quick);
+        double const cost = timeOption(exponent, fft, quick, best_cost);
         log("Time for %12s using INPLACE=%u is %6.1f\n", fft.spec().c_str(), inplace, cost);
         if (inplace == current_inplace) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_inplace = inplace; }
@@ -1256,7 +1277,7 @@ void Tune::tune() {
           if (best_cost >= 0.0 && l == loads && s == stores) { continue; }     // the current settings are this set
           args->flags["LOADS"] = to_string(l);
           args->flags["STORES"] = to_string(s);
-          double const cost = timeOption(exponent, fft, quick);
+          double const cost = timeOption(exponent, fft, quick, best_cost);
           log("Time for %12s using LOADS=%u, STORES=%u is %6.1f\n", fft.spec().c_str(), l, s, cost);
           if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_loads = l; best_stores = s; }
         }
@@ -1279,7 +1300,7 @@ void Tune::tune() {
           // Minimal:  temporal or not.  With the PTX hints that is last use (4), which won on an RTX 5080.
           if (minimal && fft_load != 0 && fft_load != (NVIDIAGPU && !NO_ASM ? 4u : 1u)) continue;
           args->flags["LOADS"] = to_string(loads / 10 * 10 + fft_load);
-          double const cost = timeOption(exponent, fft, quick);
+          double const cost = timeOption(exponent, fft, quick, best_cost);
           log("Time for %12s using FFT load=%u is %6.1f\n", fft.spec().c_str(), fft_load, cost);
           if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_fft_load = fft_load; }
         }
@@ -1298,7 +1319,7 @@ void Tune::tune() {
           if (fft_store >= 2 && (!NVIDIAGPU || NO_ASM)) continue;
           if (minimal && fft_store >= 2) continue;     // Minimal:  temporal or not
           args->flags["STORES"] = to_string(stores / 10 * 10 + fft_store);
-          double const cost = timeOption(exponent, fft, quick);
+          double const cost = timeOption(exponent, fft, quick, best_cost);
           log("Time for %12s using FFT store=%u is %6.1f\n", fft.spec().c_str(), fft_store, cost);
           if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_fft_store = fft_store; }
         }
@@ -1319,7 +1340,7 @@ void Tune::tune() {
           u32 const cs_store = cs == 0 ? 0 : cs == 1 ? 1 : 2;
           args->flags["LOADS"] = to_string(loads / 100 * 100 + cs_load * 10 + loads % 10);
           args->flags["STORES"] = to_string(stores / 100 * 100 + cs_store * 10 + stores % 10);
-          double const cost = timeOption(exponent, fft, quick);
+          double const cost = timeOption(exponent, fft, quick, best_cost);
           log("Time for %12s using carry shuttle load=%u, store=%u is %6.1f\n", fft.spec().c_str(), cs_load, cs_store, cost);
           if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_cs_load = cs_load; best_cs_store = cs_store; }
         }
@@ -1342,7 +1363,7 @@ void Tune::tune() {
         double best_cost = -1.0;
         for (u32 const trig_load : {0, 5}) {
           args->flags["LOADS"] = to_string(loads / 1000 * 1000 + trig_load * 100 + loads % 100);
-          double const cost = timeOption(exponent, fft, quick);
+          double const cost = timeOption(exponent, fft, quick, best_cost);
           log("Time for %12s using Trig frequently used load=%u is %6.1f\n", fft.spec().c_str(), trig_load, cost);
           if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_trig_load = trig_load; }
         }
@@ -1360,7 +1381,7 @@ void Tune::tune() {
         for (u32 const trig_load : {0, 1, 2, 3, 4, 5}) {
           if (trig_load >= 2 && (!NVIDIAGPU || NO_ASM)) continue;
           args->flags["LOADS"] = to_string(loads / 10000 * 10000 + trig_load * 1000 + loads % 1000);
-          double const cost = timeOption(exponent, fft, quick);
+          double const cost = timeOption(exponent, fft, quick, best_cost);
           log("Time for %12s using Trig several uses load=%u is %6.1f\n", fft.spec().c_str(), trig_load, cost);
           if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_trig_load = trig_load; }
         }
@@ -1378,7 +1399,7 @@ void Tune::tune() {
         for (u32 const trig_load : {0, 1, 2, 3, 4, 5}) {
           if (trig_load >= 2 && (!NVIDIAGPU || NO_ASM)) continue;
           args->flags["LOADS"] = to_string(trig_load * 10000 + loads % 10000);
-          double const cost = timeOption(exponent, fft, quick);
+          double const cost = timeOption(exponent, fft, quick, best_cost);
           log("Time for %12s using Trig used once load=%u is %6.1f\n", fft.spec().c_str(), trig_load, cost);
           if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_trig_load = trig_load; }
         }
@@ -1414,7 +1435,7 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 const fast_barrier : {0, 1}) {
         args->flags["FAST_BARRIER"] = to_string(fast_barrier);
-        double const cost = timeOption(exponent, fft, quick);
+        double const cost = timeOption(exponent, fft, quick, best_cost);
         log("Time for %12s using FAST_BARRIER=%u is %6.1f\n", fft.spec().c_str(), fast_barrier, cost);
         if (fast_barrier == current_fast_barrier) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_fast_barrier = fast_barrier; }
@@ -1439,7 +1460,7 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 const tail_trigs : {0, 1}) {
         args->flags["TAIL_TRIGS31"] = to_string(tail_trigs);
-        double const cost = timeOption(exponent, fft, quick, nullptr, &clock);
+        double const cost = timeOption(exponent, fft, quick, best_cost, nullptr, &clock);
         log("Time for %12s using TAIL_TRIGS31=%u is %6.1f\n", fft.spec().c_str(), tail_trigs, cost);
         if (tail_trigs == current_tail_trigs) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_tail_trigs = tail_trigs; }
@@ -1461,7 +1482,7 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 const tail_trigs : {0, 1, 2}) {
         args->flags["TAIL_TRIGS32"] = to_string(tail_trigs);
-        double const cost = timeOption(exponent, fft, quick, nullptr, &clock);
+        double const cost = timeOption(exponent, fft, quick, best_cost, nullptr, &clock);
         log("Time for %12s using TAIL_TRIGS32=%u is %6.1f\n", fft.spec().c_str(), tail_trigs, cost);
         if (tail_trigs == current_tail_trigs) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_tail_trigs = tail_trigs; }
@@ -1483,7 +1504,7 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 const tail_trigs : {0, 1}) {
         args->flags["TAIL_TRIGS61"] = to_string(tail_trigs);
-        double const cost = timeOption(exponent, fft, quick, nullptr, &clock);
+        double const cost = timeOption(exponent, fft, quick, best_cost, nullptr, &clock);
         log("Time for %12s using TAIL_TRIGS61=%u is %6.1f\n", fft.spec().c_str(), tail_trigs, cost);
         if (tail_trigs == current_tail_trigs) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_tail_trigs = tail_trigs; }
@@ -1504,7 +1525,7 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 const tabmul_chain : {0, 1}) {
         args->flags["TABMUL_CHAIN31"] = to_string(tabmul_chain);
-        double const cost = timeOption(exponent, fft, quick);
+        double const cost = timeOption(exponent, fft, quick, best_cost);
         log("Time for %12s using TABMUL_CHAIN31=%u is %6.1f\n", fft.spec().c_str(), tabmul_chain, cost);
         if (tabmul_chain == current_tabmul_chain) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_tabmul_chain = tabmul_chain; }
@@ -1523,7 +1544,7 @@ void Tune::tune() {
       u32 const current_where = args->value("CMUL61WHERE", cmul61WhereDefault(isAmdGpu(shared.context->deviceId())));
       auto timeWhere = [&](u32 where) {
         args->flags["CMUL61WHERE"] = to_string(where);
-        double const cost = timeOption(exponent, fft, quick);
+        double const cost = timeOption(exponent, fft, quick, -1);      // exact, for the sums below
         log("Time for %12s using CMUL61WHERE=%u is %6.1f\n", fft.spec().c_str(), where, cost);
         return cost;
       };
@@ -1556,7 +1577,7 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 const modm31 : {0, 1, 2, 3}) {
         args->flags["MODM31"] = to_string(modm31);
-        double const cost = timeOption(exponent, fft, quick);
+        double const cost = timeOption(exponent, fft, quick, best_cost);
         log("Time for %12s using MODM31=%u is %6.1f\n", fft.spec().c_str(), modm31, cost);
         if (modm31 == current_modm31) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_modm31 = modm31; }
@@ -1600,7 +1621,7 @@ void Tune::tune() {
         for (u32 const v : {0, 1}) {
           if (!together) {
             set(k, v);
-            cost[k][v] = timeOption(exponent, fft, quick, nullptr, &clock);
+            cost[k][v] = timeOption(exponent, fft, quick, v ? cost[k][0] : -1, nullptr, &clock);
           }
           log("Time for %12s using %s=%u is %6.1f\n", fft.spec().c_str(), keys[k].c_str(), v, cost[k][v]);
         }
@@ -1642,7 +1663,7 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 l1cuda : {0, 1, 3}) {
         args->flags["L1CUDA"] = to_string(l1cuda);
-        double cost = timeOption(exponent, fft, quick);
+        double cost = timeOption(exponent, fft, quick, best_cost);
         log("Time for %12s using L1CUDA=%u is %6.1f\n", fft.spec().c_str(), l1cuda, cost);
         if (l1cuda == current_l1cuda) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_l1cuda = l1cuda; }
@@ -1666,7 +1687,7 @@ void Tune::tune() {
         if (minimal && !(graphs == 0 || batch == 128)) { continue; }      // Minimal:  no graphs, or batches of 128
         args->flags["GRAPHS"] = to_string(graphs);
         args->flags["GRAPH_BATCH"] = to_string(batch);
-        double cost = timeOption(exponent, fft, quick);
+        double cost = timeOption(exponent, fft, quick, best_cost);
         string const batchText = graphs ? ", GRAPH_BATCH=" + to_string(batch) : "";    // GRAPH_BATCH means nothing without graphs
         log("Time for %12s using GRAPHS=%u%s is %6.1f\n", fft.spec().c_str(), graphs, batchText.c_str(), cost);
         if (graphs == current_graphs && batch == current_batch) current_cost = cost;
@@ -1690,7 +1711,7 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 pdl : {0, 1}) {
         args->flags["PDL"] = to_string(pdl);
-        double cost = timeOption(exponent, fft, quick);
+        double cost = timeOption(exponent, fft, quick, best_cost);
         log("Time for %12s using PDL=%u is %6.1f\n", fft.spec().c_str(), pdl, cost);
         if (pdl == current_pdl) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_pdl = pdl; }
@@ -1715,7 +1736,7 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 const tail_kernels : {0, 1, 11, 2, 3, 13}) {
         args->flags["TAIL_KERNELS"] = to_string(tail_kernels);
-        double const cost = timeOption(exponent, fft, quick);
+        double const cost = timeOption(exponent, fft, quick, best_cost);
         log("Time for %12s using TAIL_KERNELS=%u is %6.1f\n", fft.spec().c_str(), tail_kernels, cost);
         if (tail_kernels == current_tail_kernels) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_tail_kernels = tail_kernels; }
@@ -1767,7 +1788,7 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 const tail_trigs : {0, 1, 2}) {
         args->flags["TAIL_TRIGS"] = to_string(tail_trigs);
-        double const cost = timeOption(exponent, fft, quick, nullptr, &clock);
+        double const cost = timeOption(exponent, fft, quick, best_cost, nullptr, &clock);
         log("Time for %12s using TAIL_TRIGS=%u is %6.1f\n", fft.spec().c_str(), tail_trigs, cost);
         if (tail_trigs == current_tail_trigs) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_tail_trigs = tail_trigs; }
@@ -1834,7 +1855,7 @@ void Tune::tune() {
   RegLimits const sm = regLimits(shared.context->deviceId());
   vector<TuneEntry> sweptNtts;      // every NTT timed below, for the near ties
 
-  // Time FFT shapes smallest-to-largest exponent handled
+  // The FFT shapes from the smallest to the largest exponent handled:  the variants and WMUL are chosen on the first shape of a size
   std::ranges::stable_sort(shapes, [](const FFTShape& a, const FFTShape& b) { return a.maxExp() < b.maxExp(); });
 
   // A Minimal tune times only one of a shape and its mirror (width and height swapped):  the one with the smaller width, which was the
@@ -1854,7 +1875,9 @@ void Tune::tune() {
     logRemaining(n, noRegs ? 0 : n / 3, time_variants && (time_FFTs || time_FFT6431), isAmdGpu(shared.context->deviceId()));
   }
 
-  // Loop through all possible FFT shapes
+  // Loop through all possible FFT shapes:  which ones to time, with which variant and settings
+  struct SweepShape { FFTShape shape; u32 variant; vector<KeyVal> uses; };
+  vector<SweepShape> sweep;
   for (const FFTShape& shape : shapes) {
 
     // Skip some FFTs and NTTs
@@ -1881,9 +1904,6 @@ void Tune::tune() {
       if (skip || (onlyGroups && !inOnlyGroup)) continue;
     }
 
-    // Time an exponent that's good for all variants and carry-config.
-    u64 const exponent = primes.prevPrime(commonExp(shape));
-
     // Reject shapes that won't be used to test exponents in the user's desired range.
     // We need to test significantly higher than max_exponent in search of a favored FFT shape that produces the best timing.
     auto const inRange = [&](const FFTConfig& fft) { return fft.maxExp() >= min_exponent && fft.maxExp() <= 1.2 * max_exponent; };
@@ -1906,7 +1926,21 @@ void Tune::tune() {
     // them middle variant 1 (more accurate, slower), are timed after this sweep, only for the shapes that earned an entry.
     u32 const variant = isFp64 ? fastestVariant(shape, quick) : 202;
     if (isFp64 && !inRange(FFTConfig{shape, variant, CARRY_AUTO})) { continue; }
-    vector<KeyVal> const uses = wmulUses(FFTConfig{shape, variant, CARRY_AUTO}, quick);
+    sweep.push_back({shape, variant, wmulUses(FFTConfig{shape, variant, CARRY_AUTO}, quick)});
+  }
+
+  // Time them from the largest to the smallest exponent handled.  An FFT earns a tune.txt entry only if no FFT that handles larger exponents
+  // is cheaper, so in this order the ones it has to beat were timed before it:  it can lose early (rivalOf), and -tune fine tunes the
+  // registers of only the FFTs that come close to an entry.  The entries that result do not depend on the order, except where an accurate FP32
+  // variant is over 2% faster than variant 1 (see below).
+  std::ranges::reverse(sweep);
+  for (const SweepShape& s : sweep) {
+    const FFTShape& shape = s.shape;
+    u32 const variant = s.variant;
+    const vector<KeyVal>& uses = s.uses;
+
+    // Time an exponent that's good for all variants and carry-config.
+    u64 const exponent = primes.prevPrime(commonExp(shape));
 
     // FP32's accurate variant has a higher max exponent than its variant 1, and is up to 3% slower
     vector<FFTConfig> toTime{{shape, variant, shape.fft_type == FFT64 ? CARRY_32 : CARRY_AUTO}};
@@ -1922,17 +1956,20 @@ void Tune::tune() {
     for (const FFTConfig& fft : toTime) {
       // Not when a larger FFT is faster than about what the accurate variant will take
       if (fft.FFT_FP32 && cost1 != 0 && !(std::isfinite(cost1) && TuneEntry{cost1 * 0.98, fft, uses}.willUpdate(results))) { continue; }
-      double const cost = timeConfig(exponent, shared, fft, {}, quick, nullptr, uses);
+      // The FFTs of -fft get an exact time.  -tune fine:  an FFT that its register limits could still get an entry has not lost.
+      bool lost = false;
+      double const rivalCost = args->fftSpec.empty() ? rivalOf(fft, results) / (1 - fine_pct / 100) : NO_RIVAL;
+      double const cost = timeConfig(exponent, shared, fft, {}, quick, nullptr, uses, nullptr, rivalCost, &lost);
       if (fft.FFT_FP32 && cost1 == 0) { cost1 = cost; }
       TuneEntry entry{cost, fft, uses};
       // -tune fine: an FFT that earns a tune.txt entry, or comes within fine_pct of one, gets its best register limits.  Then it
       // has to earn the entry with them.
-      if (fine_pct > 0 && std::isfinite(cost) && TuneEntry{cost * (1 - fine_pct / 100), fft, {}}.willUpdate(results)) {
+      if (fine_pct > 0 && !lost && std::isfinite(cost) && TuneEntry{cost * (1 - fine_pct / 100), fft, {}}.willUpdate(results)) {
         log("~ %6.1f %12s %9" PRIu64 " is within %g%% of a tune.txt entry: tuning its register limits\n", cost, fft.spec().c_str(), fft.maxExp(), fine_pct);
         entry = retuneEntry(entry, quick, sm);
       }
-      if (!fft.FFT_FP64 && std::isfinite(cost)) { sweptNtts.push_back(entry); }
-      bool const isUseful = std::isfinite(entry.cost) && entry.update(results);
+      if (!fft.FFT_FP64 && !lost && std::isfinite(cost)) { sweptNtts.push_back(entry); }
+      bool const isUseful = !lost && std::isfinite(entry.cost) && entry.update(results);
       log("%c %6.1f %12s %9" PRIu64 "\n", isUseful ? '*' : ' ', entry.cost, fft.spec().c_str(), fft.maxExp());
       if (isUseful) {
         TuneEntry::writeTuneFile(results);
@@ -1991,8 +2028,9 @@ void Tune::tune() {
     for (const FFTConfig& fft : m1) {
       u64 const exponent = primes.prevPrime(commonExp(fft.shape));
       vector<KeyVal> const uses = wmulUses(fft, quick);
-      double const cost = timeConfig(exponent, shared, fft, {}, quickFor(exponent, quick), nullptr, uses);
-      bool const isUseful = std::isfinite(cost) && TuneEntry{cost, fft, uses}.update(results);
+      bool lost = false;
+      double const cost = timeConfig(exponent, shared, fft, {}, quickFor(exponent, quick), nullptr, uses, nullptr, rivalOf(fft, results), &lost);
+      bool const isUseful = !lost && std::isfinite(cost) && TuneEntry{cost, fft, uses}.update(results);
       log("%c %6.1f %12s %9" PRIu64 "\n", isUseful ? '*' : ' ', cost, fft.spec().c_str(), fft.maxExp());
       if (isUseful) {
         TuneEntry::writeTuneFile(results);
@@ -2223,8 +2261,10 @@ set<string> Tune::variantTune(int quick, const vector<FFTShape>& onlyShapes, u64
     CheckTimings const checks{checkTimings || timedSpecs.empty()};
     auto const timeEntry = [&](const FFTConfig& fft, const vector<KeyVal>& fftUses) {
       seen.insert(fft.spec());
-      double const cost = timeConfig(exponent, shared, fft, {}, adjustedQuick, nullptr, fftUses);
-      bool const isUseful = std::isfinite(cost) && TuneEntry{cost, fft, fftUses}.update(updated);
+      // The first one's time is exact, for the offset
+      bool lost = false;
+      double const cost = timeConfig(exponent, shared, fft, {}, adjustedQuick, nullptr, fftUses, nullptr, offset ? rivalOf(fft, updated) : NO_RIVAL, &lost);
+      bool const isUseful = !lost && std::isfinite(cost) && TuneEntry{cost, fft, fftUses}.update(updated);
       anyTimed = anyTimed || std::isfinite(cost);
       log("%c %6.1f %12s %9" PRIu64 "\n", isUseful ? '*' : ' ', cost, fft.spec().c_str(), fft.maxExp());
       return cost;

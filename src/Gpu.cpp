@@ -3480,7 +3480,7 @@ tuple<bool, u64, RoeInfo, RoeInfo> Gpu::measureROE(bool  /*quick*/) {
 // kernels of an FP32+M31+M61 FFT took about 9 seconds one after another and 5 in parallel:  NVRTC holds a lock of its own for much
 // of a compile (most threads wait on a mutex inside nvrtcCompileProgram).  A kernel left out still loads on its first run, and
 // one put in that is not run costs only its compile.
-// squaringsOnly:  just the kernels of a squaring that leads into the next (timePRP without its check).
+// squaringsOnly:  just the kernels of a squaring that leads into the next (timePRP without its check, and its race).
 void Gpu::prefetchPRPKernels(bool squaringsOnly) {
   auto const start = [&](initializer_list<Kernel*> squaring, initializer_list<Kernel*> others) {
     for (Kernel* k : squaring) { k->prefetch(); }
@@ -3502,7 +3502,7 @@ void Gpu::prefetchPRPKernels(bool squaringsOnly) {
 // check=false:  time squarings alone, of made-up words, without the error check at the end.  That leaves out the kernels that only the
 // check and the block ends use (tailMul, fftW, the carry kernels and more), which take longer to compile than the squaring's.  The work
 // at the block ends adds about half a percent, so these times compare only with each other.
-double Gpu::timePRP(int quick, bool check) {        // Quick varies from 1 (slowest, longest) to 10 (quickest, shortest)
+double Gpu::timePRP(int quick, bool check, double rivalCost, bool* lost) {        // Quick varies from 1 (slowest, longest) to 10 (quickest, shortest)
   u32 blockSize{};
   double targetSecs{};
   u32 const warmup = 20;
@@ -3520,6 +3520,66 @@ double Gpu::timePRP(int quick, bool check) {        // Quick varies from 1 (slow
   else if (quick == 1) targetSecs = 17,    blockSize = 1000;
   u32 iters = 0;    // the timed iterations, a whole number of blocks:  set when the settle ends
   if (useLongCarry) { check = true; }     // the squarings of a long carry FFT need the other kernels anyway
+
+  // Batches of squarings as PRP launches them.  Graph construction is a one-time setup cost, like kernel compilation, so it is done
+  // before anything is timed.
+  auto const prepareBatches = [&]() -> bool {
+    bool const batch = graphBatch > 1 && use_graphs && !useLongCarry && !args.profile && !(statsBits & 1) && graph_square[1].isRecorded();
+    if (batch) { for (u32 n = graphBatch; n > 1; n /= 2) { graph_square[1].prepareRepeated(n); } }
+    return batch;
+  };
+  // n squarings that start and end inside carryFused
+  auto const squareInBlock = [&](u32 n, bool batch) {
+    while (n) {
+      u32 count = batch ? graphBatch : 1;
+      while (count > n) { count /= 2; }
+      if (count > 1) {
+        graph_square[1].launchRepeated(&queue, count);
+        queue.incSquareCount(count);
+      } else {
+        square(bufData, bufData, LEAD_WIDTH, LEAD_WIDTH);
+      }
+      n -= count;
+    }
+  };
+  // Something to square without the kernels that load a residue.  Any words of about the right size will do, as the carry makes proper
+  // ones from the first squaring on.
+  auto const writeMadeUpWords = [&] {
+    int const bits = std::max(2, int(E / N) - 1);
+    vector<Word> words(N);
+    u64 x = E;
+    for (Word& w : words) { x = x * 6364136223846793005u + 1442695040888963407u; w = Word(i64(x) >> (64 - bits)); }
+    writeWords(bufData, words);
+  };
+
+  // The race:  a setting or an FFT that is clearly slower than one already timed does not need an exact time, nor a check of its
+  // result.  Its squarings alone show that, and need only about half of the kernels.  The fastest of the short runs of a second counts:
+  // that errs to the fast side (the GPU is not yet held back by heat or its power limit), so that this only stops what would lose the
+  // full timing too.  One that keeps up is out of the race in its first run or so.
+  bool const race = std::isfinite(rivalCost) && !useLongCarry;
+  if (race) {
+    prefetchPRPKernels(true);
+    writeMadeUpWords();
+    square(bufData, bufData, LEAD_NONE, LEAD_WIDTH);
+    squareInBlock(warmup, false);
+    bool const batch = prepareBatches();
+    queue.finish();
+    double best = std::numeric_limits<double>::infinity();
+    Timer raceTimer;
+    for (u32 n = std::max(16u, graphBatch); best > rivalCost && raceTimer.at() < 1.0; ) {
+      if (Signal::stopRequested()) { throw "stop requested"; }
+      Timer const timer;
+      squareInBlock(n, batch);
+      queue.finish();
+      double const secs = timer.at();
+      best = std::min(best, secs / n * 1e6);
+      if (secs < 0.03) { n *= 2; }      // long enough that the wait for the GPU at the end does not count
+    }
+    if (best > rivalCost) {
+      if (lost) { *lost = true; }
+      return best;
+    }
+  }
   prefetchPRPKernels(!check);
 
   u32 k = 0;
@@ -3536,13 +3596,10 @@ double Gpu::timePRP(int quick, bool check) {        // Quick varies from 1 (slow
     }
     modMul(bufCheck, bufData, leadIn);
     leadIn = LEAD_MIDDLE;
+  } else if (race) {
+    leadIn = leadOut;     // goes on with the words of the race
   } else {
-    // Any words of about the right size will do, as the carry makes proper ones from the first squaring on
-    int const bits = std::max(2, int(E / N) - 1);
-    vector<Word> words(N);
-    u64 x = E;
-    for (Word& w : words) { x = x * 6364136223846793005u + 1442695040888963407u; w = Word(i64(x) >> (64 - bits)); }
-    writeWords(bufData, words);
+    writeMadeUpWords();
   }
 
   while (k < warmup) {
@@ -3552,13 +3609,7 @@ double Gpu::timePRP(int quick, bool check) {        // Quick varies from 1 (slow
   }
   queue.finish();
   if (Signal::stopRequested()) { throw "stop requested"; }
-  // Time the same serial graph batches used by PRP. Graph construction is a
-  // one-time setup cost, like kernel compilation, so prepare before the timer.
-  bool const batch = graphBatch > 1 && use_graphs && !useLongCarry && !args.profile &&
-                     !(statsBits & 1) && graph_square[1].isRecorded();
-  if (batch) {
-    for (u32 n = graphBatch; n > 1; n /= 2) graph_square[1].prepareRepeated(n);
-  }
+  bool const batch = prepareBatches();     // Time the same serial graph batches used by PRP
   // Settle:  before the timer starts, run whole blocks for at least a second after the kernels compiled (in the warmup above).  A GPU
   // at its power limit runs at full clock until the limiter catches up (an RTX 5080 at 310 W clamped about half a second in), so a
   // short timing taken right after the GPU idled (while the candidate's kernels loaded) favors the settings that draw more power.

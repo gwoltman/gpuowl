@@ -14,6 +14,7 @@
 
 class Args;
 class Context;
+class KernelSources;
 
 // Whether an exception's message says that a kernel could not be built (compile error, missing kernel, workgroup too large):  the
 // errors after which another FFT may still work
@@ -39,6 +40,8 @@ class KernelCompiler {
   std::vector<std::pair<std::string, std::string>> files;
 
   u64 contextHash{};
+  const KernelSources* sources{};       // useMemCache:  the sources, for the keys by what the compiler sees of them; else null
+  u64 hwHash{};                         // the driver and device, for the same keys
   std::map<std::string, u64> ownHash;   // the hash of each pm1*.cl file, which is not in contextHash
 
   // -v 10 assembly dump: some kernelNames (e.g. "carryFused", "carry") are compiled several times

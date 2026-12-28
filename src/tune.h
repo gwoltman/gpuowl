@@ -99,7 +99,7 @@ private:
   // kernel's REGxxxx key.  rest:  the rest of the iteration, from the option's first timing.
   struct KernelClock { std::string key; double rest = -1; };
 
-  double timeOption(u64 exponent, FFTConfig fft, int quick, u32* usedWmul = nullptr, KernelClock* clock = nullptr,
+  double timeOption(u64 exponent, FFTConfig fft, int quick, double bestCost, u32* usedWmul = nullptr, KernelClock* clock = nullptr,
                     const std::vector<KeyVal>& config = {});
 
   // The FP64 variants of a shape's width or height that are worth timing on this device
