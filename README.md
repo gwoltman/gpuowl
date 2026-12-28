@@ -44,6 +44,8 @@ See `prpll -h` for the command line options.
 P-1 factoring (`Pminus1=` and `Pfactor=` worktodo lines, stage 1 and stage 2 on the GPU, the hand-off to mprime) is described in
 [docs/pm1.md](docs/pm1.md).
 
+For focused CUDA tuning of large PRP tests on SM 12.0, see [Wavefront R2](docs/wavefront-r2.md).
+
 
 ## License
 

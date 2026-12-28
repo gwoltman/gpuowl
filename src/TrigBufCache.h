@@ -122,3 +122,20 @@ inline MsplitTrig msplitTrig(u32 W, u32 M, u32 H, bool fp64, bool fp32, bool gf3
   o.end = n;
   return o;
 }
+
+// The wavefront PFA path stores scaled coefficients after the regular tables.
+#define WAVE_SMALLTRIG_GF31_BASE(W,M,H,nW,nH) ((W) != (H) || (nW) != (nH) || (H) == 0 ? (W)*2 : WAVE_SMALLTRIGCOMBO_GF31_BASE(W,M,H,nH))
+#define WAVE_SMALLTRIGCOMBO_GF31_BASE(W,M,H,nH) ((H)*2 + ((W)*(M)/2 + ((M)/(((M)&(~(M)+1))+((M)==0))))*2*(H)/(nH))
+#define WAVE_SMALLTRIG_GF31_SIZE(W,M,H,nW,nH) (WAVE_SMALLTRIG_GF31_BASE(W,M,H,nW,nH) + ((W)==512 ? 2048 : 0))
+#define WAVE_SMALLTRIGCOMBO_GF31_SIZE(W,M,H,nH) (WAVE_SMALLTRIGCOMBO_GF31_BASE(W,M,H,nH) + ((H)==512 ? 2048 : 0))
+#define WAVE_MIDDLETRIG_GF31_BASE(W,M,H) ((M)&((M)-1) ? (H)*((M)-1)+(W)+(H) : 2*((H)*((M)-1)+(W))+(H))
+#define WAVE_MIDDLETRIG_GF31_SIZE(W,M,H) (WAVE_MIDDLETRIG_GF31_BASE(W,M,H) + (((W)==512 && ((M)==7 || (M)==6) && (H)==512) ? 5*(W)*(H)*((M)==6?2:1)/2+((M)==6?4*(W)*(H)+(H):0) : 0))
+#define WAVE_SMALLTRIG_GF61_SIZE(W,M,H,nW,nH)        ((W) != (H) || (nW) != (nH) || (H) == 0 ? (W) * 3 : WAVE_SMALLTRIGCOMBO_GF61_SIZE(W,M,H,nH))     // See genSmallTrigGF61
+#define WAVE_SMALLTRIGCOMBO_GF61_SIZE(W,M,H,nH)      ((H) * 3 + ((W) * (M) / 2 + ((M) / (((M) & (~(M) + 1)) + ((M) == 0)))) * 2 * (H) / (nH))                            // See genSmallTrigComboGF61
+#define WAVE_MIDDLETRIG_GF61_SIZE(W,M,H)             ((M) & ((M) - 1) ? (H) * ((M) - 1) + (W) + (H) : 3 * ((H) * ((M) - 1) + (W)) + (H))  // See genMiddleTrigGF61
+#define WAVE_SMALLTRIG_GF31_DIST(W,M,H,nW,nH)        WAVE_SMALLTRIG_GF31_SIZE(W,M,H,nW,nH) * sizeof(uint) / sizeof(double)
+#define WAVE_SMALLTRIGCOMBO_GF31_DIST(W,M,H,nH)      WAVE_SMALLTRIGCOMBO_GF31_SIZE(W,M,H,nH) * sizeof(uint) / sizeof(double)
+#define WAVE_MIDDLETRIG_GF31_DIST(W,M,H)             WAVE_MIDDLETRIG_GF31_SIZE(W,M,H) * sizeof(uint) / sizeof(double)
+#define WAVE_SMALLTRIG_GF61_DIST(W,M,H,nW,nH)        WAVE_SMALLTRIG_GF61_SIZE(W,M,H,nW,nH) * sizeof(ulong) / sizeof(double)
+#define WAVE_SMALLTRIGCOMBO_GF61_DIST(W,M,H,nH)      WAVE_SMALLTRIGCOMBO_GF61_SIZE(W,M,H,nH) * sizeof(ulong) / sizeof(double)
+#define WAVE_MIDDLETRIG_GF61_DIST(W,M,H)             WAVE_MIDDLETRIG_GF61_SIZE(W,M,H) * sizeof(ulong) / sizeof(double)

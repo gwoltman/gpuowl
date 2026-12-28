@@ -11,6 +11,7 @@
 #include <deque>
 #include <vector>
 #include <map>
+#include <tuple>
 
 class Args;
 class TimeInfo;
@@ -100,21 +101,26 @@ public:
   void endRecording(Queue *q) { q->endRecording(&graph); }
   bool isRecorded() { return graph != NULL; }
   void launch(Queue *q) { q->playRecording(graph); }
-  cl_graph prepareRepeated(unsigned count) {
-    auto it = repeated.find(count);
+  cl_graph prepareRepeated(unsigned count, int priority = -1, int order = -1) {
+    auto const key = std::make_tuple(count, priority, order);
+    auto it = repeated.find(key);
     if (it == repeated.end()) {
       cl_graph g = nullptr;
+#ifdef CUDA_BACKEND
+      CHECK1(clGraphRepeat(graph, count, priority, order, &g));
+#else
       CHECK1(clGraphRepeat(graph, count, &g));
-      it = repeated.emplace(count, g).first;
+#endif
+      it = repeated.emplace(key, g).first;
     }
     return it->second;
   }
-  void launchRepeated(Queue *q, unsigned count) {
-    q->playRecording(prepareRepeated(count), count);
+  void launchRepeated(Queue *q, unsigned count, int priority = -1, int order = -1) {
+    q->playRecording(prepareRepeated(count, priority, order), count);
   }
 
 private:
   cl_graph graph;
-  std::map<unsigned, cl_graph> repeated;
+  std::map<std::tuple<unsigned, int, int>, cl_graph> repeated;
 };
 

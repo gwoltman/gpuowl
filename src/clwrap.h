@@ -192,11 +192,12 @@ AmdSimdLimits amdSimdLimits(cl_device_id id);
 #ifdef CUDA_BACKEND
 // Set L1 cache configuration - 4 possibilities
 void cudaSetL1Config(int x);
+bool cudaHasNttCompileModes();
 
 // Set L2 cache persistence for multiple read-only buffers on the given stream.
 // Computes the address span covering all buffers and sets a single access policy window.
 // Buffers that are nullptr or zero-size are skipped.
-void cudaSetL2Persistent(cl_command_queue q, const std::vector<cl_mem>& buffers);
+void cudaSetL2Persistent(cl_command_queue q, const std::vector<cl_mem>& buffers, int ratio, int base);
 
 // Reserve a fraction (0-100%) of the device's max persisting L2 cache size for the current context.
 // Without this call the driver uses its own (usually small) default, which limits how much of an

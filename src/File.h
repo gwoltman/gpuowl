@@ -221,6 +221,9 @@ public:
     bool const ok = fgets(buf, sizeof(buf), this->get());
     if (!ok) { return ""; }  // EOF or error
     string line = buf;
+    // A tuning profile with per-field settings can span multiple input buffers.
+    while (line.size() && line.back() != '\n' && line.size() % (sizeof(buf) - 1) == 0 &&
+           fgets(buf, sizeof(buf), this->get())) { line += buf; }
     if (line.empty() || line.back() != '\n') {
       if (unterminatedLastLineOK && feof(this->get())) { return line + '\n'; }
       if (unterminatedLastLineWait && !line.empty() && feof(this->get())) {

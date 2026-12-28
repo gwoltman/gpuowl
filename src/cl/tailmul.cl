@@ -12,7 +12,11 @@
 // If L2 striping, process lines output by fftMiddleIn.  fftMiddleIn outputs 16 * MIDDLE tailSquare lines.
 u32 get_line_number(u32 base) {
 #if PFA
+#if WAVEFRONT_R2
+  return pfaTailLine(get_group_id(0) + base, SINGLE_KERNEL);
+#else
   return pfaTailLine(get_group_id(0), SINGLE_KERNEL);
+#endif
 #endif
   u32 g = get_group_id(0);
 #if !SINGLE_KERNEL
@@ -41,7 +45,11 @@ u32 get_line_number(u32 base) {
   half_size = MIDDLE / 2;                // For base_hi, round odd middles up.
   return g % half_size * WIDTH + base_hi + g / half_size;
 #else
+#if WAVEFRONT_R2
+  return g + base;                 // base: the first group of a split launch (TAIL_SPLIT, see Gpu::replay_one)
+#else
   return g;
+#endif
 #endif
 }
 
@@ -139,7 +147,15 @@ KERNEL(G_H) tailMulZero(PA_TM(T2) out, CPA_TM(T2) in, CP(T2) a, Trig smallTrig) 
 #endif
 
 #if PFA
+#if WAVEFRONT_R2
+#if WAVEFRONT_R2
+  T2 trig = slowTrig_N(pfaFpTailTrigBase(line) + me * H, 2 * ND);
+#else
   T2 trig = pfaTailTrig(smallTrig, PFA_TAIL_ZERO + which, line, me);
+#endif
+#else
+  T2 trig = pfaTailTrig(smallTrig, PFA_TAIL_ZERO + which, line, me);
+#endif
   if (which && which < PFA_FP_ZERO_GROUPS - 1) {
     // Line kx = 0 of row k3 pairs element ky with element -ky of line kx = 0 of row PFA - k3
     T2 v[NH], q[NH];
@@ -192,7 +208,11 @@ KERNEL_CAP(G_H) tailMul(PA_TM(T2) out, CPA_TM(T2) in, CP(T2) a, u32 base, Trig s
   T2 p[NH], q[NH];
 
 #if PFA
+#if WAVEFRONT_R2
+  u32 line1 = SINGLE_KERNEL ? pfaFpTailLineAll(get_group_id(0) + base) : pfaFpTailLine(get_group_id(0) + base);
+#else
   u32 line1 = SINGLE_KERNEL ? pfaFpTailLineAll(get_group_id(0)) : pfaFpTailLine(get_group_id(0));
+#endif
   u32 line2 = line1 ? pfaFpTailPartner(line1) : PFA_TW / 2;
 #else
   u32 line1 = get_line_number(base);
@@ -234,7 +254,15 @@ KERNEL_CAP(G_H) tailMul(PA_TM(T2) out, CPA_TM(T2) in, CP(T2) a, u32 base, Trig s
 #endif
 
 #if PFA
+#if WAVEFRONT_R2
+#if WAVEFRONT_R2
+  T2 trig = slowTrig_N(pfaFpTailTrigBase(line1) + me * H, 2 * ND);
+#else
   T2 trig = pfaTailTrig(smallTrig, get_group_id(0), line1, me);
+#endif
+#else
+  T2 trig = pfaTailTrig(smallTrig, get_group_id(0), line1, me);
+#endif
 #else
   T2 trig = slowTrig_N(line1 + me * H, ND / NH);
 #endif
@@ -296,7 +324,11 @@ KERNEL_CAP(G_H * 2) tailMul(PA_TM(T2) out, CPA_TM(T2) in, CP(T2) a, u32 base, Tr
   T2 u[NH], p[NH];
 
 #if PFA
+#if WAVEFRONT_R2
+  u32 line_u = SINGLE_KERNEL ? pfaFpTailLineAll(get_group_id(0) + base) : pfaFpTailLine(get_group_id(0) + base);
+#else
   u32 line_u = SINGLE_KERNEL ? pfaFpTailLineAll(get_group_id(0)) : pfaFpTailLine(get_group_id(0));
+#endif
   u32 line_v = line_u ? pfaFpTailPartner(line_u) : PFA_TW / 2;
 #else
   u32 line_u = get_line_number(base);
@@ -337,7 +369,15 @@ KERNEL_CAP(G_H * 2) tailMul(PA_TM(T2) out, CPA_TM(T2) in, CP(T2) a, u32 base, Tr
 #endif
 
 #if PFA
+#if WAVEFRONT_R2
+#if WAVEFRONT_R2
+  T2 trig = slowTrig_N(pfaFpTailTrigBase(line) + H * lowMe, 2 * ND);
+#else
   T2 trig = pfaTailTrig(smallTrig, 2 * get_group_id(0) + isSecondHalf, line, lowMe);
+#endif
+#else
+  T2 trig = pfaTailTrig(smallTrig, 2 * get_group_id(0) + isSecondHalf, line, lowMe);
+#endif
 #else
   T2 trig = slowTrig_N(line + H * lowMe, ND / NH * 2);
 #endif
@@ -468,7 +508,15 @@ KERNEL(G_H) tailMulZero(PA_TM(T2) out, CPA_TM(T2) in, CP(T2) a, Trig smallTrig) 
 #endif
 
 #if PFA
+#if WAVEFRONT_R2
+#if WAVEFRONT_R2
+  F2 trig = slowTrig_N(pfaFpTailTrigBase(line) + me * H, 2 * ND);
+#else
   F2 trig = pfaTailTrig(smallTrigF2, PFA_TAIL_ZERO + which, line, me);
+#endif
+#else
+  F2 trig = pfaTailTrig(smallTrigF2, PFA_TAIL_ZERO + which, line, me);
+#endif
   if (which && which < PFA_FP_ZERO_GROUPS - 1) {
     // Line kx = 0 of row k3 pairs element ky with element -ky of line kx = 0 of row PFA - k3
     F2 v[NH], q[NH];
@@ -526,7 +574,11 @@ KERNEL_CAP(G_H) tailMul(PA_TM(T2) out, CPA_TM(T2) in, CP(T2) a, u32 base, Trig s
   F2 p[NH], q[NH];
 
 #if PFA
+#if WAVEFRONT_R2
+  u32 line1 = SINGLE_KERNEL ? pfaFpTailLineAll(get_group_id(0) + base) : pfaFpTailLine(get_group_id(0) + base);
+#else
   u32 line1 = SINGLE_KERNEL ? pfaFpTailLineAll(get_group_id(0)) : pfaFpTailLine(get_group_id(0));
+#endif
   u32 line2 = line1 ? pfaFpTailPartner(line1) : PFA_TW / 2;
 #else
   u32 line1 = get_line_number(base);
@@ -560,7 +612,15 @@ KERNEL_CAP(G_H) tailMul(PA_TM(T2) out, CPA_TM(T2) in, CP(T2) a, u32 base, Trig s
 #endif
 
 #if PFA
+#if WAVEFRONT_R2
+#if WAVEFRONT_R2
+  F2 trig = slowTrig_N(pfaFpTailTrigBase(line1) + me * H, 2 * ND);
+#else
   F2 trig = pfaTailTrig(smallTrigF2, get_group_id(0), line1, me);
+#endif
+#else
+  F2 trig = pfaTailTrig(smallTrigF2, get_group_id(0), line1, me);
+#endif
 #else
   F2 trig = slowTrig_N(line1 + me * H, ND / NH);
 #endif
@@ -627,7 +687,11 @@ KERNEL_CAP(G_H * 2) tailMul(PA_TM(T2) out, CPA_TM(T2) in, CP(T2) a, u32 base, Tr
   F2 u[NH], p[NH];
 
 #if PFA
+#if WAVEFRONT_R2
+  u32 line_u = SINGLE_KERNEL ? pfaFpTailLineAll(get_group_id(0) + base) : pfaFpTailLine(get_group_id(0) + base);
+#else
   u32 line_u = SINGLE_KERNEL ? pfaFpTailLineAll(get_group_id(0)) : pfaFpTailLine(get_group_id(0));
+#endif
   u32 line_v = line_u ? pfaFpTailPartner(line_u) : PFA_TW / 2;
 #else
   u32 line_u = get_line_number(base);
@@ -660,7 +724,15 @@ KERNEL_CAP(G_H * 2) tailMul(PA_TM(T2) out, CPA_TM(T2) in, CP(T2) a, u32 base, Tr
 #endif
 
 #if PFA
+#if WAVEFRONT_R2
+#if WAVEFRONT_R2
+  F2 trig = slowTrig_N(pfaFpTailTrigBase(line) + H * lowMe, 2 * ND);
+#else
   F2 trig = pfaTailTrig(smallTrigF2, 2 * get_group_id(0) + isSecondHalf, line, lowMe);
+#endif
+#else
+  F2 trig = pfaTailTrig(smallTrigF2, 2 * get_group_id(0) + isSecondHalf, line, lowMe);
+#endif
 #else
   F2 trig = slowTrig_N(line + H * lowMe, ND / NH * 2);
 #endif
@@ -804,7 +876,11 @@ KERNEL(G_H) tailMulZeroGF31(PA_TM(T2) out, CPA_TM(T2) in, CP(T2) a, Trig smallTr
 
   // Calculate number of trig values used by fft_HEIGHT (see genSmallTrigCombo in trigBufCache.cpp)
   // The trig values used here are pre-computed and stored after the fft_HEIGHT trig values.
+#if WAVEFRONT_R2
+  u32 height_trigs = SMALL_HEIGHT*2;
+#else
   u32 height_trigs = SMALL_HEIGHT*1;
+#endif
 #if TAIL_TRIGS31 >= 1
   GF31 trig = TFLOAD(&smallTrig31[height_trigs + me]);
 #if SINGLE_WIDE
@@ -878,7 +954,11 @@ KERNEL_CAP(G_H) tailMulGF31(PA_TM(T2) out, CPA_TM(T2) in, CP(T2) a, u32 base, Tr
 
   // Calculate number of trig values used by fft_HEIGHT (see genSmallTrigCombo in trigBufCache.cpp)
   // The trig values used here are pre-computed and stored after the fft_HEIGHT trig values.
+#if WAVEFRONT_R2
+  u32 height_trigs = SMALL_HEIGHT*2;
+#else
   u32 height_trigs = SMALL_HEIGHT*1;
+#endif
 #if TAIL_TRIGS31 >= 1
   GF31 trig = TFLOAD(&smallTrig31[height_trigs + me]);                    // Trig values for line zero, should be cached
   GF31 mult = TSLOAD(&smallTrig31[height_trigs + G_H + TAIL_TRIG_LINE(line1)]);
@@ -970,7 +1050,11 @@ KERNEL_CAP(G_H * 2) tailMulGF31(PA_TM(T2) out, CPA_TM(T2) in, CP(T2) a, u32 base
 
   // Calculate number of trig values used by fft_HEIGHT (see genSmallTrigCombo in trigBufCache.cpp)
   // The trig values used here are pre-computed and stored after the fft_HEIGHT trig values.
+#if WAVEFRONT_R2
+  u32 height_trigs = SMALL_HEIGHT*2;
+#else
   u32 height_trigs = SMALL_HEIGHT*1;
+#endif
 #if TAIL_TRIGS31 >= 1
   GF31 trig = TFLOAD(&smallTrig31[height_trigs + lowMe]);                                 // Trig values for line zero, should be cached
   GF31 mult = TSLOAD(&smallTrig31[height_trigs + G_H + TAIL_TRIG_LINE(line_u)*2 + isSecondHalf]);         // Two multipliers.  One for line u, one for line v.
@@ -1111,7 +1195,15 @@ KERNEL(G_H) tailMulZeroGF61(PA_TM(T2) out, CPA_TM(T2) in, CP(T2) a, Trig smallTr
 
   // Calculate number of trig values used by fft_HEIGHT (see genSmallTrigCombo in trigBufCache.cpp)
   // The trig values used here are pre-computed and stored after the fft_HEIGHT trig values.
+#if WAVEFRONT_R2
+#if WAVEFRONT_R2
+  u32 height_trigs = SMALL_HEIGHT*3;
+#else
   u32 height_trigs = SMALL_HEIGHT*2;
+#endif
+#else
+  u32 height_trigs = SMALL_HEIGHT*2;
+#endif
 #if TAIL_TRIGS61 >= 1
   GF61 trig = TFLOAD(&smallTrig61[height_trigs + me]);
 #if SINGLE_WIDE
@@ -1119,7 +1211,15 @@ KERNEL(G_H) tailMulZeroGF61(PA_TM(T2) out, CPA_TM(T2) in, CP(T2) a, Trig smallTr
 #else
   GF61 mult = TSLOAD(&smallTrig61[height_trigs + G_H + tline]);
 #endif
+#if WAVEFRONT_R2
+#if WAVEFRONT_R2
+  trig = cmul(trig, mult);
+#else
   trig = cmulTwid(trig, mult);
+#endif
+#else
+  trig = cmulTwid(trig, mult);
+#endif
 #else
 #if SINGLE_WIDE
   GF61 trig = TOLOAD(&smallTrig61[height_trigs + TAIL_TRIG_LINE(line)*G_H + me]);
@@ -1185,11 +1285,27 @@ KERNEL_CAP(G_H) tailMulGF61(PA_TM(T2) out, CPA_TM(T2) in, CP(T2) a, u32 base, Tr
 
   // Calculate number of trig values used by fft_HEIGHT (see genSmallTrigCombo in trigBufCache.cpp)
   // The trig values used here are pre-computed and stored after the fft_HEIGHT trig values.
+#if WAVEFRONT_R2
+#if WAVEFRONT_R2
+  u32 height_trigs = SMALL_HEIGHT*3;
+#else
   u32 height_trigs = SMALL_HEIGHT*2;
+#endif
+#else
+  u32 height_trigs = SMALL_HEIGHT*2;
+#endif
 #if TAIL_TRIGS61 >= 1
   GF61 trig = TFLOAD(&smallTrig61[height_trigs + me]);                    // Trig values for line zero, should be cached
   GF61 mult = TSLOAD(&smallTrig61[height_trigs + G_H + TAIL_TRIG_LINE(line1)]);
+#if WAVEFRONT_R2
+#if WAVEFRONT_R2
+  trig = cmul(trig, mult);
+#else
   trig = cmulTwid(trig, mult);
+#endif
+#else
+  trig = cmulTwid(trig, mult);
+#endif
 #else
   GF61 trig = TOLOAD(&smallTrig61[height_trigs + TAIL_TRIG_LINE(line1)*G_H + me]);
 #endif
@@ -1277,11 +1393,27 @@ KERNEL_CAP(G_H * 2) tailMulGF61(PA_TM(T2) out, CPA_TM(T2) in, CP(T2) a, u32 base
 
   // Calculate number of trig values used by fft_HEIGHT (see genSmallTrigCombo in trigBufCache.cpp)
   // The trig values used here are pre-computed and stored after the fft_HEIGHT trig values.
+#if WAVEFRONT_R2
+#if WAVEFRONT_R2
+  u32 height_trigs = SMALL_HEIGHT*3;
+#else
   u32 height_trigs = SMALL_HEIGHT*2;
+#endif
+#else
+  u32 height_trigs = SMALL_HEIGHT*2;
+#endif
 #if TAIL_TRIGS61 >= 1
   GF61 trig = TFLOAD(&smallTrig61[height_trigs + lowMe]);                                 // Trig values for line zero, should be cached
   GF61 mult = TSLOAD(&smallTrig61[height_trigs + G_H + TAIL_TRIG_LINE(line_u)*2 + isSecondHalf]);         // Two multipliers.  One for line u, one for line v.
+#if WAVEFRONT_R2
+#if WAVEFRONT_R2
+  trig = cmul(trig, mult);
+#else
   trig = cmulTwid(trig, mult);
+#endif
+#else
+  trig = cmulTwid(trig, mult);
+#endif
 #else
   GF61 trig = TOLOAD(&smallTrig61[height_trigs + TAIL_TRIG_LINE(line_u)*G_H*2 + me]);
 #endif

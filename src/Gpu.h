@@ -146,6 +146,9 @@ private:
 
   Queue queue;
   vector<Queue> auxQueues;
+  // Indexed by field group 1 (floating point), 2 (GF31), or 3 (GF61).
+  Queue* fieldQueues[4]{};
+  u32 fieldQueueLayout;  // set by clDefines before stream construction
   // TAIL_KERNELS 1 or 3: the tail*Zero kernels run beside tailSquare / tailMul in a queue of their own.  zeroQueues[0] pairs with
   // queue, zeroQueues[1 + i] with auxQueues[i].
   vector<Queue> zeroQueues;
@@ -154,6 +157,12 @@ private:
   KernelCompiler compiler;
 
   /* Kernels for FFT_FP64 or FFT_FP32 */
+  int small25{};
+  bool small25Active{},small25Square{};
+  Kernel kSmallIn, kSmallTail, kSmallOut, kSmallCarry, kSmallCarryROE, kSmallConvert;
+  Kernel kLinkIn;
+  Kernel kLinkTail;
+  Kernel kLinkOut;
   Kernel kfftMidIn;
   Kernel kfftHin;
   Kernel ktailSquareZero;
@@ -249,6 +258,7 @@ private:
   Weights weights;
   Buffer<double> bufConstWeights;
   Buffer<double> bufWeights;
+  Buffer<double> bufSmall25;
 
   // "integer word" buffers. These are "small buffers": N x int.
   Buffer<Word> bufData;   // Main int buffer with the words.
@@ -469,7 +479,7 @@ private:
   [[nodiscard]] string regKey(enum WHICH_KERNEL which_kernel) const;
   string numRegisters(enum WHICH_KERNEL which_kernel);
   string amdRegisterOption(enum WHICH_KERNEL which_kernel, int override_regs);
-  enum WHICH_KERNEL_TYPE {KFP=0, K31=1, K61=2, KALL=3};
+  enum WHICH_KERNEL_TYPE {KFP=0, K31=1, K61=2, KALL=3, KLINK=4};
   string kernelDefines(enum WHICH_KERNEL_TYPE which_kernel);
 };
 

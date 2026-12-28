@@ -516,9 +516,316 @@ double Tune::timeOption(u64 exponent, FFTConfig fft, int quick, u32* usedWmul) {
   return numeric_limits<double>::infinity();
 }
 
+#ifdef CUDA_BACKEND
+// Opt in with -tune -use TUNE_PRESETS=2. Each candidate is a complete set
+// of compatible settings. The stock implementation is always timed too.
+static bool waveProfileDevice(const GpuCommon& s) {
+  return getNvidiaComputeCapability(s.context->deviceId()) == 1200 &&
+      !s.args->value("NO_ASM",0) && s.args->value("TUNE_PRESETS",1) != 0;
+}
+static bool waveProfileShape(const FFTShape& f) {
+  return f.width == 512 && f.height == 512 &&
+      ((f.fft_type == FFT3261 && f.middle == 9) ||
+       (f.fft_type == FFT3161 && f.middle == 8) ||
+       (f.fft_type == FFT323161 && (f.middle == 6 || f.middle == 7)));
+}
+
+static bool waveProfile(GpuCommon s, u64 exponent, TuneEntry& e, bool small = false) {
+  if (!waveProfileDevice(s) || !waveProfileShape(e.fft.shape)) return false;
+  const string spec = e.fft.spec();
+  if (!spec.ends_with(":202")) return false;
+  Args local{*s.args};
+  local.profile=false;
+
+  s.args=&local;
+  using Settings = map<string,string>;
+  struct Option {
+    string name;
+    vector<KeyVal> values;
+    vector<double> times;
+    double median = numeric_limits<double>::infinity();
+  };
+  vector<Option> options;
+  set<Settings> seen;
+  auto offer = [&](string name, Settings m) {
+    if (name != "current" && spec != "1:512:8:512:202") m["WAVEFRONT_R2"]="1";
+    // Preserve command-line precedence on reload too. Avoid timing a
+    // conflicting preset with a subset of its interdependent keys.
+    for (const auto& [k,v] : m)
+      if (local.isCommandLineUse(k) && local.flags.at(k)!=v) return;
+    if (seen.insert(m).second)
+      options.push_back({name, vector<KeyVal>(m.begin(),m.end()), {}});
+  };
+  Settings core;
+  auto add = [&](string name, const char* csv) {
+    auto entries=Args::splitUses(csv);
+    core=Settings(entries.begin(),entries.end());
+    offer(name,core);
+  };
+  auto amend = [&](string name,const char* csv) {
+    auto m=core;
+    for(const auto& [k,v]: Args::splitUses(csv)) m[k]=v;
+    offer(name,m);
+  };
+  Settings current(e.uses.begin(), e.uses.end());
+  for(auto it=current.begin(); it!=current.end();) {
+    if (local.isCommandLineUse(it->first) || it->first=="QR25" || it->first.starts_with("Q25_"))
+      it=current.erase(it);
+    else ++it;
+  }
+  offer("current",current);
+  if (small) {
+    // The full-range profile stays valid up to the transform's ordinary limit.
+    // Save only the differences for low exponents, under an independent prefix.
+    auto lowRange = [&](string name, const Settings& profile) {
+      Settings merged=current;
+      for (const auto& [k,v] : profile) {
+        if (local.isCommandLineUse(k) && local.flags.at(k)!=v) return;
+        if (auto it = current.find(k); it == current.end() || it->second != v)
+          merged[k=="QR25" ? k : "Q25_"+k] = v;
+      }
+      offer(name, merged);
+    };
+    auto const entries = Args::splitUses(
+        "AXIS_WEIGHT=5,BIAS61=0,CF_IN=3,CF_OUT=0,CRT_HYBRID_ORDER=1,DIF61=5,EVEN31=19,FASTFP=5,"
+        "FIELD_LOAD31=0,FIELD_LOAD61=2,FIELD_QUEUES=0,FUSE_WEIGHT_BUTTERFLY=1,GF31_CENTER=3,GF31_FSHR=1,"
+        "GF31_IMAD=1,GF31_SQUARE=7,GRAPHS=1,GRAPH_BATCH=199,GRAPH_ORDER=0,GRAPH_PRIORITY=12,GRAPH_TAIL=0,"
+        "H7_CARRY=3,H7_CRT=1,H7_LINK=3,H7_LO=3,H7_LT=3,H7_SHARED=1,HOIST_H=0,HOIST_H31=0,HOIST_H32=0,"
+        "HOIST_H61=0,HYBRID_WEIGHT_TABLE=3,INPLACE=1,INPLACE_TILE=16,INPLACE_TILE31=16,INPLACE_TILE61=16,"
+        "L1CUDA=3,L2BASE=3,L2PERSIST=1,L2PERSISTPCT=60,L2RATIO=100,LAYOUT32=8,LAYOUT61=8,LOADS=41542,"
+        "MODM31=2,MULTI_Q=1,NOREG=0,NTT_TRANSPOSE31=0,NTT_TRANSPOSE61=0,NTT_WEIGHT_TABLE=1,NVRTC_NTT_MIDDLE31=0,"
+        "NVRTC_NTT_MIDDLE61=0,NVRTC_NTT_TAIL31=0,NVRTC_NTT_TAIL61=0,PAIR61=0,PDL=0,PDL_EARLY=0,"
+        "PFA3_FOLD31=2,PFA3_FOLD61=2,PFA_CARRY_SEED=2,PFA_LINEAR=1,PFA_SLAB=2,PFA_TABLE61=1,QR25=1,"
+        "QROT61=19,REGCF323161=168,REGMI31=-1,REGMI32=59,REGMI61=80,REGMO31=-1,REGMO32=5,REGMO61=80,"
+        "REGTS31=-1,REGTS32=74,REGTS61=168,SCALE31_FOLD=1,SCALE31_SMALL=3,SCALE61_BXLOAD=2,SCALE61_FOLD=2,"
+        "SCALE61_MUL=0,SCALE61_SMALL=3,SHUFL_BYTES_H=8,SHUFL_BYTES_H31=8,SHUFL_BYTES_H32=8,SHUFL_BYTES_H61=16,"
+        "SHUFL_BYTES_W=16,SIX31=9,SIX61=6,STORES=0,TABMUL_CHAIN32=1,TAIL_FACTORED_PAIR31=1,TAIL_KERNELS=2,"
+        "TAIL_MIXED31=1,TAIL_TRIGS31=1,TAIL_TRIGS32=1,TAIL_TRIGS61=0,TW_RAW31=5,UINT_MUL61=0,WEAVE32=10,"
+        "WEAVE61=10,WIDE_MID=6,WMUL=2,ZEROHACK_H=0");
+    Settings compact(entries.begin(), entries.end());
+    lowRange("compact-25", compact);
+    compact["SIX61"] = "7";
+    compact["UINT_MUL61"] = "16";
+    lowRange("compact-25-limbs", compact);
+  } else {
+    if (spec == "2:512:9:512:202") {
+      add("native",
+          "BIAS61=0,CARRY_FOLD3261=1,CRT_HYBRID_ORDER=1,FIELD_LOAD31=0,FIELD_LOAD61=2,GRAPHS=1,"
+          "GRAPH_BATCH=16,GRAPH_ORDER=0,GRAPH_PRIORITY=0,GRAPH_TAIL=0,HOIST_H31=0,HOIST_H32=0,"
+          "HOIST_H61=0,HYBRID_WEIGHT_TABLE=2,INPLACE=1,INPLACE_TILE31=16,INPLACE_TILE61=8,"
+          "L1CUDA=3,L2PERSIST=1,L2PERSISTPCT=100,LOADS=51501,MODM31=1,MULTI_Q=1,NOREG=0,NTT_TRANSPOSE31=0,"
+          "NTT_TRANSPOSE61=3,NTT_WEIGHT_TABLE=0,NVRTC_NTT_MIDDLE61=0,NVRTC_NTT_TAIL61=0,PDL=0,"
+          "PDL_EARLY=0,PFA3_FOLD61=1,PFA9_FOLD61=0,PFA_CARRY_SEED=0,REGCF3261=4,REGMI32=5,"
+          "REGMI61=116,REGMO32=6,REGMO61=8,REGTS32=50,REGTS61=122,SCALE31_FOLD=1,SCALE31_SMALL=3,"
+          "SCALE61_BXLOAD=2,SCALE61_DOT7=1,SCALE61_FOLD=1,SCALE61_MUL=0,SCALE61_SMALL=3,SHUFL_BYTES_H31=8,"
+          "SHUFL_BYTES_H32=8,SHUFL_BYTES_H61=8,SHUFL_BYTES_W=16,STORES=20,TABMUL_CHAIN32=1,"
+          "TAIL_FACTORED_PAIR31=0,TAIL_MIXED31=1,TAIL_TRIGS31=1");
+      amend("paired-61", "CARRY_FOLD3261=0,GRAPH_BATCH=199,H7_X61=1,NTT_TRANSPOSE61=4,PAIR61=1");
+    }
+    if (spec == "1:512:8:512:202") {
+      // This is the stock two-integer-field implementation. It too gets
+      // a chance to beat the hybrids before the final cost comparison.
+      add("batched", "INPLACE=1,MULTI_Q=1,GRAPHS=1,GRAPH_BATCH=128,NTT_WEIGHT_TABLE=1");
+    }
+    if (spec == "4:512:7:512:202") {
+      add("native",
+          "BIAS61=0,CRT_HYBRID_ORDER=1,FIELD_LOAD31=0,FIELD_LOAD61=4,FIELD_QUEUES=4,GRAPHS=1,"
+          "GRAPH_BATCH=128,GRAPH_ORDER=0,GRAPH_PRIORITY=0,GRAPH_TAIL=1,HOIST_H31=0,HOIST_H32=0,"
+          "HOIST_H61=0,HYBRID_WEIGHT_TABLE=2,INPLACE=1,INPLACE_TILE31=16,INPLACE_TILE61=8,"
+          "L1CUDA=0,L2PERSIST=1,L2PERSISTPCT=100,LOADS=20522,MODM31=1,MULTI_Q=1,NOREG=0,NTT_TRANSPOSE31=1,"
+          "NTT_TRANSPOSE61=0,NVRTC_NTT_MIDDLE31=0,NVRTC_NTT_MIDDLE61=0,NVRTC_NTT_TAIL31=0,"
+          "NVRTC_NTT_TAIL61=0,PDL=0,PDL_EARLY=0,REGCF323161=137,REGMI31=6,REGMI32=42,REGMI61=69,"
+          "REGMO31=53,REGMO32=48,REGMO61=88,REGTS31=72,REGTS32=63,REGTS61=96,SCALE31_FOLD=1,"
+          "SCALE31_SMALL=3,SCALE61_BXLOAD=0,SCALE61_FOLD=2,SCALE61_MUL=0,SCALE61_SMALL=0,SHUFL_BYTES_H=16,"
+          "SHUFL_BYTES_H31=16,SHUFL_BYTES_H32=16,SHUFL_BYTES_H61=16,STORES=0,TABMUL_CHAIN32=1,"
+          "TAIL_FACTORED_PAIR31=0,TAIL_MIXED31=2,TAIL_TRIGS31=0");
+      add("linked",
+          "BIAS61=1,CRT_HYBRID_ORDER=1,DISABLE_MUL64=0,ENABLE_ALT_MUL64=0,ENABLE_MAD64=0,FIELD_LOAD31=4,"
+          "FIELD_LOAD61=4,FIELD_QUEUES=0,FUSE_WEIGHT_BUTTERFLY=1,GF31_CENTER=7,GF31_FSHR=1,"
+          "GF31_IMAD=1,GF31_SQUARE=7,GF61_NARROW=0,GRAPHS=1,GRAPH_BATCH=199,GRAPH_ORDER=0,"
+          "GRAPH_PRIORITY=0,GRAPH_TAIL=0,H7_CARRY=1,H7_LINK=3,H7_X31=0,H7_X32=0,HOIST_H=0,"
+          "HOIST_H31=0,HOIST_H32=0,HOIST_H61=0,HYBRID_WEIGHT_TABLE=3,INPLACE=1,INPLACE_TILE=16,"
+          "INPLACE_TILE31=16,INPLACE_TILE61=16,L1CUDA=3,L2PERSIST=1,L2PERSISTPCT=65,LOADS=41542,"
+          "MODM31=2,MULTI_Q=1,NOREG=0,NTT_TRANSPOSE31=0,NTT_TRANSPOSE61=0,NTT_WEIGHT_TABLE=0,"
+          "NVRTC_NTT_MIDDLE31=0,NVRTC_NTT_MIDDLE61=0,NVRTC_NTT_TAIL31=0,NVRTC_NTT_TAIL61=0,"
+          "PAIR61=1,PDL=0,PDL_EARLY=0,PFA_DEFER61=1,PFA_QLOAD=0,PFA_TABLE31=1,PFA_TABLE61=1,"
+          "PFA_TABLE_IN=1,PFA_TABLE_OUT=1,REGCF323161=-1,REGMI31=-1,REGMI32=-1,REGMI61=-1,"
+          "REGMO31=-1,REGMO32=-1,REGMO61=-1,REGTS31=-1,REGTS32=-1,REGTS61=-1,SCALE31_FOLD=1,"
+          "SCALE31_PFA=1,SCALE31_SMALL=3,SCALE61_BXLOAD=2,SCALE61_DOT7=1,SCALE61_FOLD=2,SCALE61_MUL=0,"
+          "SCALE61_PFA=0,SCALE61_SMALL=3,SHUFL_BYTES_H=8,SHUFL_BYTES_H31=8,SHUFL_BYTES_H32=8,"
+          "SHUFL_BYTES_H61=16,SHUFL_BYTES_W=8,STORES=0,TABMUL_CHAIN32=1,TAIL_FACTORED_PAIR31=0,"
+          "TAIL_KERNELS=2,TAIL_MIXED31=0,TAIL_TRIGS31=0,TAIL_TRIGS32=0,TAIL_TRIGS61=1,ZEROHACK_H=0");
+      amend("radix-seven",
+          "H7_WIN61=3,PFA_DEFER61=0");
+      amend("shared",
+          "H7_SHARED=1,REGTS31=80");
+      amend("shared-3",
+          "H7_SHARED=1,REGTS31=80,REGTS61=3");
+      amend("shared-3-radix-seven",
+          "H7_SHARED=1,H7_WIN61=3,PFA_DEFER61=0,REGTS31=80,REGTS61=3");
+    }
+    // Measure complete, coupled settings. The current profile is always the control.
+    if (spec == "4:512:6:512:202") {
+      add("split-weights",
+          "AXIS_WEIGHT=1,BIAS61=0,CF_IN=3,CF_OUT=1,CRT_HYBRID_ORDER=1,DIF61=5,EVEN31=19,FASTFP=5,"
+          "FIELD_LOAD31=0,FIELD_LOAD61=2,FIELD_QUEUES=0,GF31_CENTER=3,GF31_FSHR=1,GF31_IMAD=1,GF31_SQUARE=7,"
+          "GRAPHS=1,GRAPH_BATCH=199,GRAPH_ORDER=0,GRAPH_PRIORITY=12,GRAPH_TAIL=0,H7_CARRY=3,H7_CRT=1,"
+          "H7_LINK=3,H7_SHARED=1,HOIST_H=0,HOIST_H31=0,HOIST_H32=0,HOIST_H61=0,HYBRID_WEIGHT_TABLE=3,"
+          "INPLACE=1,INPLACE_TILE=16,INPLACE_TILE31=16,INPLACE_TILE61=16,L1CUDA=3,L2BASE=3,L2PERSIST=1,"
+          "L2PERSISTPCT=60,L2RATIO=100,LAYOUT32=8,LAYOUT61=8,LOADS=41542,MODM31=2,MULTI_Q=1,NOREG=0,"
+          "NTT_TRANSPOSE31=0,NTT_TRANSPOSE61=0,NTT_WEIGHT_TABLE=1,NVRTC_NTT_MIDDLE31=0,NVRTC_NTT_MIDDLE61=0,"
+          "NVRTC_NTT_TAIL31=0,NVRTC_NTT_TAIL61=0,PAIR61=1,PDL=0,PDL_EARLY=0,PFA3_FOLD31=2,PFA3_FOLD61=2,"
+          "PFA_CARRY_SEED=2,PFA_LINEAR=1,PFA_SLAB=2,PFA_TABLE61=1,QROT61=19,REGCF323161=136,REGMI31=40,"
+          "REGMI32=59,REGMI61=80,REGMO31=40,REGMO32=5,REGMO61=80,REGTS31=80,REGTS32=74,REGTS61=168,"
+          "SCALE31_FOLD=1,SCALE31_SMALL=3,SCALE61_BXLOAD=2,SCALE61_FOLD=2,SCALE61_MUL=0,SCALE61_SMALL=3,"
+          "SHUFL_BYTES_H=8,SHUFL_BYTES_H31=8,SHUFL_BYTES_H32=8,SHUFL_BYTES_H61=16,SHUFL_BYTES_W=16,"
+          "SIX31=9,SIX61=6,STORES=0,TABMUL_CHAIN32=1,TAIL_FACTORED_PAIR31=1,TAIL_KERNELS=2,TAIL_MIXED31=1,"
+          "TAIL_TRIGS31=1,TAIL_TRIGS32=1,TAIL_TRIGS61=1,TW_RAW31=5,WEAVE32=10,WEAVE61=10,WIDE_MID=6,"
+          "WMUL=2,ZEROHACK_H=0");
+      core.erase("AXIS_WEIGHT");
+      offer("packed", core);
+    }
+    if (spec == "2:512:9:512:202") {
+      add("split-weights",
+          "AXIS_WEIGHT=5,BIAS61=0,CARRY_FAST2=1,CARRY_FOLD3261=1,CF_IN=0,CF_OUT=0,CRT_HYBRID_ORDER=1,"
+          "DIF61=0,FASTFP=2,FIELD_LOAD31=0,FIELD_LOAD61=2,GRAPHS=1,GRAPH_BATCH=199,GRAPH_ORDER=0,"
+          "GRAPH_PRIORITY=0,GRAPH_TAIL=0,HOIST_H31=0,HOIST_H32=0,HOIST_H61=0,HYBRID_WEIGHT_TABLE=2,"
+          "INPLACE=1,INPLACE_TILE31=16,INPLACE_TILE61=8,L1CUDA=3,L2PERSIST=1,L2PERSISTPCT=65,LAYOUT32=1,"
+          "LAYOUT61=1,LOADS=51501,MODM31=1,MULTI_Q=1,NINE_MAD=24,NOREG=0,NTT_TRANSPOSE31=0,NTT_TRANSPOSE61=0,"
+          "NTT_WEIGHT_TABLE=0,NVRTC_NTT_MIDDLE61=0,NVRTC_NTT_TAIL61=0,PAIR61=1,PDL=0,PDL_EARLY=0,"
+          "PFA3_FOLD61=1,PFA9_FOLD61=0,PFA_CARRY_SEED=0,PFA_LINEAR=1,PFA_SLAB=1,PFA_TABLE61=1,QROT61=0,"
+          "REGCF3261=4,REGMI32=5,REGMI61=104,REGMO32=6,REGMO61=8,REGTS32=50,REGTS61=120,SCALE31_FOLD=1,"
+          "SCALE31_SMALL=3,SCALE61_BXLOAD=2,SCALE61_DOT7=1,SCALE61_FOLD=1,SCALE61_MUL=0,SCALE61_SMALL=3,"
+          "SHUFL_BYTES_H31=8,SHUFL_BYTES_H32=8,SHUFL_BYTES_H61=16,SHUFL_BYTES_W=16,STORES=20,TABMUL_CHAIN32=1,"
+          "TAIL_FACTORED_PAIR31=0,TAIL_MIXED31=1,TAIL_TRIGS31=1,TAIL_TRIGS61=1,WEAVE32=277,WEAVE61=277,"
+          "WIN9_61=5,XBUF61=2");
+      core.erase("AXIS_WEIGHT");
+      core["FASTFP"] = "3";
+      offer("packed", core);
+    }
+    if (spec == "4:512:7:512:202") {
+      add("split-weights",
+          "AXIS_WEIGHT=5,BIAS61=1,CF_IN=0,CF_OUT=0,CRT_HYBRID_ORDER=1,DFT7_DOT31=5,DIF61=10,DISABLE_MUL64=0,"
+          "ENABLE_ALT_MUL64=0,ENABLE_MAD64=0,EVEN31=3,FASTFP=5,FIELD_LOAD31=4,FIELD_LOAD61=4,FIELD_QUEUES=0,"
+          "FUSE_WEIGHT_BUTTERFLY=1,GF31_CENTER=7,GF31_FSHR=1,GF31_IMAD=1,GF31_SQUARE=7,GF61_NARROW=0,"
+          "GRAPHS=1,GRAPH_BATCH=199,GRAPH_ORDER=0,GRAPH_PRIORITY=0,GRAPH_TAIL=0,H7_CARRY=2,H7_CRT=1,"
+          "H7_LINK=3,H7_SHARED=1,H7_WIN61=3,H7_X31=0,H7_X32=0,HOIST_H=0,HOIST_H31=0,HOIST_H32=0,"
+          "HOIST_H61=0,HYBRID_WEIGHT_TABLE=3,INPLACE=1,INPLACE_TILE=16,INPLACE_TILE31=16,INPLACE_TILE61=16,"
+          "L1CUDA=3,L2PERSIST=1,L2PERSISTPCT=65,LAYOUT32=36,LAYOUT61=13,LOADS=41542,MODM31=2,MULTI_Q=1,"
+          "NOREG=0,NTT_TRANSPOSE31=0,NTT_TRANSPOSE61=0,NTT_WEIGHT_TABLE=0,NVRTC_NTT_MIDDLE31=0,NVRTC_NTT_MIDDLE61=0,"
+          "NVRTC_NTT_TAIL31=0,NVRTC_NTT_TAIL61=0,PAIR61=1,PDL=0,PDL_EARLY=0,PFA_DEFER61=0,PFA_LINEAR=1,"
+          "PFA_QLOAD=0,PFA_SLAB=3,PFA_TABLE31=1,PFA_TABLE61=1,PFA_TABLE_IN=1,PFA_TABLE_OUT=1,QROT61=19,"
+          "REGCF323161=-1,REGMI31=-1,REGMI32=-1,REGMI61=-1,REGMO31=-1,REGMO32=-1,REGMO61=-1,REGTS31=80,"
+          "REGTS32=-1,REGTS61=3,SCALE31_FOLD=1,SCALE31_PFA=1,SCALE31_SMALL=3,SCALE61_BXLOAD=2,SCALE61_DOT7=1,"
+          "SCALE61_FOLD=2,SCALE61_MUL=0,SCALE61_PFA=0,SCALE61_SMALL=3,SHUFL_BYTES_H=8,SHUFL_BYTES_H31=8,"
+          "SHUFL_BYTES_H32=8,SHUFL_BYTES_H61=16,SHUFL_BYTES_W=8,STORES=0,TABMUL_CHAIN32=1,TAIL_FACTORED_PAIR31=0,"
+          "TAIL_KERNELS=2,TAIL_MIXED31=0,TAIL_TRIGS31=0,TAIL_TRIGS32=0,TAIL_TRIGS61=1,TW_RAW31=1,"
+          "WEAVE32=10,WEAVE61=10,WIDE_MID=6,ZEROHACK_H=0");
+      core.erase("AXIS_WEIGHT");
+      core["FASTFP"] = "7";
+      offer("packed", core);
+    }
+  }
+  if (options.empty()) return false;
+  auto timing = [&](const Option& o, int quick) {
+    return timeConfig(exponent,s,e.fft,{},quick,nullptr,o.values);
+  };
+  // Compile and check all options before timing. A compilation pause can
+  // cool the GPU and bias a single first result by several percent.
+  log("CUDA profiles for %s, %u complete settings\n",spec.c_str(),u32(options.size()));
+  // Upstream uses a wall-clock target per timing. Quick level 5 is the
+  // shortest run with the same 1000-iteration blocks as the production tests.
+  constexpr int sample = 5;
+  for (auto& o : options)
+    if (!std::isfinite(timing(o, sample))) o.times.push_back(numeric_limits<double>::infinity());
+  size_t n=options.size();
+  // timePRP includes its own one-second settling period on every call.
+  // Rotate the order so no one candidate always follows a compilation.
+  for(size_t r=0;r<3;++r) {
+    for(size_t j=0;j<n;++j) {
+      auto& o=options[r==0 ? j : r==1 ? n-1-j : (j+(n+1)/2)%n];
+      if(o.times.size()!=r || (!o.times.empty()&&!std::isfinite(o.times.back()))) continue;
+      o.times.push_back(timing(o, sample));
+    }
+  }
+  for (auto& o: options) {
+    if(o.times.size()!=3 || !std::ranges::all_of(o.times,[](double x){return std::isfinite(x);})) continue;
+    auto v=o.times;
+    std::sort(v.begin(),v.end());
+    o.median=v[1];
+    log("  %s  %.3f, %.3f, %.3f  median %.3f us/iter\n",
+        o.name.c_str(),o.times[0],o.times[1],o.times[2],o.median);
+  }
+  auto& initial=options.front();
+  auto* best=&initial;
+  for(auto& o: options) if(o.median < best->median) best=&o;
+  if(!std::isfinite(best->median)) return false;
+  if(best!=&initial && std::isfinite(initial.median)) {
+    unsigned wins=0;
+    for(unsigned j=0;j<3;++j) wins+=best->times[j]<initial.times[j];
+    if(wins<2 || best->median>=initial.median*0.999) best=&initial;
+  }
+  // Recreate the selected profile. The score is the measured median.
+  if (!std::isfinite(timing(*best, sample))) return false;
+  e.uses=best->values;
+  if (small) {
+    log("Verified low-exponent profile %s for %s, %.3f us/iter, %u keys\n",
+        best->name.c_str(),spec.c_str(),best->median,u32(e.uses.size()));
+    return true;
+  }
+  e.cost=best->median;
+  log("Verified CUDA profile %s for %s, %.3f us/iter, %u keys\n",
+      best->name.c_str(),spec.c_str(),e.cost,u32(e.uses.size()));
+  // Do not replace the full-range selection cost with a lower-exponent time.
+  int const requested = local.value("TUNE_EXP",0);
+  if (spec=="4:512:6:512:202" && !local.isCommandLineUse("QR25") &&
+      std::ranges::any_of(e.uses, [](const auto& kv) { return kv.first == "WAVEFRONT_R2" && kv.second == "1"; }) &&
+      (!requested || (requested >= 144967297 && requested <= 146000000)))
+    return waveProfile(s, requested ? u64(requested) : 145158329ull, e, true);
+  return true;
+}
+#endif
+
 void Tune::tune() {
   Timer const tuneTimer;
   Args *args = shared.args;
+#ifdef CUDA_BACKEND
+  if (args->value("TUNE_PRESETS", 0) == 2 && args->tune.empty() &&
+      args->fftSpec.empty() && waveProfileDevice(shared)) {
+    // Collect all timings first. A slow untuned shape can still become
+    // the fastest one after applying the linked field and carry settings.
+    const auto shapes = FFTShape::multiSpec("4:512:6:512,2:512:9:512,1:512:8:512,4:512:7:512");
+    auto previous = TuneEntry::readTuneFile(*args);
+    int const requested = args->value("TUNE_EXP", 0);
+    vector<TuneEntry> measured;
+    for (auto const& shape : shapes) {
+      FFTConfig fft{shape, 202, CARRY_AUTO};
+      if (requested > 0 && u64(requested) > fft.maxExp()) continue;
+      TuneEntry e{0, fft, TuneEntry::usesFor(*args, fft)};
+      if (!waveProfile(shared, primes.prevPrime(fft.maxExp()), e))
+        throw "Failed to validate a wavefront tuning candidate";
+      measured.push_back(std::move(e));
+    }
+    if (measured.empty()) throw "No R2 transform covers the requested exponent";
+    {
+      // The raw rows may include dominated candidates. Only the selected
+      // rows below satisfy writeTuneFile's increasing cost and exponent invariant.
+      CycleFile candidates{"tune-candidates.txt"};
+      for (const auto& e : measured) {
+        string text;
+        for (const auto& [key, val] : e.uses) text += ", " + key + '=' + val;
+        candidates->printf("%6.1f %14s # %" PRIu64 "%s\n", e.cost, e.fft.spec().c_str(), e.fft.maxExp(), text.c_str());
+      }
+    }
+    vector<TuneEntry> results;
+    for (auto const& e : previous)
+      if (std::ranges::none_of(measured, [&](const auto& m) { return m.fft.spec() == e.fft.spec(); }))
+        e.update(results);
+    for (auto const& e : measured) e.update(results);
+    TuneEntry::writeTuneFile(results);
+    return;
+  }
+#endif
   vector<FFTShape> shapes = FFTShape::multiSpec(args->fftSpec);
 
   // There are some options and variants that are different based on GPU manufacturer

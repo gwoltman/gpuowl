@@ -36,6 +36,7 @@ public:
 
   void parse(const string& line);
   void setDefaults();
+  [[nodiscard]] bool isCommandLineUse(const std::string& key) const { return cmdlineUses.contains(key); }
   [[nodiscard]] bool uses(const std::string& key) const { return flags.contains(key); }
   [[nodiscard]] bool usedOnCommandLine(const std::string& key) const { return cmdlineUses.contains(key); }
   [[nodiscard]] int value(const std::string& key, int valNotFound = -1) const;
