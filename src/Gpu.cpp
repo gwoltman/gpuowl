@@ -3951,6 +3951,13 @@ LlFault* llFaultAt(u64 k) {
   return nullptr;
 }
 
+// The next k after k that llFaultAt fires at (u64(-1): none), where a GRAPH_BATCH batch must stop
+u64 nextLlFault(u64 k) {
+  u64 next = u64(-1);
+  for (const LlFault& f : llFaults()) { if (f.k > k && (!f.fired || f.kind == "stuck")) { next = std::min(next, f.k); } }
+  return next;
+}
+
 // a + b mod 2^E - 1
 Words addMod(const Words& a, const Words& b, u64 E) {
   Words r(a.size());
@@ -3992,6 +3999,8 @@ Words addMod(const Words& a, const Words& b, u64 E) {
 // run (to time it), and on the final residue.  A residue that passes is saved as LLVerifiedState;  a failed check goes back to the
 // last one (or to s_0), and, as the PRP test's check, stops after 3 failures in a row or the same wrong residue twice.
 // If the first check can't run (e.g. the GCD kernels don't build on this GPU) the test goes on unchecked, with a warning.
+// With GRAPHS and GRAPH_BATCH > 1 (as set by -tune for PRP) the squarings between log steps are launched in batches of graphs,
+// as in the PRP loop.
 LLResult Gpu::isPrimeLL([[maybe_unused]] const Task& task, Gcd* gcd) {
   assert(E == task.exponent);
   wantROE = 0;
@@ -4017,6 +4026,7 @@ LLResult Gpu::isPrimeLL([[maybe_unused]] const Task& task, Gcd* gcd) {
 #ifdef PRPLL_LL_FAULTS
   checkAll = getenv("PRPLL_LL_CHECK_ALL") != nullptr;
 #endif
+  u32 const graphBatch = std::clamp(args.value("GRAPH_BATCH", 1), 1, 256);
 
   // The Jacobi symbol of s_k - 2 (-1 when it is right), logged.  When the first one of the process can't run (e.g. the GCD kernels
   // don't build on this GPU), the test goes on without the check:  nullopt.  Errors after a check has run, and stops, propagate.
@@ -4146,6 +4156,28 @@ LLResult Gpu::isPrimeLL([[maybe_unused]] const Task& task, Gcd* gcd) {
   enum LEAD_TYPE leadIn = LEAD_NONE;
 
   while (true) {
+    // GRAPH_BATCH, as in the PRP loop:  batch already-captured fused squarings, stopping strictly before the next squaring that
+    // needs more than that:  a log step, the end, the -iters boundary, a test fault, and (while a log's save is being read) the
+    // next multiple of 1000, where it is polled.  Halving the batch to fit bounds the graph cache to GRAPH_BATCH,
+    // GRAPH_BATCH / 2, ... squarings.
+    if (graphBatch > 1 && use_graphs && !useLongCarry && !args.profile && leadIn == LEAD_WIDTH && !(statsBits & 1)
+        && graph_square[1].isRecorded() && !Signal::stopRequested()) {
+      u64 boundary = std::min(roundUp(k + 1, args.logStep), kEnd);
+      if (args.iters) { boundary = std::min(boundary, startK + args.iters); }
+      if (pendingLog) { boundary = std::min(boundary, roundUp(k + 1, 1000)); }
+#ifdef PRPLL_LL_FAULTS
+      boundary = std::min(boundary, nextLlFault(k));
+#endif
+      u32 repeat = graphBatch;
+      while (repeat > 1 && k + repeat >= boundary) { repeat /= 2; }
+      if (repeat > 1) {
+        graph_square[1].launchRepeated(&queue, repeat);
+        queue.incSquareCount(repeat);
+        k += repeat;
+        continue;
+      }
+    }
+
     ++k;
     bool const userStop = (args.iters && k - startK >= args.iters) || Signal::stopRequested();
     bool doStop = (k >= kEnd) || userStop;
