@@ -4,3 +4,9 @@ updates:
     directory: "/"
     schedule:
       interval: "monthly"
+    # All action updates in one pull request a month instead of one per action: each Dependabot pull request runs the
+    # whole CI (twice, as its branch is in this repository: once for the push, once for the pull request).
+    groups:
+      github-actions:
+        patterns:
+          - "*"

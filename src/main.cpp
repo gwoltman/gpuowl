@@ -15,13 +15,18 @@
 #include "GpuCommon.h"
 #include "Gpu.h"
 #include "tune.h"
+#ifdef PRPLL_PM1_FAULTS
+#include "Stage2.h"
+#endif
 
 #include <atomic>
+#include <optional>
 #include <cctype>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <system_error>
 #include <thread>
 #include <utility>
 #ifndef _WIN32
@@ -42,6 +47,7 @@ static void gpuWorker(GpuCommon shared, i32 instance) {
     initLog(("gpuowl-"s + to_string(instance) + ".log").c_str());
     log("PRPLL %s, instance %d\n", VERSION, instance);
   }
+  if (shared.args->progress) { initProgress("progress-"s + to_string(instance) + ".txt"); }     // -progress, named as gpuowl-<N>.log
 
   try {
     while (auto task = Worktodo::getTask(*shared.args, instance)) { task->execute(shared, instance); }
@@ -95,7 +101,7 @@ int main(int argc, char **argv) {
 
   try {
     string const mainLine = Args::mergeArgs(argc, argv);
-#if !defined(CUDA_BACKEND) && !defined(_WIN32)
+#if !defined(CUDA_BACKEND) && !defined(METAL_BACKEND) && !defined(_WIN32)
     fs::path const startDir = fs::current_path();
 #endif
 #if !defined(CUDA_BACKEND) && defined(_WIN32) && !defined(__MSYS__)
@@ -126,7 +132,9 @@ int main(int argc, char **argv) {
       Args args{true};
       args.parse(mainLine);
       if (!args.dir.empty()) {
-        fs::current_path(args.dir);
+        std::error_code ec;
+        fs::current_path(args.dir, ec);
+        if (ec) { throw "cannot use -dir '" + args.dir + "': " + ec.message(); }
       }
     }
 
@@ -137,8 +145,18 @@ int main(int argc, char **argv) {
       args.parse(mainLine);
       poolDir = args.masterDir;
     }
+    // A -pool that is not there would only be found when creating "proof" inside it, after the device setup:  fail before any GPU work
+    if (!poolDir.empty()) {
+      std::error_code ec;
+      fs::file_status const status = fs::status(poolDir, ec);
+      if (!fs::is_directory(status)) {
+        if (!ec) { ec = make_error_code(fs::exists(status) ? std::errc::not_a_directory : std::errc::no_such_file_or_directory); }
+        throw "cannot use -pool '" + poolDir.string() + "': " + ec.message();
+      }
+    }
+    
 
-#if !defined(CUDA_BACKEND) && !defined(_WIN32)
+#if !defined(CUDA_BACKEND) && !defined(METAL_BACKEND) && !defined(_WIN32)
     string reexecError;
     // -v 10 wants per-kernel AMDGPU assembly (register/LDS/spill stats, kernelName.s files --
     // see KernelCompiler::compile()). The comgr flag that makes this possible only takes effect
@@ -182,9 +200,29 @@ int main(int argc, char **argv) {
     }
 #endif
 
+    // -setup, or a first run (no arguments but a GPU selection, no config.txt and no tune.txt):  ask what to tune for, then rename the files the tune
+    // replaces, before config.txt is read for this run.  (After the -v 10 re-exec above, so that only one process asks.)
+    optional<string> setupTune;
+    vector<string> setupDone;
+    {
+      Args args{true};
+      args.readConfig("config.txt");      // its GPU selection
+      args.parse(mainLine);
+      if (setup::wanted(args.doSetup, mainLine)) {
+        auto const choice = setup::ask(args.doSetup, mainLine, args.device);
+        if (!choice) {
+          printf("Nothing was changed.\n");
+          return 0;
+        }
+        setupTune = choice->tune;
+        setupDone = setup::renameOldFiles(*choice);
+      }
+    }
+
     initLog("gpuowl-0.log");
     log("PRPLL %s starting\n", VERSION);
-#if !defined(CUDA_BACKEND) && !defined(_WIN32)
+    for (const string& s : setupDone) { log("%s\n", s.c_str()); }
+#if !defined(CUDA_BACKEND) && !defined(METAL_BACKEND) && !defined(_WIN32)
     if (!reexecError.empty()) {
       log("Warning: could not re-exec for -v 10 assembly dump (%s), continuing without it\n", reexecError.c_str());
     }
@@ -196,10 +234,33 @@ int main(int argc, char **argv) {
     args.readConfig("config.txt");
     args.parse(mainLine);
     args.setDefaults();
+    if (setupTune) {
+      args.doTune = true;
+      args.tune = *setupTune;
+      log("Setup:  -tune %s\n", setupTune->c_str());
+    }
 
     if (args.maxAlloc) { AllocTrac::setMaxAlloc(args.maxAlloc); }
 
     Context context(getDevice(args.device));
+
+    // Without -maxAlloc, the GPU memory prpll may allocate is what is free on the device now less 1 GB (90% of its RAM where the free
+    // memory can't be queried), not a fixed number.  A fixed 15 GB stopped a 16 GB card from using the memory it has and left a bigger
+    // one with an arbitrary cap.
+    if (!args.maxAlloc) {
+      constexpr u64 GB1 = u64(1) << 30;
+      cl_device_id const dev = getDevice(args.device);
+      u64 limit = 0;
+      if (hasFreeMemInfo(dev)) {
+        u64 const free = getFreeMem(dev);
+        limit = std::max(free > GB1 ? free - GB1 : 0, free / 2);
+        log("GPU memory limit %.1f GB: %.1f GB free less 1 GB (-maxAlloc to change)\n", double(limit) / GB1, double(free) / GB1);
+      } else if (float const ram = getGpuRamGB(dev); ram > 0) {
+        limit = u64(double(ram) * double(GB1) * 0.9);
+        log("GPU memory limit %.1f GB: 90%% of the %.1f GB of RAM, the free memory is not known (-maxAlloc to change)\n", double(limit) / GB1, double(ram));
+      }
+      if (limit) { AllocTrac::setMaxAlloc(size_t(limit)); }
+    }
     Signal const signal;
     Background background;
     GpuCommon shared;
@@ -209,13 +270,17 @@ int main(int argc, char **argv) {
     shared.bufCache = &bufCache;
     shared.background = &background;
 
-    if (args.doCtune || args.doTune || args.doZtune || args.carryTune) {
+#ifdef PRPLL_PM1_FAULTS
+    // TEST ONLY, fault build (test/pm1/run_stage2.sh):  P-1 stage 2 on a residue from a file
+    if (const char* spec = getenv("PRPLL_STAGE2_TEST")) { stage2Test(shared, spec); return 0; }
+#endif
+
+    if (args.doTune || args.doZtune || args.carryTune) {
       Tune tune{shared};
 
-      if (args.doCtune) {
-        tune.ctune();
-      } else if (args.doTune) {
+      if (args.doTune) {
         tune.tune();
+        if (setupTune) { setup::printClosing(); }
       } else if (args.doZtune) {
         tune.ztune();
       } else if (args.carryTune) {

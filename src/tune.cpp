@@ -9,18 +9,18 @@
 #include "log.h"
 #include "timeutil.h"
 #include "File.h"
-#include "TuneEntry.h"
-#include "TuneCandidatePool.h"
-#include "TuneTiming.h"
-#ifdef CUDA_BACKEND
-#include "TuneHybrid7.h"
-#endif
 #include "CycleFile.h"
+#include "TrigBufCache.h"
+#include "TuneEntry.h"
 #include "Signal.h"
 
 #include <algorithm>
+#include <future>
+#include <latch>
 #include <limits>
+#include <optional>
 #include <map>
+#include <memory>
 #include <set>
 #include <numeric>
 #include <string>
@@ -55,77 +55,19 @@ namespace {
 // The device's occupancy limits for register tuning: per SM on CUDA, per SIMD on AMD (defined with the register tuning below)
 RegLimits regLimits(cl_device_id id);
 
-vector<TuneConfig> permute(const vector<pair<string, vector<string>>>& params) {
-  vector<TuneConfig> configs;
-
-  int const n = int(params.size());
-  vector<int> vpos(n);
-  while (true) {
-    TuneConfig config;
-    for (int i = 0; i < n; ++i) {
-      config.emplace_back(params[i].first, params[i].second[vpos[i]]);
-    }
-    configs.push_back(config);
-
-    int i;
-    for (i = n-1; i >= 0; --i) {
-      if (vpos[i] < int(params[i].second.size()) - 1) {
-        ++vpos[i];
-        break;
-      } 
-        vpos[i] = 0;
-     
-    }
-
-    if (i < 0) { return configs; }
-  }
-}
-
-vector<TuneConfig> getTuneConfigs(const string& tune) {
-  vector<pair<string, vector<string>>> params;
-  for (auto& part : split(tune, ';')) {
-    auto keyVal = split(part, '=');
-    assert(keyVal.size() == 2);
-    string const& key = keyVal.front();
-    const string& val = keyVal.back();
-    params.emplace_back(key, split(val, ','));
-  }
-  return permute(params);
-}
-
-string toString(const TuneConfig& config) {
-  string s{};
-  for (const auto& [k, v] : config) { s += k + '=' + v + ','; }
-  s.pop_back();
-  return s;
-}
-
-struct Entry {
-  FFTShape shape;
-  TuneConfig config;
-  double cost;
-};
-
-string formatEntry(const Entry& e) {
-  char buf[256];
-  snprintf(buf, sizeof(buf), "! %s %s # %.0f\n",
-           e.shape.spec().c_str(), toString(e.config).c_str(), e.cost);
-  return buf;
-}
-
-string formatConfigResults(const vector<Entry>& results) {
-  string s;
-  for (const Entry& e : results) { if (e.shape.width) { s += formatEntry(e); } }
-  return s;
-}
-
 // Set once any candidate has been built and run.  Until then, a candidate that fails to build or run raises the question whether the GPU
 // can run anything at all (e.g. an NVRTC that cannot compile for this GPU); checkGpuCanRun answers it once rather than letting -tune grind
 // through hundreds of candidates that all cost infinity.
 bool anyCandidateRan = false;
 
+// The timings timeConfig has run so far and the seconds they took (building the Gpu, which is mostly compiling its kernels, and timing
+// it), for the estimates of how long the rest of a tune will take
+u32 timingsRun = 0;
+double timingSecs = 0;
+
 // After a failed candidate, before any candidate has run:  build the FFT with no tune overrides (only the user's own -use settings).
-// If that fails too, stop the tune with an explanation.
+// If that fails too, run the smallest FFT of the same type:  a shape too big for the GPU (out of resources or memory) fails on its own,
+// and the tune goes on to the next shape as it does after a warmup.  If the smallest FFT fails too, stop the tune with an explanation.
 void checkGpuCanRun(u64 exponent, GpuCommon shared, FFTConfig fft, bool candidateWasDefault) {
   if (anyCandidateRan) { return; }
   if (!candidateWasDefault) {
@@ -139,7 +81,24 @@ void checkGpuCanRun(u64 exponent, GpuCommon shared, FFTConfig fft, bool candidat
       log("%s with no tune overrides failed: %s\n", fft.spec().c_str(), mes.c_str());
     }
   }
-  throw "the GPU cannot run "s + fft.spec() + " even with no tune overrides, so -tune would only time failures (see the errors above;"
+  FFTShape smallest = fft.shape;
+  for (const FFTShape& sh : FFTShape::allShapes(0, u32(-1), true)) {
+    if (sh.fft_type == smallest.fft_type && sh.size() < smallest.size()) { smallest = sh; }
+  }
+  FFTConfig const small{smallest, 202, CARRY_AUTO};
+  if (small.size() < fft.size()) {
+    try {
+      Gpu::make(Primes{}.prevPrime(small.maxExp()), shared, small, {}, false, {})->timePRP(10);
+      anyCandidateRan = true;     // as after a warmup:  the GPU can run this FFT type, so the failure was the candidate's own
+      return;
+    } catch (const std::exception& e) {
+      log("%s failed: %s\n", small.spec().c_str(), e.what());
+    } catch (const string& mes) {
+      log("%s failed: %s\n", small.spec().c_str(), mes.c_str());
+    }
+  }
+  throw "the GPU cannot run "s + fft.spec() + (small.size() < fft.size() ? " or " + small.spec() : "") +
+        " even with no tune overrides, so -tune would only time failures (see the errors above;"
         " e.g. a CUDA/NVRTC version that no longer supports this GPU, or a bad -use setting)";
 }
 
@@ -159,6 +118,7 @@ double timeConfig(u64 exponent, GpuCommon shared, FFTConfig fft, const vector<Ke
     if (!logged) { log("TUNE_EXP: measuring at exponent %llu\n", (unsigned long long)exponent); logged = true; }
   }
   if (Signal::stopRequested()) { throw "stop requested"; }
+  Timer const timer;
   try {
 #ifdef CUDA_BACKEND
     cudaResetL2ForTune();
@@ -167,6 +127,8 @@ double timeConfig(u64 exponent, GpuCommon shared, FFTConfig fft, const vector<Ke
     if (usedWmul) { *usedWmul = gpu->effectiveWmul(); }
     double const cost = gpu->timePRP(quick);
     anyCandidateRan = true;
+    ++timingsRun;
+    timingSecs += timer.at();
     return cost;
   } catch (const std::exception& e) {
     log("%s failed: %s\n", fft.spec().c_str(), e.what());
@@ -177,1090 +139,122 @@ double timeConfig(u64 exponent, GpuCommon shared, FFTConfig fft, const vector<Ke
   return numeric_limits<double>::infinity();
 }
 
-// The sweeps of -tune change one key at a time on top of the earlier winners, and keep winners too small to save in the flags for the
-// sweeps that follow.  So the combination that goes to config.txt (only the winners above their thresholds) is never timed.  Time it against
-// the settings the tune started with, A B B A to cancel clock drift, and save it only if it is faster by minGain.  If it is not, the new
-// settings become suggestions.  Leaves in the flags what a restart will use:  the started-with settings plus the saved ones.
-bool confirmNewSettings(u64 exponent, GpuCommon shared, FFTConfig fft, int quick, const map<string, string>& originalFlags, const map<string, vector<KeyVal>>& originalPerFft,
-                        vector<pair<string, int>>& newConfigKeyVals, vector<pair<string, int>>& suggestedConfigKeyVals, double minGain = 0.001) {
-  Args *args = shared.args;
-  auto const writtenPerFft = args->perFftConfig;
-  if (newConfigKeyVals.empty() && writtenPerFft == originalPerFft) { return true; }
-  auto written = originalFlags;
-  for (auto const& [key, value] : newConfigKeyVals) { written[key] = to_string(value); }
-  auto const timeWith = [&](const map<string, string>& flags, const map<string, vector<KeyVal>>& perFft) {
-    args->flags = flags;
-    args->perFftConfig = perFft;
-    return timeConfig(exponent, shared, fft, {}, std::min(quick, 3));
-  };
-  double const a1 = timeWith(originalFlags, originalPerFft), b1 = timeWith(written, writtenPerFft),
-               b2 = timeWith(written, writtenPerFft), a2 = timeWith(originalFlags, originalPerFft);
-  double const before = (a1 + a2) / 2, after = (b1 + b2) / 2;
-  bool const faster = std::isfinite(after) && (!std::isfinite(before) || after < (1.0 - minGain) * before);
-  log("Time for %12s with the settings -tune started with is %6.1f (%.1f, %.1f), with the new settings %6.1f (%.1f, %.1f)\n",
-      fft.spec().c_str(), before, a1, a2, after, b1, b2);
-  if (faster) {
-    args->flags = written;
-    args->perFftConfig = writtenPerFft;
-    return true;
-  }
-  log("The new settings are not faster than the settings -tune started with.  They are not saved to config.txt.\n");
-  suggestedConfigKeyVals.insert(suggestedConfigKeyVals.begin(), newConfigKeyVals.begin(), newConfigKeyVals.end());
-  newConfigKeyVals.clear();
-  args->flags = originalFlags;
-  args->perFftConfig = originalPerFft;
+// The estimates of how long a tune takes start from what one took on an RTX 5080 in an old PC (Skylake-X) and on a Radeon VII:  the
+// seconds of a config.txt option timing, of an FFT timing (larger FFTs, more kernels to compile), and of tuning one tune.txt entry's
+// register usage.  Nearly all of a timing is compiling its kernels, so the CPU matters as much as the GPU.  Once some timings have
+// run, the time they took scales these.
+constexpr double OPTION_SECS = 18, FFT_SECS = 40, REG_SECS_NVIDIA = 120, REG_SECS_AMD = 60;
+constexpr u32 VARIANTS_PER_ENTRY = 8;           // -tune variants:  about how many variants of an FP64 entry's shape are timed
+
+// The spec of a shape's mirror, its width and height swapped (which may not be a valid shape:  heights only go up to 2K)
+string mirrorSpec(const FFTShape& shape) {
+  vector<string> v = split(shape.spec(), ':');
+  std::swap(v[v.size() - 3], v.back());
+  string ret;
+  for (const string& part : v) { ret += (ret.empty() ? "" : ":") + part; }
+  return ret;
+}
+
+string minutesText(double minutes) {
+  u32 const m = u32(std::max(1.0, minutes / 5 < 1 ? std::round(minutes) : std::round(minutes / 5) * 5));
+  if (m < 60) { return to_string(m) + (m == 1 ? " minute" : " minutes"); }
+  u32 const h = m / 60, rest = m % 60;
+  return to_string(h) + (h == 1 ? " hour" : " hours") + (rest ? " " + to_string(rest) + " minutes" : "");
+}
+
+// An exponent as -tune exp= takes it:  150M rather than 150000000
+string expText(u64 e) { return e % 1000000 == 0 ? to_string(e / 1000000) + 'M' : to_string(e); }
+
+const char* tuneLevelText(const string& level) {
+  return level == "minimal"  ? "the config.txt settings that matter most, one FFT family, no register tuning"
+       : level == "adequate" ? "all the config.txt settings and FFTs, no register tuning (easily upgraded to Robust)"
+       : level == "robust"   ? "all the config.txt settings and FFTs, the register usage, and the more accurate FP64 variants (recommended)"
+       : "";
+}
+
+// Whether the GPU is probably faster with FP64 FFTs than with integer NTTs:  AMD's wave64 GPUs (Radeon VII, Instinct) and nVidia's
+// x.0 compute capabilities (P100, V100 and TITAN V, A100, H100).  Only for the estimates:  -tune times both to decide.
+bool likelyFp64(cl_device_id id) {
+  if (!hasFP64(id)) { return false; }
+  if (isAmdGpu(id)) { return getAmdWavefrontWidth(id) == 64; }
+  if (isNvidiaGpu(id)) { u32 const cc = getNvidiaComputeCapability(id); return cc >= 600 && cc % 100 == 0; }
   return false;
 }
 
-// In the representative-FFT pass, save the mixed NTT's 512:7:512 tables
-// per shape. The hybrid table choices are saved in tune.txt per entry.
-bool shapeExecutionKey(const string& key) {
-  return key == "PFA_TABLE31" || key == "PFA_TABLE61" || key == "PFA_TABLE_IN" ||
-         key == "PFA_TABLE_OUT" || key == "PFA_DEFER61" || key == "PFA_QLOAD" ||
-         key == "SCALE31_PFA" || key == "SCALE61_PFA" ||
-         key == "VECTORPAD61" || key == "VECTOR_EXCHANGE61";
+// What the FFT phase of Tune::tune times
+struct FftPlan {
+  bool fp64, ntt, fp6431, fp32, k1k256, m61, pfa, minimal, variant0;
+  u64 minExp, maxExp;
+};
+
+// About how many timings the FFT phase of Tune::tune makes:  its filters of the shapes, one variant of each FP64 shape (two where the
+// 64-bit carry reaches further), and the width and height variant searches.  Only about:  the phase skips variants by their timings.
+u32 fftPhaseTimings(const FftPlan& p) {
+  vector<FFTShape> const shapes = FFTShape::allShapes();
+  set<string> specs;
+  for (const FFTShape& shape : shapes) { specs.insert(shape.spec()); }
+  set<u32> widths, heights;
+  u32 n = 0;
+  for (const FFTShape& shape : shapes) {
+    enum FFT_TYPES const t = shape.fft_type;
+    bool const hasFp32 = t == FFT3261 || t == FFT323161 || t == FFT3231 || t == FFT32;
+    if ((t == FFT64 && !p.fp64) || (t == FFT6431 && !p.fp6431) || (t != FFT64 && t != FFT6431 && !p.ntt) || (hasFp32 && !p.fp32)) { continue; }
+    if ((t == FFT61 && !p.m61) || (((shape.width == 256 && shape.height == 1024) || (shape.width == 1024 && shape.height == 256)) && !p.k1k256)) { continue; }
+    FFTConfig const any{shape, 202, CARRY_AUTO};
+    if (shape.isPfa() && (any.FFT_FP64 || any.FFT_FP32) && !p.pfa) { continue; }
+    if (p.minimal && (t == FFT3261 || (shape.width > shape.height && specs.contains(mirrorSpec(shape))))) { continue; }
+    if (!shape.isFavoredShape()) { continue; }
+    if ((shape.width == 2048 || shape.height == 2048) && (shape.width == 256 || shape.height == 256 || shape.width == 512 || shape.height == 512)) { continue; }
+    FFTConfig const fft{shape, any.FFT_FP64 ? 101u : 202u, any.FFT_FP64 ? CARRY_32 : CARRY_AUTO};
+    if (fft.maxExp() < p.minExp || fft.maxExp() > 1.2 * p.maxExp) { continue; }
+    if (!any.FFT_FP64) { ++n; continue; }
+    n += t == FFT64 && FFTConfig{shape, 101, CARRY_64}.maxBpw() > fft.maxBpw() ? 2 : 1;
+    if (widths.insert(shape.width).second) { n += p.variant0 ? 3 : 2; }
+    if (heights.insert(shape.height).second) { n += p.variant0 ? 3 : 2; }
+  }
+  return n;
 }
 
-TuneConfig saveShapeExecution(Args& args, const FFTConfig& fft, const TuneConfig& selected, bool persist = true) {
-  TuneConfig global;
-  auto scoped = args.perFftConfig[fft.shape.spec()];
-  bool changed = false;
-  for (auto const& [key, value] : selected) {
-    if (!shapeExecutionKey(key)) { global.emplace_back(key, value); continue; }
-    std::erase_if(scoped, [&](auto const& kv) { return kv.first == key; });
-    scoped.emplace_back(key, value);
-    changed = true;
-  }
-  if (changed) {
-    // Preserve unrelated options: the parser replaces a whole ! line, not
-    // individual keys. The same merged settings must apply later in this run.
-    args.perFftConfig[fft.shape.spec()] = scoped;
-    if (persist) {
-      File config = File::openAppend("config.txt");
-      config.write("\n# Shape-specific integer settings selected by -tune.\n! " +
-                   fft.shape.spec() + " " + toString(scoped) + "\n");
-    }
-  }
-  return global;
+// The seconds the FFT phase and what follows it take:  nFft FFT timings, the register tuning of nRegEntries entries, and (variants) the
+// more accurate variants of those entries.  scale:  the time of a timing in this tune over OPTION_SECS.
+double fftPhaseSecs(u32 nFft, u32 nRegEntries, bool variants, bool amd, double scale) {
+  double const regSecs = amd ? REG_SECS_AMD : REG_SECS_NVIDIA;
+  u32 const nEntries = std::max(1u, nFft / 3);
+  return scale * (nFft * FFT_SECS + nRegEntries * regSecs + (variants ? nEntries * (VARIANTS_PER_ENTRY * FFT_SECS + regSecs / 2) : 0));
+}
+
+// Log how long the rest of a tune will take, from the time of the timings run so far
+void logRemaining(u32 nFft, u32 nRegEntries, bool variants, bool amd) {
+  double const scale = timingsRun >= 5 ? timingSecs / timingsRun / OPTION_SECS : 1;
+  log("About %u FFT timings to go%s%s:  roughly %s more%s\n", nFft, nRegEntries ? ", then the register tuning" : "",
+      variants ? " and the FP64 variants" : "", minutesText(fftPhaseSecs(nFft, nRegEntries, variants, amd, scale) / 60).c_str(),
+      timingsRun >= 5 ? (", from the " + to_string(lround(timingSecs / timingsRun)) + " seconds per timing so far").c_str() : "");
 }
 
 } // namespace
 
-// Host execution settings interact: batching can change which PDL/cache choice
-// wins. Search groups twice, then confirm the winner against the starting
-// configuration in ABBA order. Every timing includes a Gerbicz check.
-TuneConfig Tune::tuneExecution(FFTConfig fft, int quick, const vector<KeyVal>& fftUses, [[maybe_unused]] bool perEntry) {
-  // Per-kernel profiling disables batching. Always compare real batch execution
-  // here, even when the caller requested profiling elsewhere in the tune run.
-  Args executionArgs = shared.args->withFftUses(fft.spec(), fftUses, false);
-  executionArgs.profile = false;
-  GpuCommon executionShared = shared;
-  executionShared.args = &executionArgs;
-  Args* args = &executionArgs;
-  // clDefines gives ordinary flags precedence over the matching ! line.
-  // Include that line when obtaining the starting values as well.
-  if (auto it = args->perFftConfig.find(fft.shape.spec()); it != args->perFftConfig.end())
-    for (auto const& [key, value] : it->second) args->flags.try_emplace(key, value);
-  bool const mixed = fft.shape.fft_type == FFT3161;
-  bool const tableShape = mixed && fft.shape.width == 512 && fft.shape.middle == 7 && fft.shape.height == 512;
-  bool const ptx = isNvidiaGpu(shared.context->deviceId()) && !args->value("NO_ASM", 0);
-  u64 const exponent = primes.prevPrime(fft.maxExp());
-  map<string, string> current;
-  auto add = [&](const char* key, int fallback) { current[key] = to_string(args->value(key, fallback)); };
+double Tune::estimateMinutes(const string& level, u64 minExp, u64 maxExp, cl_device_id id) {
+  bool const amd = isAmdGpu(id), nvidia = isNvidiaGpu(id);
+  bool const fp64 = likelyFp64(id), ntt = !fp64;
+  bool const hints = nvidia, notInplace = !nvidia;
 #ifdef CUDA_BACKEND
-  add("GRAPHS", 1);
-  add("GRAPH_BATCH", 1); add("GRAPH_TAIL", 0);
-  add("L2PERSIST", 0); add("L2PERSISTPCT", 100);
-  add("PDL", 0); add("PDL_EARLY", 0);
-  add("GRAPH_PRIORITY", 0); add("GRAPH_ORDER", 0);
-  add("L1CUDA", 0);
-  bool const pdlSupported = getNvidiaComputeCapability(shared.context->deviceId()) >= 900;
-  vector<string> nttCompileKeys;
-  if (ptx && cudaHasNttCompileModes()) {
-    if (fft.NTT_GF31) { nttCompileKeys.emplace_back("NVRTC_NTT_MIDDLE31"); nttCompileKeys.emplace_back("NVRTC_NTT_TAIL31"); }
-    if (fft.NTT_GF61) { nttCompileKeys.emplace_back("NVRTC_NTT_MIDDLE61"); nttCompileKeys.emplace_back("NVRTC_NTT_TAIL61"); }
-    if (mixed) nttCompileKeys.emplace_back("NVRTC_NTT_CARRY");
-    for (const auto& k:nttCompileKeys) add(k.c_str(),0);
-  }
-  if (!pdlSupported) current["PDL"] = current["PDL_EARLY"] = "0";
-#endif
-  add("LOADS", 0); add("STORES", 0);
-  if (fft.shape.fft_type == FFT3161) {
-    add("NTT_WEIGHT_TABLE", 0);
-    add("INPLACE_TILE31", args->value("INPLACE_TILE", 16));
-    add("INPLACE_TILE61", args->value("INPLACE_TILE", 16));
-    add("NTT_TRANSPOSE31", 0); add("NTT_TRANSPOSE61", 0);
-    add("SCALE31_SMALL", 0); add("SCALE31_FOLD", 0);
-    add("SCALE61_SMALL", 0); add("SCALE61_FOLD", 0); add("SCALE61_MUL", 0);
-    add("SCALE61_DOT7", 0); add("SCALE61_BXLOAD", 0); add("BIAS61", 0);
-    add("FIELD_LOAD31", 0); add("FIELD_LOAD61", 0);
-    add("TAIL_TRIGS31", 0); add("MODM31", 0);
-    if (ptx) {
-      add("INPLACE", 1); // Match the NVIDIA runtime default; preserve an explicit starting value.
-    }
-    if (tableShape && ptx) {
-      add("VECTORPAD61", 0); add("VECTOR_EXCHANGE61", 0);
-    }
-    if (tableShape) {
-      for (const char* key : {"PFA_TABLE31", "PFA_TABLE61", "PFA_DEFER61", "PFA_QLOAD", "SCALE31_PFA", "SCALE61_PFA"}) add(key, 0);
-      add("PFA_TABLE_IN", 1); add("PFA_TABLE_OUT", 1);
-    }
-  }
-  // Shared finite-field kernels are also used by FP32/NTT hybrids and
-  // single-field NTTs. Do not give them the mixed-NTT carry table or the
-  // specialized 512:7:512 PFA tables globally. The CUDA hybrid opts in below.
-  if (!mixed) {
-    if (ptx) add("INPLACE", 1);
-    if (fft.NTT_GF31) {
-      add("INPLACE_TILE31", args->value("INPLACE_TILE", 16));
-      add("NTT_TRANSPOSE31", 0);
-      add("SCALE31_SMALL", 0); add("SCALE31_FOLD", 0);
-      add("FIELD_LOAD31", 0); add("TAIL_TRIGS31", 0); add("MODM31", 0);
-    }
-    if (fft.NTT_GF61) {
-      add("INPLACE_TILE61", args->value("INPLACE_TILE", 16));
-      add("NTT_TRANSPOSE61", 0);
-      add("SCALE61_SMALL", 0); add("SCALE61_FOLD", 0); add("SCALE61_MUL", 0);
-      add("SCALE61_BXLOAD", 0); add("BIAS61", 0); add("FIELD_LOAD61", 0);
-    }
-  }
-  vector<string> heightFields;
-  if (fft.NTT_GF31) heightFields.emplace_back("31");
-  if (fft.NTT_GF61) heightFields.emplace_back("61");
-  if (fft.FFT_FP32) heightFields.emplace_back("32");
-  if (fft.FFT_FP64) heightFields.emplace_back("64");
-  for (const string& field : heightFields) {
-    add(("HOIST_H" + field).c_str(), args->value("HOIST_H", 0));
-    add(("SHUFL_BYTES_H" + field).c_str(), args->value("SHUFL_BYTES_H", 8));
-  }
-  if (fft.NTT_GF31) {
-    add("TAIL_MIXED31", 0);
-    add("TAIL_FACTORED_PAIR31", 0);
-#ifdef CUDA_BACKEND
-    if (!args->value("NOREG", 0)) add("REGTS31", -1);
-#endif
-  }
-  if (fft.shape.fft_type == FFT323161) add("CRT_HYBRID_ORDER", 0);
-  if (fft.shape.fft_type == FFT3261 && exponent / fft.size() >= 32) add("CARRY_FOLD3261", 0);
-  const bool radix3 = fft.shape.middle==3 || fft.shape.middle==6;
-  const bool radix9 = fft.shape.middle==9 && fft.NTT_GF61;
-  if (radix3 && fft.NTT_GF31) add("PFA3_FOLD31",0);
-  if ((radix3 || radix9) && fft.NTT_GF61) add("PFA3_FOLD61",0);
-  if (radix9) add("PFA9_FOLD61",0);
-  const bool wavefrontHybrid = fft.shape.width == 512 && fft.shape.height == 512 &&
-      ((fft.shape.fft_type == FFT323161 && fft.shape.middle == 6) || (fft.shape.fft_type == FFT3261 && fft.shape.middle == 9));
-  if (wavefrontHybrid) add("PFA_CARRY_SEED", 0);
-  const bool packedHybrid = fft.isPfa() &&
-      (fft.shape.fft_type == FFT3261 || fft.shape.fft_type == FFT323161);
-  if (packedHybrid) add("HYBRID_WEIGHT_TABLE", 0);
-  const unsigned fieldCount = unsigned(fft.FFT_FP64) + unsigned(fft.FFT_FP32) +
-      unsigned(fft.NTT_GF31) + unsigned(fft.NTT_GF61);
-  const bool twoFields = fieldCount == 2 && !args->value("L2_STRIPING", 0);
-  const bool threeFields = fft.shape.fft_type == FFT323161 && !args->value("L2_STRIPING", 0);
-  if (twoFields || threeFields) add("MULTI_Q", 0);
-  if (threeFields) add("FIELD_QUEUES", 0);
-#ifdef CUDA_BACKEND
-  // Never export these keys through the representative FFT's global config.
-  bool const tuneHybrid7 = hybrid7::eligible(perEntry, ptx, fft.shape);
-  if (tuneHybrid7) hybrid7::initialize(add);
-#endif
-  if (current.empty()) {
-    log("No execution settings to tune for this backend and transform.\n");
-    return {};
-  }
-  auto compatible = [&](map<string, string>& values) {
-    if (tableShape) {
-      if (values["SCALE31_PFA"] != "0" || values["SCALE61_PFA"] != "0")
-        values["PFA_TABLE_IN"] = values["PFA_TABLE_OUT"] = "1";
-      if (values["SCALE31_PFA"] != "0") values["PFA_TABLE31"] = "1";
-      if (values["SCALE61_PFA"] != "0") values["PFA_TABLE61"] = "1";
-    }
-#ifdef CUDA_BACKEND
-    if (values["PDL"] != "0") {
-      // Match clDefines: timing and persistence must use the same coherent
-      // data-load modes when programmatic launches overlap.
-      int loads = stoi(values["LOADS"]);
-      for (int place : {1, 10}) {
-        int const mode = (loads / place) % 10;
-        if (mode < 2 || mode > 4) loads += (4 - mode) * place;
-      }
-      values["LOADS"] = to_string(loads);
-    }
-    if (values["PDL"] != "0" && values["GRAPHS"] != "0" && stoi(values["GRAPH_BATCH"]) > 1)
-      values["PDL_EARLY"] = "0";
+  bool const cuda = true;
 #else
-    (void)values;
+  bool const cuda = false;
 #endif
-  };
-  compatible(current);
-  auto const initial = current;
-  int const screenQuick = min(quick, 3); // >=8000 iterations; production's 1000-iteration check blocks
-  // Local to this FFT/exponent/context. Never reuse a sample for confirmation.
-  bool const reuse = args->value("TUNE_REUSE", 1) != 0;
-  TuneTimingCache timings;
-  Timer timingClock;
-  auto identity = [&](const map<string, string>& values) {
-#ifdef CUDA_BACKEND
-    return tuneTimingIdentity(values, true, fft.shape.middle);
-#else
-    return tuneTimingIdentity(values, false, fft.shape.middle);
-#endif
-  };
-  auto time = [&](const map<string, string>& values, int q, bool fresh = false) {
-    if (Signal::stopRequested()) throw "stop requested";
-    TuneConfig config(values.begin(), values.end());
-    return timings.time(identity(values), q, fresh, reuse,
-      [&] { return timingClock.at(); }, [&] {
-        double cost = timeConfig(exponent, executionShared, fft, config, q, nullptr, fftUses);
-        if (args->verbose) log("Execution tune %s: %.2f us/iter (%s)\n", fft.spec().c_str(), cost, toString(config).c_str());
-        return cost;
-      });
-  };
-  bool passChanged = false;
-  unsigned duplicates = 0;
-  auto search = [&](const char* label, const vector<TuneConfig>& candidates) {
-    unsigned const m0 = timings.measured, r0 = timings.reused;
-    unsigned skipped = 0;
-    vector<map<string, string>> unique;
-    set<map<string, string>> seen{identity(current)};
-    for (auto const& overrides : candidates) {
-      auto candidate = current;
-      for (auto const& [key, value] : overrides) candidate[key] = value;
-      compatible(candidate);
-      if (candidate == current || (reuse && !seen.insert(identity(candidate)).second)) {
-        ++skipped;
-        continue;
-      }
-      unique.push_back(std::move(candidate));
-    }
-    duplicates += skipped;
-    if (reuse && unique.empty()) {
-      log("Execution tune: %s: no distinct active configuration (%u duplicates)\n", label, skipped);
-      return;
-    }
-    log("Execution tune: %s (%u alternatives)\n", label, u32(unique.size()));
-    auto best = current;
-    double bestCost = time(current, screenQuick);
-    for (auto const& candidate : unique) {
-      double const cost = time(candidate, screenQuick);
-      if (isfinite(cost) && cost < bestCost * 0.997) { best = candidate; bestCost = cost; }
-    }
-    TuneConfig changed;
-    for (auto const& [key, value] : best)
-      if (!current.contains(key) || current.at(key) != value) changed.emplace_back(key, value);
-    passChanged |= best != current;
-    current = std::move(best);
-    log("Execution group: %s: %.2f us/iter; %u measured, %u reused, %u duplicates; %s\n",
-        label, bestCost, timings.measured-m0, timings.reused-r0, skipped,
-        changed.empty() ? "unchanged" : toString(changed).c_str());
-  };
-  log("Tuning execution settings supported by this backend; setup is outside the timed interval.\n");
-  for (int pass = 0; pass < 2; ++pass) {
-    passChanged = false;
-    // Queue overlap depends on the shape and cache footprint. The global
-    // config's representative FFT need not choose the best schedule here.
-    // Repeat after the first pass's cache/graph choices, before its final
-    // complete-profile confirmation. Striped layouts retain their own rules.
-    if (twoFields)
-      search("Two-field command queues", {{{"MULTI_Q","0"}}, {{"MULTI_Q","1"}}});
-    if (fft.shape.fft_type == FFT3161 && pass == 0) {
-      search("NTT weight layout (0=calculated, 1=compact, 2=split)", {{{"NTT_WEIGHT_TABLE", "0"}}, {{"NTT_WEIGHT_TABLE", "1"}}, {{"NTT_WEIGHT_TABLE", "2"}}});
-      vector<TuneConfig> layouts;
-      for (int tile31 : {8, 16}) for (int tile61 : {8, 16}) for (int transpose : {0, 1})
-        layouts.push_back({{"INPLACE_TILE31", to_string(tile31)}, {"INPLACE_TILE61", to_string(tile61)},
-                           {"NTT_TRANSPOSE31", to_string(transpose)}, {"NTT_TRANSPOSE61", to_string(transpose)}});
-      search("NTT tiles and transposes", layouts);
-    }
-    if (!mixed && pass == 0) {
-      // These address-layout choices also affect hybrids and single-field
-      // transforms. Keep them in each entry's profile rather than inheriting
-      // the representative mixed NTT's tile forever.
-      for (const string field : {"31", "61"}) {
-        string const tileKey = "INPLACE_TILE" + field;
-        string const transposeKey = "NTT_TRANSPOSE" + field;
-        if (!current.contains(tileKey)) continue;
-        vector<TuneConfig> layouts;
-        vector<int> modes{0};
-        if (fft.shape.middle == 7) modes.push_back(1);
-        if (wavefrontHybrid) {
-          modes.insert(modes.end(), {3, 4});
-          if (fft.shape.fft_type == FFT323161) modes.push_back(5);
-        }
-        for (int tile : {8, 16}) {
-          for (int transpose : modes) {
-            if (transpose >= 3) {
-              const u64 complexBytes = field == "31" ? 8 : 16;
-              const u64 bytes = u64(tile) * tile * fft.shape.middle * complexBytes / (transpose == 3 ? 1 : 2);
-              if (bytes > getLocalMemSize(shared.context->deviceId())) continue;
-            }
-            layouts.push_back({{tileKey, to_string(tile)}, {transposeKey, to_string(transpose)}});
-          }
-        }
-        string const label = "GF" + field + " tiles and transpose";
-        search(label.c_str(), layouts);
-      }
-    }
-    if (tableShape && ptx && pass == 0) {
-      // Only the complete-barrier exchange mode is eligible for automatic use.
-      // Other research modes deliberately omit barriers and are not candidates.
-      search("GF61 vector layout and exchange", {
-        {{"VECTORPAD61", "0"}, {"VECTOR_EXCHANGE61", "0"}},
-        {{"VECTORPAD61", "3"}, {"VECTOR_EXCHANGE61", "14"}}});
-    }
-    if (mixed && pass == 0) {
-      // Joint arithmetic seeds avoid rejecting a useful combination because
-      // a single switch is slower without its matching fold/table settings.
-      // They are candidates, not a GPU-model preset or unconditional default.
-      vector<TuneConfig> arithmetic;
-      for (int small : {0, 3}) for (int fold : (ptx ? vector<int>{0, 1} : vector<int>{0}))
-        arithmetic.push_back({{"SCALE31_SMALL", to_string(small)}, {"SCALE61_SMALL", to_string(small)},
-                              {"SCALE31_FOLD", to_string(fold)}, {"SCALE61_FOLD", to_string(fold)},
-                              {"SCALE61_DOT7", to_string(small != 0)}, {"BIAS61", to_string(small != 0)}});
-      search("scaled integer arithmetic", arithmetic);
-      auto one = [&](const char* key, const vector<int>& choices) {
-        vector<TuneConfig> candidates;
-        for (int n : choices) candidates.push_back({{key, to_string(n)}});
-        search(key, candidates);
-      };
-      one("SCALE31_SMALL", {0, 1, 2, 3}); one("SCALE61_SMALL", {0, 1, 2, 3});
-      one("SCALE31_FOLD", ptx ? vector<int>{0, 1, 2} : vector<int>{0});
-      one("SCALE61_FOLD", ptx ? vector<int>{0, 1, 2} : vector<int>{0});
-      one("SCALE61_MUL", {0, 1}); // mode 2 is explicitly invalid for full-range products
-      one("SCALE61_DOT7", {0, 1}); one("BIAS61", {0, 1});
-      one("SCALE61_BXLOAD", {0, 1, 2});
-      one("TAIL_TRIGS31", {0, 1}); one("MODM31", {0, 1, 2, 3});
-      if (tableShape) {
-        vector<TuneConfig> tables;
-        for (int a : {0, 1, 3}) for (int b : {0, 1, 2, 3})
-          tables.push_back({{"PFA_TABLE31", to_string(a)}, {"PFA_TABLE61", to_string(b)},
-                            {"SCALE31_PFA", "0"}, {"SCALE61_PFA", "0"},
-                            {"PFA_TABLE_IN", "1"}, {"PFA_TABLE_OUT", "1"}});
-        search("PFA coefficient tables", tables);
-        one("SCALE31_PFA", {0, 1, 2, 3}); one("SCALE61_PFA", {0, 1, 2, 3});
-        one("PFA_DEFER61", {0, 1});
-        // Small individual gains can fall below the screen's acceptance margin
-        // while their combination wins. Retain a joint full-table comparison.
-        vector<TuneConfig> pfaCombined;
-        for (int scale31 : {0, 3}) for (int defer61 : {0, 1})
-          pfaCombined.push_back({{"PFA_TABLE31", "1"}, {"PFA_TABLE61", "1"},
-            {"PFA_TABLE_IN", "1"}, {"PFA_TABLE_OUT", "1"},
-            {"SCALE31_PFA", to_string(scale31)}, {"SCALE61_PFA", "0"},
-            {"PFA_DEFER61", to_string(defer61)}});
-        search("PFA prescaling and coefficient scheduling", pfaCombined);
-        if (current["PFA_TABLE61"] == "3") one("PFA_QLOAD", {0, 1, 2});
-      }
-    }
-    if (!mixed && pass == 0) {
-      auto one = [&](const char* key, const vector<int>& choices) {
-        vector<TuneConfig> candidates;
-        for (int n : choices) candidates.push_back({{key, to_string(n)}});
-        search(key, candidates);
-      };
-      // A prescaling choice can lose without its matching arithmetic fold.
-      // Include a small joint grid for each present field, as for mixed NTTs.
-      for (const char* field : {"31", "61"}) {
-        string const smallKey = "SCALE" + string(field) + "_SMALL";
-        string const foldKey = "SCALE" + string(field) + "_FOLD";
-        if (!current.contains(smallKey)) continue;
-        vector<TuneConfig> paired;
-        for (int small : {0, 3}) for (int fold : (ptx ? vector<int>{0, 1} : vector<int>{0})) {
-          for (int bias = 0; bias <= (string(field) == "61" ? 1 : 0); ++bias) {
-            TuneConfig option{{smallKey, to_string(small)}, {foldKey, to_string(fold)}};
-            if (string(field) == "61") option.emplace_back("BIAS61", to_string(bias));
-            paired.push_back(std::move(option));
-          }
-        }
-        string const label = "paired scaling and fold for field " + string(field);
-        search(label.c_str(), paired);
-      }
-      if (fft.NTT_GF31) {
-        one("SCALE31_SMALL", {0, 1, 2, 3});
-        one("SCALE31_FOLD", ptx ? vector<int>{0, 1, 2} : vector<int>{0});
-        one("TAIL_TRIGS31", {0, 1}); one("MODM31", {0, 1, 2, 3});
-      }
-      if (fft.NTT_GF61) {
-        one("SCALE61_SMALL", {0, 1, 2, 3});
-        one("SCALE61_FOLD", ptx ? vector<int>{0, 1, 2} : vector<int>{0});
-        one("SCALE61_MUL", {0, 1}); one("BIAS61", {0, 1});
-        one("SCALE61_BXLOAD", {0, 1, 2});
-      }
-    }
-    if (ptx) {
-      // Pitch and dot-product folding interact: neither single switch needs
-      // to win on its own. Compare their combinations and repeat after the
-      // first pass has selected graph/PDL/cache settings. Current INPLACE=0,
-      // if supplied, remains eligible as the measured starting configuration.
-      vector<TuneConfig> pitchAndFold;
-      for (int inplace : {1, 2}) {
-        if (tableShape) {
-          for (int dot7 : {0, 1})
-            pitchAndFold.push_back({{"INPLACE", to_string(inplace)}, {"SCALE61_DOT7", to_string(dot7)}});
-        } else {
-          pitchAndFold.push_back({{"INPLACE", to_string(inplace)}});
-        }
-      }
-      search(tableShape ? "in-place pitch and seven-point fold" : "in-place pitch", pitchAndFold);
-    }
-    if (ptx) {
-      // Field load modes are independent of the older packed LOADS search.
-      // Retest after graph/PDL selection as these choices interact.
-      for (const char* key : {"FIELD_LOAD31", "FIELD_LOAD61"}) {
-        if (!current.contains(key)) continue;
-        vector<TuneConfig> candidates;
-        for (int n : {0, 2, 3, 4}) candidates.push_back({{key, to_string(n)}});
-        search(key, candidates);
-      }
-    }
-#ifdef CUDA_BACKEND
-    vector<TuneConfig> batches{{{"GRAPHS", "0"}, {"GRAPH_BATCH", "1"}, {"GRAPH_TAIL", "0"}}};
-    for (int batch : {1, 4, 16, 64, 128, 199, 256}) for (int tail : {0, 1}) {
-      if (batch == 1 && tail) continue;
-      batches.push_back({{"GRAPHS", "1"}, {"GRAPH_BATCH", to_string(batch)}, {"GRAPH_TAIL", to_string(tail)}});
-    }
-    search("graph batch and remainder handling", batches);
-    vector<TuneConfig> pdl{{{"PDL", "0"}, {"PDL_EARLY", "0"}}};
-    if (pdlSupported) {
-      pdl.push_back({{"PDL", "1"}, {"PDL_EARLY", "0"}});
-      // Early notification is only eligible without repeated child graphs.
-      pdl.push_back({{"PDL", "1"}, {"PDL_EARLY", "1"}, {"GRAPH_BATCH", "1"}, {"GRAPH_TAIL", "0"}});
-    }
-    search("programmatic dependent launch", pdl);
-    if (mixed && pdlSupported && current["PDL"] != "0" &&
-        current["GRAPHS"] != "0" && stoi(current["GRAPH_BATCH"]) > 1) {
-      vector<TuneConfig> priorities, orders;
-      for (int priority : {0, 1, 2, 3, 4, 5})
-        priorities.push_back({{"GRAPH_PRIORITY", to_string(priority)}});
-      search("graph kernel priorities", priorities);
-      for (int order : {0, 1, 2, 3}) orders.push_back({{"GRAPH_ORDER", to_string(order)}});
-      search("graph node creation order", orders);
-    }
-    vector<TuneConfig> cache;
-    for (int mask = 0; mask < 8; ++mask)
-      cache.push_back({{"L2PERSIST", to_string(mask)}, {"L2PERSISTPCT", "100"}});
-    search("persisting L2 buffers", cache);
-    if (current["L2PERSIST"] != "0") {
-      vector<TuneConfig> limits;
-      for (int pct : {25, 50, 75, 100}) limits.push_back({{"L2PERSISTPCT", to_string(pct)}});
-      search("persisting L2 reservation", limits);
-    }
-#else
-    break; // OpenCL has no CUDA graph, PDL or persisting-cache controls.
-#endif
-    if (reuse && !passChanged) {
-      log("Execution pass unchanged; skipping the repeated coordinate pass.\n");
-      break;
-    }
-  }
-  if (fft.NTT_GF31) {
-    // Test the mixed square after selecting the transform and its execution settings.
-    vector<TuneConfig> squares;
-    for (int mode : {0, 1, 2, 3}) squares.push_back({{"TAIL_MIXED31", to_string(mode)}});
-    search("GF31 tail square with an addend", squares);
-    vector<TuneConfig> products;
-    for (int mode : {0, 1, 2, 3}) {
-      TuneConfig choice{{"TAIL_FACTORED_PAIR31", to_string(mode)}};
-      products.push_back(choice);
-#ifdef CUDA_BACKEND
-      // Different arithmetic has a different natural register allocation.
-      // Do not test every choice under the previous arithmetic's register cap.
-      if (current.contains("REGTS31")) for (int cap : {-1, 6}) {
-        auto coupled = choice;
-        coupled.emplace_back("REGTS31", to_string(cap));
-        products.push_back(std::move(coupled));
-      }
-#endif
-    }
-    search("GF31 shared correction and register allocation", products);
-  }
-  // A changed carry expression may lose under the old expression's cap.
-  // Include the compiler's native allocation as a joint candidate. The
-  // device-derived register search below refines an accepted profile.
-  auto carryChoices = [&](const char* modeKey, const char* regKey, int modes) {
-    vector<TuneConfig> choices;
-    bool const native = canTuneRegs() && !args->value("NOREG", 0);
-    for (int mode = 0; mode < modes; ++mode) {
-      TuneConfig choice{{modeKey, to_string(mode)}};
-      choices.push_back(choice);
-      if (native) {
-        choice.emplace_back(regKey, "-1");
-        choices.push_back(std::move(choice));
-      }
-    }
-    return choices;
-  };
-  if (fft.shape.fft_type == FFT323161) {
-    search("Three-field CRT reconstruction order",
-           carryChoices("CRT_HYBRID_ORDER", "REGCF323161", 3));
-  }
-  if (fft.shape.fft_type == FFT3261 && exponent / fft.size() >= 32) {
-    search("Two-field coefficient and incoming carry",
-           carryChoices("CARRY_FOLD3261", "REGCF3261", 2));
-  }
-  // Each field can prefer a different LDS transpose width and twiddle lifetime.
-  // Persist these choices in this FFT's entry, using full iteration timing.
-  for (const string& field : heightFields) {
-    vector<TuneConfig> layouts;
-    int const maxHoist = variant_H(fft.variant) == 2 ? 3 : 2;
-    for (int hoist = 0; hoist <= maxHoist; ++hoist) for (int bytes : {4, 8, 16})
-      layouts.push_back({{"HOIST_H" + field, to_string(hoist)},
-                         {"SHUFL_BYTES_H" + field, to_string(bytes)}});
-    string const label = "height transform for field " + field;
-    search(label.c_str(), layouts);
-  }
-#ifdef CUDA_BACKEND
-  for (const auto& key:nttCompileKeys) {
-    vector<TuneConfig> options;
-    for (int mode : {0,1,2}) options.push_back({{key,to_string(mode)}});
-    search(key.c_str(),options);
-  }
-#endif
-  if (radix3 && fft.NTT_GF31) {
-    search("GF31 radix-three product", {{{"PFA3_FOLD31","0"}}, {{"PFA3_FOLD31","1"}}, {{"PFA3_FOLD31","2"}}});
-  }
-  if ((radix3 || radix9) && fft.NTT_GF61) {
-    vector<TuneConfig> choices;
-    for (int cube : {0,1,2}) {
-      for (int ninth=0; ninth<=(radix9 ? 1 : 0); ++ninth) {
-        TuneConfig item={{"PFA3_FOLD61",to_string(cube)}};
-        if (radix9) item.emplace_back("PFA9_FOLD61",to_string(ninth));
-        choices.push_back(item);
-      }
-    }
-    search("GF61 radix-three and radix-nine products", choices);
-  }
-  if (wavefrontHybrid) search("PFA initial carry weights", {{{"PFA_CARRY_SEED","0"}}, {{"PFA_CARRY_SEED","1"}}, {{"PFA_CARRY_SEED","2"}}});
-  // Packed layouts change which shifts remain live over the carry wait.
-  // Compare each under the retained cap and the compiler's native allocation;
-  // the device-derived register pass below refines an accepted profile.
-  if (packedHybrid) search("Hybrid packed weight layout and carry registers (0=seed/calculated, 1=kept, 2=reload, 3=split)",
-      carryChoices("HYBRID_WEIGHT_TABLE",
-                   fft.shape.fft_type == FFT323161 ? "REGCF323161" : "REGCF3261", 4));
-  if (threeFields) {
-    vector<TuneConfig> layouts;
-    for (int layout = 0; layout <= 4; ++layout) {
-      layouts.push_back({{"MULTI_Q","1"}, {"FIELD_QUEUES",to_string(layout)}});
-    }
-    search("Three-field command queues", layouts);
-  }
-  // Earlier global memory choices predate the selected arithmetic, layout,
-  // field queues and register limits. Revisit their small existing option
-  // sets in this final profile; compatibility() still enforces PDL coherence.
-#ifdef CUDA_BACKEND
-  search("L1/shared-memory preference in final profile",
-         {{{"L1CUDA","0"}}, {{"L1CUDA","1"}}, {{"L1CUDA","2"}}, {{"L1CUDA","3"}}});
-#endif
-  auto memoryDigit = [&](const char* key, int place, const vector<int>& modes) {
-    vector<TuneConfig> choices;
-    int const value = stoi(current.at(key));
-    int const without = value - ((value / place) % 10) * place;
-    for (int mode : modes) choices.push_back({{key, to_string(without + mode * place)}});
-    string const label = string(key) + " digit " + to_string(place) + " in final profile";
-    search(label.c_str(), choices);
-  };
-  memoryDigit("LOADS", 1, ptx ? vector<int>{0,1,2,3,4} : vector<int>{0,1});
-  memoryDigit("STORES", 1, ptx ? vector<int>{0,1,2,3} : vector<int>{0,1});
-  // The old global search tests only 0/0, 1/1 and 4/2. These are independent
-  // coherent helpers: include all supported pairs, such as last-use/default.
-  {
-    vector<TuneConfig> shuttle;
-    int const loads = stoi(current.at("LOADS")), stores = stoi(current.at("STORES"));
-    int const loadBase = loads - ((loads / 10) % 10) * 10;
-    int const storeBase = stores - ((stores / 10) % 10) * 10;
-    for (int read : (ptx ? vector<int>{0,1,2,3,4} : vector<int>{0,1}))
-      for (int write : (ptx ? vector<int>{0,1,2,3} : vector<int>{0,1}))
-        shuttle.push_back({{"LOADS",to_string(loadBase + 10 * read)},
-                           {"STORES",to_string(storeBase + 10 * write)}});
-    search("independent carry-shuttle load/store policies", shuttle);
-  }
-  // Trig data are immutable; their read-only cache option does not apply to
-  // the mutable FFT or carry data above.
-  memoryDigit("LOADS", 100, ptx ? vector<int>{0,5} : vector<int>{0});
-  memoryDigit("LOADS", 1000, ptx ? vector<int>{0,1,2,3,4,5} : vector<int>{0,1});
-  memoryDigit("LOADS", 10000, ptx ? vector<int>{0,1,2,3,4,5} : vector<int>{0,1});
-#ifdef CUDA_BACKEND
-  if (tuneHybrid7) hybrid7::refine(*args, current, tkOption, search);
-#endif
-  // A short screen can pick clock drift. Recheck both configurations over 20k
-  // iterations per sample, and do not save an unverified or slower candidate.
-  double const a1 = time(initial, 1, true);
-  double const b1 = time(current, 1, true);
-  double const b2 = time(current, 1, true);
-  double const a2 = time(initial, 1, true);
-  double const a = (a1 + a2) / 2, b = (b1 + b2) / 2;
-  bool const accept = isfinite(b) && (!isfinite(a) || b < a * 0.997);
-  log("Execution tune confirmation: start %.2f, candidate %.2f us/iter; %s\n",
-      a, b, accept ? "keeping candidate" : "keeping starting settings");
-  if (!accept) current = initial;
-  if (!isfinite(accept ? b : a)) throw "no verified execution configuration";
-  TuneConfig result(current.begin(), current.end());
-  log("Execution search total: %u measured, %u reused, %u duplicates.\n", timings.measured, timings.reused, duplicates);
-  if (args->verbose) log("Selected execution settings: %s\n", toString(result).c_str());
-  return result;
-}
-
-// Graph/cache/layout choices depend on transform size as well as the device.
-// Store them on each tune.txt entry: withFftUses applies these to both host
-// execution and kernel defines, above config.txt but below command-line -use.
-// Keep global and per-shape config.txt settings unchanged in this final pass.
-TuneEntry Tune::refineExecutionEntry(TuneEntry e, int quick) {
-  Args executionArgs{*shared.args};
-  executionArgs.profile = false;
-  GpuCommon executionShared = shared;
-  executionShared.args = &executionArgs;
-  auto const selectedUses = tuneExecution(e.fft, quick, e.uses, true);
-  if (!selectedUses.empty()) {
-    map<string, string> uses(e.uses.begin(), e.uses.end());
-    for (auto const& [key, value] : selectedUses) uses[key] = value;
-    vector<KeyVal> const merged(uses.begin(), uses.end());
-    // Measure the actual persisted combination, including its register
-    // limits. A failed candidate must not replace the usable old entry.
-    double const cost = timeConfig(primes.prevPrime(e.fft.maxExp()), executionShared, e.fft,
-                                   {}, 1, nullptr, merged);
-    if (std::isfinite(cost)) {
-      map<string, string> const previous(e.uses.begin(), e.uses.end());
-      e.uses = merged;
-      e.cost = cost;
-      // The preceding register pass measured the old arithmetic, layouts
-      // and queue settings. Their compiled resources may have changed.
-      // Start a fresh device-derived register search for this profile;
-      // negative WMUL/TAIL_KERNELS results from other profiles are stale.
-      Args const profileArgs = shared.args->withFftUses(e.fft.spec(), merged, false);
-      if (previous != uses && canTuneRegs() && !profileArgs.value("NOREG", 0)) {
-        log("Retuning registers after execution settings changed: %s\n", e.fft.spec().c_str());
-        wmul1Results.clear();
-        tailAltResults.clear();
-        TuneEntry const candidate = regTuneEntry(e, quick, regLimits(shared.context->deviceId()));
-        wmul1Results.clear();
-        tailAltResults.clear();
-        map<string, string> const refined(candidate.uses.begin(), candidate.uses.end());
-        if (refined != uses) {
-          // regTuneEntry can replace the existing caps with native values.
-          // Compare its actual persisted profile against the verified one
-          // above, not just against its own compiler-default baseline.
-          // Profiling is disabled so graph batching and queue overlap run.
-          auto measure = [&](const TuneEntry& entry) {
-            return timeConfig(primes.prevPrime(entry.fft.maxExp()), executionShared,
-                              entry.fft, {}, 1, nullptr, entry.uses);
-          };
-          double const a1 = measure(e), b1 = measure(candidate);
-          double const b2 = measure(candidate), a2 = measure(e);
-          double const a = (a1 + a2) / 2, b = (b1 + b2) / 2;
-          bool const keep = std::isfinite(b) &&
-              (!std::isfinite(a) || (b1 < a1 && b2 < a2 && b < a * 0.999));
-          log("Execution/register confirmation: previous %.3f, candidate %.3f us/iter; %s\n",
-              a, b, keep ? "keeping retuned registers" : "keeping previous registers");
-          if (keep) { e = candidate; e.cost = b; }
-          else if (std::isfinite(a)) { e.cost = a; }
-        } else {
-          log("Execution/register search retained the same settings\n");
-        }
-      }
-      log("Saved execution profile %s: %.3f us/iter (%u settings; see tune.txt/tune-candidates.txt)\n",
-          e.fft.spec().c_str(), e.cost, u32(e.uses.size()));
-      if (shared.args->verbose) log("Saved settings: %s\n", toString(e.uses).c_str());
-    } else {
-      log("Execution profile %s failed persistence verification; keeping its previous settings\n",
-          e.fft.spec().c_str());
-    }
-  }
-  return e;
-}
-
-#ifdef CUDA_BACKEND
-// Whole profiles preserve the dependencies between the execution graph,
-// tile sizes, field-specific twiddles and launch bounds. Only try them on
-// the variants they were built for. All timings come from the local GPU.
-static bool waveProfileDevice(const GpuCommon& s) {
-  return getNvidiaComputeCapability(s.context->deviceId()) == 1200 &&
-      !s.args->value("NO_ASM",0) && s.args->value("TUNE_PRESETS",1) != 0;
-}
-static bool waveProfileShape(const FFTShape& f) {
-  return f.width == 512 && f.height == 512 &&
-      ((f.fft_type == FFT3261 && f.middle == 9) ||
-       (f.fft_type == FFT3161 && f.middle == 8) ||
-       (f.fft_type == FFT323161 && (f.middle == 6 || f.middle == 7)));
-}
-
-static bool waveProfile(GpuCommon s, u64 exponent, TuneEntry& e, bool small = false) {
-  if (!waveProfileDevice(s) || !waveProfileShape(e.fft.shape)) return false;
-  const string spec = e.fft.spec();
-  if (!spec.ends_with(":202")) return false;
-  Args local{*s.args};
-  local.profile=false;
-  s.args=&local;
-  using Settings = map<string,string>;
-  struct Option {
-    string name;
-    vector<KeyVal> values;
-    vector<double> times;
-    double median = numeric_limits<double>::infinity();
-  };
-  vector<Option> options;
-  set<Settings> seen;
-  auto offer = [&](string name, Settings m) {
-    // Preserve command-line precedence on reload too. Avoid timing a
-    // conflicting preset with a subset of its interdependent keys.
-    for (const auto& [k,v] : m)
-      if (local.isCommandLineUse(k) && local.flags.at(k)!=v) return;
-    if (seen.insert(m).second)
-      options.push_back({name, vector<KeyVal>(m.begin(),m.end()), {}});
-  };
-  Settings core;
-  auto add = [&](string name, const char* csv) {
-    auto entries=Args::splitUses(csv);
-    core=Settings(entries.begin(),entries.end());
-    offer(name,core);
-  };
-  auto amend = [&](string name,const char* csv) {
-    auto m=core;
-    for(const auto& [k,v]: Args::splitUses(csv)) m[k]=v;
-    offer(name,m);
-  };
-  Settings current(e.uses.begin(), e.uses.end());
-  for(auto it=current.begin(); it!=current.end();) {
-    if (local.isCommandLineUse(it->first) || it->first=="QR25" || it->first.starts_with("Q25_"))
-      it=current.erase(it);
-    else ++it;
-  }
-  offer("current",current);
-  if (small) {
-    // The full-range profile stays valid up to the transform's ordinary limit.
-    // Save only the differences for low exponents, under an independent prefix.
-    auto lowRange = [&](string name, const char* csv) {
-      Settings merged=current;
-      for (const auto& [k,v] : Args::splitUses(csv)) {
-        if (local.isCommandLineUse(k) && local.flags.at(k)!=v) return;
-        if (auto it = current.find(k); it == current.end() || it->second != v)
-          merged[k=="QR25" ? k : "Q25_"+k] = v;
-      }
-      offer(name, merged);
-    };
-    lowRange("compact-25",
-        "AXIS_WEIGHT=5,BIAS61=0,CF_IN=3,CF_OUT=0,CRT_HYBRID_ORDER=1,DIF61=5,EVEN31=19,FASTFP=5,"
-        "FIELD_LOAD31=0,FIELD_LOAD61=2,FIELD_QUEUES=0,FUSE_WEIGHT_BUTTERFLY=1,GF31_CENTER=3,GF31_FSHR=1,"
-        "GF31_IMAD=1,GF31_SQUARE=7,GRAPHS=1,GRAPH_BATCH=199,GRAPH_ORDER=0,GRAPH_PRIORITY=12,GRAPH_TAIL=0,"
-        "H7_CARRY=3,H7_CRT=1,H7_LINK=3,H7_LO=3,H7_LT=3,H7_SHARED=1,HOIST_H=0,HOIST_H31=0,HOIST_H32=0,"
-        "HOIST_H61=0,HYBRID_WEIGHT_TABLE=3,INPLACE=1,INPLACE_TILE=16,INPLACE_TILE31=16,INPLACE_TILE61=16,"
-        "L1CUDA=3,L2BASE=3,L2PERSIST=1,L2PERSISTPCT=60,L2RATIO=100,LAYOUT32=8,LAYOUT61=8,LOADS=41542,"
-        "MODM31=2,MULTI_Q=1,NOREG=0,NTT_TRANSPOSE31=0,NTT_TRANSPOSE61=0,NTT_WEIGHT_TABLE=1,NVRTC_NTT_MIDDLE31=0,"
-        "NVRTC_NTT_MIDDLE61=0,NVRTC_NTT_TAIL31=0,NVRTC_NTT_TAIL61=0,PAIR61=0,PDL=0,PDL_EARLY=0,"
-        "PFA3_FOLD31=2,PFA3_FOLD61=2,PFA_CARRY_SEED=2,PFA_LINEAR=1,PFA_SLAB=2,PFA_TABLE61=1,QR25=1,"
-        "QROT61=19,REGCF323161=168,REGMI31=-1,REGMI32=59,REGMI61=80,REGMO31=-1,REGMO32=5,REGMO61=80,"
-        "REGTS31=-1,REGTS32=74,REGTS61=168,SCALE31_FOLD=1,SCALE31_SMALL=3,SCALE61_BXLOAD=2,SCALE61_FOLD=2,"
-        "SCALE61_MUL=0,SCALE61_SMALL=3,SHUFL_BYTES_H=8,SHUFL_BYTES_H31=8,SHUFL_BYTES_H32=8,SHUFL_BYTES_H61=16,"
-        "SHUFL_BYTES_W=16,SIX31=9,SIX61=6,STORES=0,TABMUL_CHAIN32=1,TAIL_FACTORED_PAIR31=1,TAIL_KERNELS=2,"
-        "TAIL_MIXED31=1,TAIL_TRIGS31=1,TAIL_TRIGS32=1,TAIL_TRIGS61=0,TW_RAW31=5,UINT_MUL61=0,WEAVE32=10,"
-        "WEAVE61=10,WIDE_MID=6,WMUL=2,ZEROHACK_H=0");
-    lowRange("compact-25-limbs",
-        "AXIS_WEIGHT=5,BIAS61=0,CF_IN=3,CF_OUT=0,CRT_HYBRID_ORDER=1,DIF61=5,EVEN31=19,FASTFP=5,"
-        "FIELD_LOAD31=0,FIELD_LOAD61=2,FIELD_QUEUES=0,FUSE_WEIGHT_BUTTERFLY=1,GF31_CENTER=3,GF31_FSHR=1,"
-        "GF31_IMAD=1,GF31_SQUARE=7,GRAPHS=1,GRAPH_BATCH=199,GRAPH_ORDER=0,GRAPH_PRIORITY=12,GRAPH_TAIL=0,"
-        "H7_CARRY=3,H7_CRT=1,H7_LINK=3,H7_LO=3,H7_LT=3,H7_SHARED=1,HOIST_H=0,HOIST_H31=0,HOIST_H32=0,"
-        "HOIST_H61=0,HYBRID_WEIGHT_TABLE=3,INPLACE=1,INPLACE_TILE=16,INPLACE_TILE31=16,INPLACE_TILE61=16,"
-        "L1CUDA=3,L2BASE=3,L2PERSIST=1,L2PERSISTPCT=60,L2RATIO=100,LAYOUT32=8,LAYOUT61=8,LOADS=41542,"
-        "MODM31=2,MULTI_Q=1,NOREG=0,NTT_TRANSPOSE31=0,NTT_TRANSPOSE61=0,NTT_WEIGHT_TABLE=1,NVRTC_NTT_MIDDLE31=0,"
-        "NVRTC_NTT_MIDDLE61=0,NVRTC_NTT_TAIL31=0,NVRTC_NTT_TAIL61=0,PAIR61=0,PDL=0,PDL_EARLY=0,"
-        "PFA3_FOLD31=2,PFA3_FOLD61=2,PFA_CARRY_SEED=2,PFA_LINEAR=1,PFA_SLAB=2,PFA_TABLE61=1,QR25=1,"
-        "QROT61=19,REGCF323161=168,REGMI31=-1,REGMI32=59,REGMI61=80,REGMO31=-1,REGMO32=5,REGMO61=80,"
-        "REGTS31=-1,REGTS32=74,REGTS61=168,SCALE31_FOLD=1,SCALE31_SMALL=3,SCALE61_BXLOAD=2,SCALE61_FOLD=2,"
-        "SCALE61_MUL=0,SCALE61_SMALL=3,SHUFL_BYTES_H=8,SHUFL_BYTES_H31=8,SHUFL_BYTES_H32=8,SHUFL_BYTES_H61=16,"
-        "SHUFL_BYTES_W=16,SIX31=9,SIX61=7,STORES=0,TABMUL_CHAIN32=1,TAIL_FACTORED_PAIR31=1,TAIL_KERNELS=2,"
-        "TAIL_MIXED31=1,TAIL_TRIGS31=1,TAIL_TRIGS32=1,TAIL_TRIGS61=0,TW_RAW31=5,UINT_MUL61=16,"
-        "WEAVE32=10,WEAVE61=10,WIDE_MID=6,WMUL=2,ZEROHACK_H=0");
+  bool const minimal = level == "minimal";
+  // The option timings, as Tune::tune times them:  2 to choose FP64 or NTT, then each setting's values
+  u32 nOptions = 0;
+  if (minimal) {
+    nOptions = 2 + 2 + 2 + (notInplace ? 2 : 0) + (cuda ? 2 : 0) + (ntt ? 8 : 0) + 3;
   } else {
-  if (spec == "2:512:9:512:202") {
-    add("native",
-        "BIAS61=0,CARRY_FOLD3261=1,CRT_HYBRID_ORDER=1,FIELD_LOAD31=0,FIELD_LOAD61=2,GRAPHS=1,"
-        "GRAPH_BATCH=16,GRAPH_ORDER=0,GRAPH_PRIORITY=0,GRAPH_TAIL=0,HOIST_H31=0,HOIST_H32=0,"
-        "HOIST_H61=0,HYBRID_WEIGHT_TABLE=2,INPLACE=1,INPLACE_TILE31=16,INPLACE_TILE61=8,"
-        "L1CUDA=3,L2PERSIST=1,L2PERSISTPCT=100,LOADS=51501,MODM31=1,MULTI_Q=1,NOREG=0,NTT_TRANSPOSE31=0,"
-        "NTT_TRANSPOSE61=3,NTT_WEIGHT_TABLE=0,NVRTC_NTT_MIDDLE61=0,NVRTC_NTT_TAIL61=0,PDL=0,"
-        "PDL_EARLY=0,PFA3_FOLD61=1,PFA9_FOLD61=0,PFA_CARRY_SEED=0,REGCF3261=4,REGMI32=5,"
-        "REGMI61=116,REGMO32=6,REGMO61=8,REGTS32=50,REGTS61=122,SCALE31_FOLD=1,SCALE31_SMALL=3,"
-        "SCALE61_BXLOAD=2,SCALE61_DOT7=1,SCALE61_FOLD=1,SCALE61_MUL=0,SCALE61_SMALL=3,SHUFL_BYTES_H31=8,"
-        "SHUFL_BYTES_H32=8,SHUFL_BYTES_H61=8,SHUFL_BYTES_W=16,STORES=20,TABMUL_CHAIN32=1,"
-        "TAIL_FACTORED_PAIR31=0,TAIL_MIXED31=1,TAIL_TRIGS31=1");
-    add("paired-61",
-        "BIAS61=0,CARRY_FOLD3261=0,CRT_HYBRID_ORDER=1,FIELD_LOAD31=0,FIELD_LOAD61=2,GRAPHS=1,"
-        "GRAPH_BATCH=199,GRAPH_ORDER=0,GRAPH_PRIORITY=0,GRAPH_TAIL=0,H7_X61=1,HOIST_H31=0,"
-        "HOIST_H32=0,HOIST_H61=0,HYBRID_WEIGHT_TABLE=2,INPLACE=1,INPLACE_TILE31=16,INPLACE_TILE61=8,"
-        "L1CUDA=3,L2PERSIST=1,L2PERSISTPCT=100,LOADS=51501,MODM31=1,MULTI_Q=1,NOREG=0,NTT_TRANSPOSE31=0,"
-        "NTT_TRANSPOSE61=4,NTT_WEIGHT_TABLE=0,NVRTC_NTT_MIDDLE61=0,NVRTC_NTT_TAIL61=0,PAIR61=1,"
-        "PDL=0,PDL_EARLY=0,PFA3_FOLD61=1,PFA9_FOLD61=0,PFA_CARRY_SEED=0,REGCF3261=4,REGMI32=5,"
-        "REGMI61=116,REGMO32=6,REGMO61=8,REGTS32=50,REGTS61=122,SCALE31_FOLD=1,SCALE31_SMALL=3,"
-        "SCALE61_BXLOAD=2,SCALE61_DOT7=1,SCALE61_FOLD=1,SCALE61_MUL=0,SCALE61_SMALL=3,SHUFL_BYTES_H31=8,"
-        "SHUFL_BYTES_H32=8,SHUFL_BYTES_H61=8,SHUFL_BYTES_W=16,STORES=20,TABMUL_CHAIN32=1,"
-        "TAIL_FACTORED_PAIR31=0,TAIL_MIXED31=1,TAIL_TRIGS31=1");
+    nOptions = 2 + (hints ? 26 : 11) + (notInplace ? 4 + 9 + 9 + 5 + 2 + 2 : 0) + (cuda ? 0 : 2) + (fp64 ? 5 : 0)
+             + (ntt ? 2 + 3 + 2 + 2 + 2 + 4 + 4 : 0) + 4 + 4 + 4 + 3 + (cuda ? 3 + 7 + (getNvidiaComputeCapability(id) >= 900 ? 2 : 0) : 0) + 6;
   }
-  if (spec == "1:512:8:512:202") {
-    add("native",
-        "BIAS61=1,CRT_HYBRID_ORDER=1,FIELD_LOAD31=3,FIELD_LOAD61=2,GRAPHS=1,GRAPH_BATCH=16,"
-        "GRAPH_ORDER=0,GRAPH_PRIORITY=0,GRAPH_TAIL=0,HOIST_H31=0,HOIST_H32=0,HOIST_H61=0,"
-        "INPLACE=1,INPLACE_TILE31=16,INPLACE_TILE61=8,L1CUDA=3,L2PERSIST=1,L2PERSISTPCT=100,"
-        "LOADS=50504,MODM31=2,MULTI_Q=1,NOREG=0,NTT_TRANSPOSE31=0,NTT_TRANSPOSE61=0,NTT_WEIGHT_TABLE=1,"
-        "NVRTC_NTT_CARRY=0,NVRTC_NTT_MIDDLE31=0,NVRTC_NTT_MIDDLE61=0,NVRTC_NTT_TAIL31=0,"
-        "NVRTC_NTT_TAIL61=0,PDL=0,PDL_EARLY=0,REGCF3161=3,REGMI31=48,REGMI61=3,REGMO31=4,"
-        "REGMO61=3,REGTS31=88,REGTS61=4,SCALE31_FOLD=1,SCALE31_SMALL=3,SCALE61_BXLOAD=2,"
-        "SCALE61_DOT7=1,SCALE61_FOLD=2,SCALE61_MUL=0,SCALE61_SMALL=3,SHUFL_BYTES_H31=8,SHUFL_BYTES_H32=4,"
-        "SHUFL_BYTES_H61=16,SHUFL_BYTES_W=16,STORES=3,TABMUL_CHAIN32=1,TAIL_FACTORED_PAIR31=0,"
-        "TAIL_MIXED31=3,TAIL_TRIGS31=0");
-    add("paired-31",
-        "BIAS61=1,CRT_HYBRID_ORDER=1,FIELD_LOAD31=3,FIELD_LOAD61=2,GRAPHS=1,GRAPH_BATCH=16,"
-        "GRAPH_ORDER=0,GRAPH_PRIORITY=0,GRAPH_TAIL=0,H7_X61=1,HOIST_H31=0,HOIST_H32=0,HOIST_H61=0,"
-        "INPLACE=1,INPLACE_TILE31=16,INPLACE_TILE61=8,L1CUDA=3,L2PERSIST=1,L2PERSISTPCT=100,"
-        "LOADS=50504,MODM31=2,MULTI_Q=1,NOREG=0,NTT_TRANSPOSE31=3,NTT_TRANSPOSE61=4,NTT_WEIGHT_TABLE=1,"
-        "NVRTC_NTT_CARRY=0,NVRTC_NTT_MIDDLE31=0,NVRTC_NTT_MIDDLE61=0,NVRTC_NTT_TAIL31=0,"
-        "NVRTC_NTT_TAIL61=0,PDL=0,PDL_EARLY=0,REGCF3161=3,REGMI31=48,REGMI61=3,REGMO31=4,"
-        "REGMO61=3,REGTS31=88,REGTS61=4,SCALE31_FOLD=1,SCALE31_SMALL=3,SCALE61_BXLOAD=2,"
-        "SCALE61_DOT7=1,SCALE61_FOLD=2,SCALE61_MUL=0,SCALE61_SMALL=3,SHUFL_BYTES_H31=8,SHUFL_BYTES_H32=4,"
-        "SHUFL_BYTES_H61=16,SHUFL_BYTES_W=16,STORES=3,TABMUL_CHAIN32=1,TAIL_FACTORED_PAIR31=1,"
-        "TAIL_MIXED31=3,TAIL_TRIGS31=0");
-  }
-  if (spec == "4:512:7:512:202") {
-    add("native",
-        "BIAS61=0,CRT_HYBRID_ORDER=1,FIELD_LOAD31=0,FIELD_LOAD61=4,FIELD_QUEUES=4,GRAPHS=1,"
-        "GRAPH_BATCH=128,GRAPH_ORDER=0,GRAPH_PRIORITY=0,GRAPH_TAIL=1,HOIST_H31=0,HOIST_H32=0,"
-        "HOIST_H61=0,HYBRID_WEIGHT_TABLE=2,INPLACE=1,INPLACE_TILE31=16,INPLACE_TILE61=8,"
-        "L1CUDA=0,L2PERSIST=1,L2PERSISTPCT=100,LOADS=20522,MODM31=1,MULTI_Q=1,NOREG=0,NTT_TRANSPOSE31=1,"
-        "NTT_TRANSPOSE61=0,NVRTC_NTT_MIDDLE31=0,NVRTC_NTT_MIDDLE61=0,NVRTC_NTT_TAIL31=0,"
-        "NVRTC_NTT_TAIL61=0,PDL=0,PDL_EARLY=0,REGCF323161=137,REGMI31=6,REGMI32=42,REGMI61=69,"
-        "REGMO31=53,REGMO32=48,REGMO61=88,REGTS31=72,REGTS32=63,REGTS61=96,SCALE31_FOLD=1,"
-        "SCALE31_SMALL=3,SCALE61_BXLOAD=0,SCALE61_FOLD=2,SCALE61_MUL=0,SCALE61_SMALL=0,SHUFL_BYTES_H=16,"
-        "SHUFL_BYTES_H31=16,SHUFL_BYTES_H32=16,SHUFL_BYTES_H61=16,STORES=0,TABMUL_CHAIN32=1,"
-        "TAIL_FACTORED_PAIR31=0,TAIL_MIXED31=2,TAIL_TRIGS31=0");
-    add("linked",
-        "BIAS61=1,CRT_HYBRID_ORDER=1,DISABLE_MUL64=0,ENABLE_ALT_MUL64=0,ENABLE_MAD64=0,FIELD_LOAD31=4,"
-        "FIELD_LOAD61=4,FIELD_QUEUES=0,FUSE_WEIGHT_BUTTERFLY=1,GF31_CENTER=7,GF31_FSHR=1,"
-        "GF31_IMAD=1,GF31_SQUARE=7,GF61_NARROW=0,GRAPHS=1,GRAPH_BATCH=199,GRAPH_ORDER=0,"
-        "GRAPH_PRIORITY=0,GRAPH_TAIL=0,H7_CARRY=1,H7_LINK=3,H7_X31=0,H7_X32=0,HOIST_H=0,"
-        "HOIST_H31=0,HOIST_H32=0,HOIST_H61=0,HYBRID_WEIGHT_TABLE=3,INPLACE=1,INPLACE_TILE=16,"
-        "INPLACE_TILE31=16,INPLACE_TILE61=16,L1CUDA=3,L2PERSIST=1,L2PERSISTPCT=65,LOADS=41542,"
-        "MODM31=2,MULTI_Q=1,NOREG=0,NTT_TRANSPOSE31=0,NTT_TRANSPOSE61=0,NTT_WEIGHT_TABLE=0,"
-        "NVRTC_NTT_MIDDLE31=0,NVRTC_NTT_MIDDLE61=0,NVRTC_NTT_TAIL31=0,NVRTC_NTT_TAIL61=0,"
-        "PAIR61=1,PDL=0,PDL_EARLY=0,PFA_DEFER61=1,PFA_QLOAD=0,PFA_TABLE31=1,PFA_TABLE61=1,"
-        "PFA_TABLE_IN=1,PFA_TABLE_OUT=1,REGCF323161=-1,REGMI31=-1,REGMI32=-1,REGMI61=-1,"
-        "REGMO31=-1,REGMO32=-1,REGMO61=-1,REGTS31=-1,REGTS32=-1,REGTS61=-1,SCALE31_FOLD=1,"
-        "SCALE31_PFA=1,SCALE31_SMALL=3,SCALE61_BXLOAD=2,SCALE61_DOT7=1,SCALE61_FOLD=2,SCALE61_MUL=0,"
-        "SCALE61_PFA=0,SCALE61_SMALL=3,SHUFL_BYTES_H=8,SHUFL_BYTES_H31=8,SHUFL_BYTES_H32=8,"
-        "SHUFL_BYTES_H61=16,SHUFL_BYTES_W=8,STORES=0,TABMUL_CHAIN32=1,TAIL_FACTORED_PAIR31=0,"
-        "TAIL_KERNELS=2,TAIL_MIXED31=0,TAIL_TRIGS31=0,TAIL_TRIGS32=0,TAIL_TRIGS61=1,ZEROHACK_H=0");
-    amend("radix-seven",
-        "H7_WIN61=3,PFA_DEFER61=0");
-    amend("shared",
-        "H7_SHARED=1,REGTS31=80");
-    amend("shared-3",
-        "H7_SHARED=1,REGTS31=80,REGTS61=3");
-    amend("shared-3-radix-seven",
-        "H7_SHARED=1,H7_WIN61=3,PFA_DEFER61=0,REGTS31=80,REGTS61=3");
-  }
-  // Measure complete, coupled settings. The current profile is always the control.
-  if (spec == "4:512:6:512:202") {
-    add("split-weights",
-        "AXIS_WEIGHT=1,BIAS61=0,CF_IN=3,CF_OUT=1,CRT_HYBRID_ORDER=1,DIF61=5,EVEN31=19,FASTFP=5,"
-        "FIELD_LOAD31=0,FIELD_LOAD61=2,FIELD_QUEUES=0,GF31_CENTER=3,GF31_FSHR=1,GF31_IMAD=1,GF31_SQUARE=7,"
-        "GRAPHS=1,GRAPH_BATCH=199,GRAPH_ORDER=0,GRAPH_PRIORITY=12,GRAPH_TAIL=0,H7_CARRY=3,H7_CRT=1,"
-        "H7_LINK=3,H7_SHARED=1,HOIST_H=0,HOIST_H31=0,HOIST_H32=0,HOIST_H61=0,HYBRID_WEIGHT_TABLE=3,"
-        "INPLACE=1,INPLACE_TILE=16,INPLACE_TILE31=16,INPLACE_TILE61=16,L1CUDA=3,L2BASE=3,L2PERSIST=1,"
-        "L2PERSISTPCT=60,L2RATIO=100,LAYOUT32=8,LAYOUT61=8,LOADS=41542,MODM31=2,MULTI_Q=1,NOREG=0,"
-        "NTT_TRANSPOSE31=0,NTT_TRANSPOSE61=0,NTT_WEIGHT_TABLE=1,NVRTC_NTT_MIDDLE31=0,NVRTC_NTT_MIDDLE61=0,"
-        "NVRTC_NTT_TAIL31=0,NVRTC_NTT_TAIL61=0,PAIR61=1,PDL=0,PDL_EARLY=0,PFA3_FOLD31=2,PFA3_FOLD61=2,"
-        "PFA_CARRY_SEED=2,PFA_LINEAR=1,PFA_SLAB=2,PFA_TABLE61=1,QROT61=19,REGCF323161=136,REGMI31=40,"
-        "REGMI32=59,REGMI61=80,REGMO31=40,REGMO32=5,REGMO61=80,REGTS31=80,REGTS32=74,REGTS61=168,"
-        "SCALE31_FOLD=1,SCALE31_SMALL=3,SCALE61_BXLOAD=2,SCALE61_FOLD=2,SCALE61_MUL=0,SCALE61_SMALL=3,"
-        "SHUFL_BYTES_H=8,SHUFL_BYTES_H31=8,SHUFL_BYTES_H32=8,SHUFL_BYTES_H61=16,SHUFL_BYTES_W=16,"
-        "SIX31=9,SIX61=6,STORES=0,TABMUL_CHAIN32=1,TAIL_FACTORED_PAIR31=1,TAIL_KERNELS=2,TAIL_MIXED31=1,"
-        "TAIL_TRIGS31=1,TAIL_TRIGS32=1,TAIL_TRIGS61=1,TW_RAW31=5,WEAVE32=10,WEAVE61=10,WIDE_MID=6,"
-        "WMUL=2,ZEROHACK_H=0");
-    add("packed",
-        "BIAS61=0,CF_IN=3,CF_OUT=1,CRT_HYBRID_ORDER=1,DIF61=5,EVEN31=19,FASTFP=5,FIELD_LOAD31=0,"
-        "FIELD_LOAD61=2,FIELD_QUEUES=0,GF31_CENTER=3,GF31_FSHR=1,GF31_IMAD=1,GF31_SQUARE=7,GRAPHS=1,"
-        "GRAPH_BATCH=199,GRAPH_ORDER=0,GRAPH_PRIORITY=12,GRAPH_TAIL=0,H7_CARRY=3,H7_CRT=1,H7_LINK=3,"
-        "H7_SHARED=1,HOIST_H=0,HOIST_H31=0,HOIST_H32=0,HOIST_H61=0,HYBRID_WEIGHT_TABLE=3,INPLACE=1,"
-        "INPLACE_TILE=16,INPLACE_TILE31=16,INPLACE_TILE61=16,L1CUDA=3,L2BASE=3,L2PERSIST=1,L2PERSISTPCT=60,"
-        "L2RATIO=100,LAYOUT32=8,LAYOUT61=8,LOADS=41542,MODM31=2,MULTI_Q=1,NOREG=0,NTT_TRANSPOSE31=0,"
-        "NTT_TRANSPOSE61=0,NTT_WEIGHT_TABLE=1,NVRTC_NTT_MIDDLE31=0,NVRTC_NTT_MIDDLE61=0,NVRTC_NTT_TAIL31=0,"
-        "NVRTC_NTT_TAIL61=0,PAIR61=1,PDL=0,PDL_EARLY=0,PFA3_FOLD31=2,PFA3_FOLD61=2,PFA_CARRY_SEED=2,"
-        "PFA_LINEAR=1,PFA_SLAB=2,PFA_TABLE61=1,QROT61=19,REGCF323161=136,REGMI31=40,REGMI32=59,"
-        "REGMI61=80,REGMO31=40,REGMO32=5,REGMO61=80,REGTS31=80,REGTS32=74,REGTS61=168,SCALE31_FOLD=1,"
-        "SCALE31_SMALL=3,SCALE61_BXLOAD=2,SCALE61_FOLD=2,SCALE61_MUL=0,SCALE61_SMALL=3,SHUFL_BYTES_H=8,"
-        "SHUFL_BYTES_H31=8,SHUFL_BYTES_H32=8,SHUFL_BYTES_H61=16,SHUFL_BYTES_W=16,SIX31=9,SIX61=6,"
-        "STORES=0,TABMUL_CHAIN32=1,TAIL_FACTORED_PAIR31=1,TAIL_KERNELS=2,TAIL_MIXED31=1,TAIL_TRIGS31=1,"
-        "TAIL_TRIGS32=1,TAIL_TRIGS61=1,TW_RAW31=5,WEAVE32=10,WEAVE61=10,WIDE_MID=6,WMUL=2,ZEROHACK_H=0");
-  }
-  if (spec == "2:512:9:512:202") {
-    add("split-weights",
-        "AXIS_WEIGHT=5,BIAS61=0,CARRY_FAST2=1,CARRY_FOLD3261=1,CF_IN=0,CF_OUT=0,CRT_HYBRID_ORDER=1,"
-        "DIF61=0,FASTFP=2,FIELD_LOAD31=0,FIELD_LOAD61=2,GRAPHS=1,GRAPH_BATCH=199,GRAPH_ORDER=0,"
-        "GRAPH_PRIORITY=0,GRAPH_TAIL=0,HOIST_H31=0,HOIST_H32=0,HOIST_H61=0,HYBRID_WEIGHT_TABLE=2,"
-        "INPLACE=1,INPLACE_TILE31=16,INPLACE_TILE61=8,L1CUDA=3,L2PERSIST=1,L2PERSISTPCT=65,LAYOUT32=1,"
-        "LAYOUT61=1,LOADS=51501,MODM31=1,MULTI_Q=1,NINE_MAD=24,NOREG=0,NTT_TRANSPOSE31=0,NTT_TRANSPOSE61=0,"
-        "NTT_WEIGHT_TABLE=0,NVRTC_NTT_MIDDLE61=0,NVRTC_NTT_TAIL61=0,PAIR61=1,PDL=0,PDL_EARLY=0,"
-        "PFA3_FOLD61=1,PFA9_FOLD61=0,PFA_CARRY_SEED=0,PFA_LINEAR=1,PFA_SLAB=1,PFA_TABLE61=1,QROT61=0,"
-        "REGCF3261=4,REGMI32=5,REGMI61=104,REGMO32=6,REGMO61=8,REGTS32=50,REGTS61=120,SCALE31_FOLD=1,"
-        "SCALE31_SMALL=3,SCALE61_BXLOAD=2,SCALE61_DOT7=1,SCALE61_FOLD=1,SCALE61_MUL=0,SCALE61_SMALL=3,"
-        "SHUFL_BYTES_H31=8,SHUFL_BYTES_H32=8,SHUFL_BYTES_H61=16,SHUFL_BYTES_W=16,STORES=20,TABMUL_CHAIN32=1,"
-        "TAIL_FACTORED_PAIR31=0,TAIL_MIXED31=1,TAIL_TRIGS31=1,TAIL_TRIGS61=1,WEAVE32=277,WEAVE61=277,"
-        "WIN9_61=5,XBUF61=2");
-    add("packed",
-        "BIAS61=0,CARRY_FAST2=1,CARRY_FOLD3261=1,CF_IN=0,CF_OUT=0,CRT_HYBRID_ORDER=1,DIF61=0,FASTFP=3,"
-        "FIELD_LOAD31=0,FIELD_LOAD61=2,GRAPHS=1,GRAPH_BATCH=199,GRAPH_ORDER=0,GRAPH_PRIORITY=0,"
-        "GRAPH_TAIL=0,HOIST_H31=0,HOIST_H32=0,HOIST_H61=0,HYBRID_WEIGHT_TABLE=2,INPLACE=1,INPLACE_TILE31=16,"
-        "INPLACE_TILE61=8,L1CUDA=3,L2PERSIST=1,L2PERSISTPCT=65,LAYOUT32=1,LAYOUT61=1,LOADS=51501,"
-        "MODM31=1,MULTI_Q=1,NINE_MAD=24,NOREG=0,NTT_TRANSPOSE31=0,NTT_TRANSPOSE61=0,NTT_WEIGHT_TABLE=0,"
-        "NVRTC_NTT_MIDDLE61=0,NVRTC_NTT_TAIL61=0,PAIR61=1,PDL=0,PDL_EARLY=0,PFA3_FOLD61=1,PFA9_FOLD61=0,"
-        "PFA_CARRY_SEED=0,PFA_LINEAR=1,PFA_SLAB=1,PFA_TABLE61=1,QROT61=0,REGCF3261=4,REGMI32=5,"
-        "REGMI61=104,REGMO32=6,REGMO61=8,REGTS32=50,REGTS61=120,SCALE31_FOLD=1,SCALE31_SMALL=3,"
-        "SCALE61_BXLOAD=2,SCALE61_DOT7=1,SCALE61_FOLD=1,SCALE61_MUL=0,SCALE61_SMALL=3,SHUFL_BYTES_H31=8,"
-        "SHUFL_BYTES_H32=8,SHUFL_BYTES_H61=16,SHUFL_BYTES_W=16,STORES=20,TABMUL_CHAIN32=1,TAIL_FACTORED_PAIR31=0,"
-        "TAIL_MIXED31=1,TAIL_TRIGS31=1,TAIL_TRIGS61=1,WEAVE32=277,WEAVE61=277,WIN9_61=5,XBUF61=2");
-  }
-  if (spec == "4:512:7:512:202") {
-    add("split-weights",
-        "AXIS_WEIGHT=5,BIAS61=1,CF_IN=0,CF_OUT=0,CRT_HYBRID_ORDER=1,DFT7_DOT31=5,DIF61=10,DISABLE_MUL64=0,"
-        "ENABLE_ALT_MUL64=0,ENABLE_MAD64=0,EVEN31=3,FASTFP=5,FIELD_LOAD31=4,FIELD_LOAD61=4,FIELD_QUEUES=0,"
-        "FUSE_WEIGHT_BUTTERFLY=1,GF31_CENTER=7,GF31_FSHR=1,GF31_IMAD=1,GF31_SQUARE=7,GF61_NARROW=0,"
-        "GRAPHS=1,GRAPH_BATCH=199,GRAPH_ORDER=0,GRAPH_PRIORITY=0,GRAPH_TAIL=0,H7_CARRY=2,H7_CRT=1,"
-        "H7_LINK=3,H7_SHARED=1,H7_WIN61=3,H7_X31=0,H7_X32=0,HOIST_H=0,HOIST_H31=0,HOIST_H32=0,"
-        "HOIST_H61=0,HYBRID_WEIGHT_TABLE=3,INPLACE=1,INPLACE_TILE=16,INPLACE_TILE31=16,INPLACE_TILE61=16,"
-        "L1CUDA=3,L2PERSIST=1,L2PERSISTPCT=65,LAYOUT32=36,LAYOUT61=13,LOADS=41542,MODM31=2,MULTI_Q=1,"
-        "NOREG=0,NTT_TRANSPOSE31=0,NTT_TRANSPOSE61=0,NTT_WEIGHT_TABLE=0,NVRTC_NTT_MIDDLE31=0,NVRTC_NTT_MIDDLE61=0,"
-        "NVRTC_NTT_TAIL31=0,NVRTC_NTT_TAIL61=0,PAIR61=1,PDL=0,PDL_EARLY=0,PFA_DEFER61=0,PFA_LINEAR=1,"
-        "PFA_QLOAD=0,PFA_SLAB=3,PFA_TABLE31=1,PFA_TABLE61=1,PFA_TABLE_IN=1,PFA_TABLE_OUT=1,QROT61=19,"
-        "REGCF323161=-1,REGMI31=-1,REGMI32=-1,REGMI61=-1,REGMO31=-1,REGMO32=-1,REGMO61=-1,REGTS31=80,"
-        "REGTS32=-1,REGTS61=3,SCALE31_FOLD=1,SCALE31_PFA=1,SCALE31_SMALL=3,SCALE61_BXLOAD=2,SCALE61_DOT7=1,"
-        "SCALE61_FOLD=2,SCALE61_MUL=0,SCALE61_PFA=0,SCALE61_SMALL=3,SHUFL_BYTES_H=8,SHUFL_BYTES_H31=8,"
-        "SHUFL_BYTES_H32=8,SHUFL_BYTES_H61=16,SHUFL_BYTES_W=8,STORES=0,TABMUL_CHAIN32=1,TAIL_FACTORED_PAIR31=0,"
-        "TAIL_KERNELS=2,TAIL_MIXED31=0,TAIL_TRIGS31=0,TAIL_TRIGS32=0,TAIL_TRIGS61=1,TW_RAW31=1,"
-        "WEAVE32=10,WEAVE61=10,WIDE_MID=6,ZEROHACK_H=0");
-    add("packed",
-        "BIAS61=1,CF_IN=0,CF_OUT=0,CRT_HYBRID_ORDER=1,DFT7_DOT31=5,DIF61=10,DISABLE_MUL64=0,ENABLE_ALT_MUL64=0,"
-        "ENABLE_MAD64=0,EVEN31=3,FASTFP=7,FIELD_LOAD31=4,FIELD_LOAD61=4,FIELD_QUEUES=0,FUSE_WEIGHT_BUTTERFLY=1,"
-        "GF31_CENTER=7,GF31_FSHR=1,GF31_IMAD=1,GF31_SQUARE=7,GF61_NARROW=0,GRAPHS=1,GRAPH_BATCH=199,"
-        "GRAPH_ORDER=0,GRAPH_PRIORITY=0,GRAPH_TAIL=0,H7_CARRY=2,H7_CRT=1,H7_LINK=3,H7_SHARED=1,"
-        "H7_WIN61=3,H7_X31=0,H7_X32=0,HOIST_H=0,HOIST_H31=0,HOIST_H32=0,HOIST_H61=0,HYBRID_WEIGHT_TABLE=3,"
-        "INPLACE=1,INPLACE_TILE=16,INPLACE_TILE31=16,INPLACE_TILE61=16,L1CUDA=3,L2PERSIST=1,L2PERSISTPCT=65,"
-        "LAYOUT32=36,LAYOUT61=13,LOADS=41542,MODM31=2,MULTI_Q=1,NOREG=0,NTT_TRANSPOSE31=0,NTT_TRANSPOSE61=0,"
-        "NTT_WEIGHT_TABLE=0,NVRTC_NTT_MIDDLE31=0,NVRTC_NTT_MIDDLE61=0,NVRTC_NTT_TAIL31=0,NVRTC_NTT_TAIL61=0,"
-        "PAIR61=1,PDL=0,PDL_EARLY=0,PFA_DEFER61=0,PFA_LINEAR=1,PFA_QLOAD=0,PFA_SLAB=3,PFA_TABLE31=1,"
-        "PFA_TABLE61=1,PFA_TABLE_IN=1,PFA_TABLE_OUT=1,QROT61=19,REGCF323161=-1,REGMI31=-1,REGMI32=-1,"
-        "REGMI61=-1,REGMO31=-1,REGMO32=-1,REGMO61=-1,REGTS31=80,REGTS32=-1,REGTS61=3,SCALE31_FOLD=1,"
-        "SCALE31_PFA=1,SCALE31_SMALL=3,SCALE61_BXLOAD=2,SCALE61_DOT7=1,SCALE61_FOLD=2,SCALE61_MUL=0,"
-        "SCALE61_PFA=0,SCALE61_SMALL=3,SHUFL_BYTES_H=8,SHUFL_BYTES_H31=8,SHUFL_BYTES_H32=8,SHUFL_BYTES_H61=16,"
-        "SHUFL_BYTES_W=8,STORES=0,TABMUL_CHAIN32=1,TAIL_FACTORED_PAIR31=0,TAIL_KERNELS=2,TAIL_MIXED31=0,"
-        "TAIL_TRIGS31=0,TAIL_TRIGS32=0,TAIL_TRIGS61=1,TW_RAW31=1,WEAVE32=10,WEAVE61=10,WIDE_MID=6,"
-        "ZEROHACK_H=0");
-  }
-  }
-  if(options.size()<2) return false;
-  auto timing = [&](const Option& o, int quick) {
-    return timeConfig(exponent,s,e.fft,{},quick,nullptr,o.values);
-  };
-  // Compile and check all options before timing. A compilation pause can
-  // cool the GPU and bias a single first result by several percent.
-  log("CUDA profiles for %s, %u complete settings\n",spec.c_str(),u32(options.size()));
-  for(auto& o: options)
-    if(!std::isfinite(timing(o,5))) o.times.push_back(numeric_limits<double>::infinity());
-  size_t n=options.size();
-  // Warm the compiled kernels before scoring. Use the production 1000-step
-  // Gerbicz block with fresh timings, in forward, reverse and offset order.
-  for (auto& o : options) if(o.times.empty())
-    if(!std::isfinite(timing(o,2))) o.times.push_back(numeric_limits<double>::infinity());
-  for(size_t r=0;r<3;++r) {
-    for(size_t j=0;j<n;++j) {
-      auto& o=options[r==0 ? j : r==1 ? n-1-j : (j+(n+1)/2)%n];
-      if(o.times.size()!=r || (!o.times.empty()&&!std::isfinite(o.times.back()))) continue;
-      o.times.push_back(timing(o,1));
-    }
-  }
-  for (auto& o: options) {
-    if(o.times.size()!=3 || !std::ranges::all_of(o.times,[](double x){return std::isfinite(x);})) continue;
-    auto v=o.times;
-    std::sort(v.begin(),v.end());
-    o.median=v[1];
-    log("  %s  %.3f, %.3f, %.3f  median %.3f us/iter\n",
-        o.name.c_str(),o.times[0],o.times[1],o.times[2],o.median);
-  }
-  auto& initial=options.front();
-  auto* best=&initial;
-  for(auto& o: options) if(o.median < best->median) best=&o;
-  if(!std::isfinite(best->median)) return false;
-  if(best!=&initial && std::isfinite(initial.median)) {
-    unsigned wins=0;
-    for(unsigned j=0;j<3;++j) wins+=best->times[j]<initial.times[j];
-    if(wins<2 || best->median>=initial.median*0.999) best=&initial;
-  }
-  // Recreate the selected profile. The score is the measured median.
-  if(!std::isfinite(timing(*best,2))) return false;
-  e.uses=best->values;
-  if (small) {
-    log("Verified low-exponent profile %s for %s, %.3f us/iter, %u keys\n",
-        best->name.c_str(),spec.c_str(),best->median,u32(e.uses.size()));
-    return true;
-  }
-  e.cost=best->median;
-  log("Verified CUDA profile %s for %s, %.3f us/iter, %u keys\n",
-      best->name.c_str(),spec.c_str(),e.cost,u32(e.uses.size()));
-  // Do not replace the full-range selection cost with a lower-exponent time.
-  int const requested = local.value("TUNE_EXP",0);
-  if (spec=="4:512:6:512:202" && !local.isCommandLineUse("QR25") &&
-      (!requested || (requested >= 144967297 && requested <= 146000000)))
-    waveProfile(s, requested ? u64(requested) : 145158329ull, e, true);
-  return true;
-}
-#endif
-
-void Tune::refineCandidates(const vector<TuneEntry>& candidates, int quick, bool registers, bool execution) {
-  TuneCandidatePool<TuneEntry> pool;
-  for (const auto& e : candidates) pool.add(e);
-  if (pool.entries().empty()) return;
-  vector<TuneEntry> const previous = TuneEntry::readTuneFile(*shared.args);
-  log("Refining all %u eligible candidates before final cost/capacity pruning.\n", u32(pool.entries().size()));
-  auto refine = [&](TuneEntry e, size_t i, size_t count) {
-    log("Candidate profile %u/%u: %s, screened %.3f us/iter, max exponent %" PRIu64 "\n",
-        u32(i + 1), u32(count), e.fft.spec().c_str(), e.cost, e.fft.maxExp());
-    // Negative results from another shape or another execution profile are not a pruning rule here.
-    wmul1Results.clear();
-    tailAltResults.clear();
-#ifdef CUDA_BACKEND
-    if (execution && waveProfileDevice(shared) && waveProfileShape(e.fft.shape) &&
-        waveProfile(shared, primes.prevPrime(e.fft.maxExp()),e)) return e;
-#endif
-    Args const profileArgs = shared.args->withFftUses(e.fft.spec(), e.uses, false);
-    if (registers && canTuneRegs() && !profileArgs.value("NOREG", 0)) {
-      e = regTuneEntry(e, quick, regLimits(shared.context->deviceId()));
-    }
-    if (execution) e = refineExecutionEntry(std::move(e), quick);
-    return e;
-  };
-  auto save = [&](const auto& state) {
-    // This file is deliberately unpruned, and is never read for production FFT selection.
-    // It records progress; it is not an automatically reusable cross-device timing cache.
-    CycleFile file{"tune-candidates.txt"};
-    file->printf("# Unpruned candidate profiles: %u/%u refined; tune.txt is the provisional production frontier.\n",
-                 u32(state.completed()), u32(state.entries().size()));
-    for (size_t i = 0; i < state.entries().size(); ++i) {
-      auto const& e = state.entries()[i];
-      file->printf("# %s\n%9.4f %s # %" PRIu64, i < state.completed() ? "refined" : "pending",
-                   e.cost, e.fft.spec().c_str(), e.fft.maxExp());
-      for (auto const& [key, value] : e.uses) file->printf(", %s=%s", key.c_str(), value.c_str());
-      file->write("\n");
-    }
-    TuneEntry::writeTuneFile(state.frontier(previous));
-  };
-  pool.refineAll(refine, save);
-}
-
-void Tune::tuneEntryExecution(int quick, const vector<FFTShape>& onlyShapes, u64 minExp, u64 maxExp) {
-  vector<TuneEntry> const entries = TuneEntry::readTuneFile(*shared.args);
-  vector<TuneEntry> candidates;
-  for (u32 i = 0; i < entries.size(); ++i) {
-    auto const& e = entries[i];
-    u64 const lowestExp = i ? entries[i - 1].fft.maxExp() + 1 : 0;
-    if ((onlyShapes.empty() || std::ranges::any_of(onlyShapes, [&](const FFTShape& s) {
-          return s.spec() == e.fft.shape.spec();
-        })) && e.fft.maxExp() >= minExp && lowestExp <= maxExp) candidates.push_back(e);
-  }
-  refineCandidates(candidates, quick, false, true);
+  u32 const nFft = fftPhaseTimings({.fp64 = fp64, .ntt = ntt, .fp6431 = false, .fp32 = true, .k1k256 = false, .m61 = false, .pfa = true,
+                                    .minimal = minimal, .variant0 = amd || nvidia, .minExp = minExp, .maxExp = maxExp});
+  bool const noRegs = minimal || level == "adequate";
+  return (15 + nOptions * OPTION_SECS + fftPhaseSecs(nFft, noRegs ? 0 : nFft / 3, level == "robust" && fp64, amd, 1)) / 60;
 }
 
 float Tune::maxBpw(FFTConfig fft) {
@@ -1399,7 +393,7 @@ void Tune::carryTune() {
   fo.printf("\n// %s\n\n", shortTimeStr().c_str());
   u32 prevSize = 0;
   for (FFTShape const shape : FFTShape::multiSpec(shared.args->fftSpec)) {
-    FFTConfig const fft{shape, DEFAULT_VARIANT, CARRY_AUTO};
+    FFTConfig const fft{shape, LAST_VARIANT, CARRY_AUTO};
     if (prevSize == fft.size()) { continue; }
     prevSize = fft.size();
 
@@ -1426,83 +420,412 @@ void Tune::carryTune() {
   }
 }
 
-template<typename T>
-static void add(vector<T>& a, const vector<T>& b) {
-  a.insert(a.end(), b.begin(), b.end());
+// config.txt as it was when -tune began timing the options, while it times them
+static optional<string> configBeforeOptions;
+
+// -tune level=minimal:  the settings it does not time, set to the values expected to be best for this GPU (see Tune::tune).  Written
+// to config.txt in their own group, so that a later full -tune can tell them from timed ones.
+static vector<pair<string,int>> untimedConfigKeyVals;
+
+static void writeUntimed(File& config, const char* indent) {
+  if (untimedConfigKeyVals.empty()) { return; }
+  config.write("\n# Not timed (a Minimal tune):  the values expected to be best for this GPU.  LOADS and STORES:  only their FFT data"
+               "\n# digit was timed.  A full -tune times them all.");
+  for (u32 i = 0; i < untimedConfigKeyVals.size(); ++i) {
+    config.write(i == 0 ? indent : ",");
+    config.printf("%s=%u", untimedConfigKeyVals[i].first.c_str(), untimedConfigKeyVals[i].second);
+  }
+  config.write("\n");
 }
 
-void Tune::ctune() {
-  Args  const*args = shared.args;
-
-  vector<string> ctune = args->ctune;
-  if (ctune.empty()) { ctune.emplace_back("IN_WG=256,128,64;IN_SIZEX=32,16,8;OUT_WG=256,128,64;OUT_SIZEX=32,16,8"); }
-
-  vector<vector<TuneConfig>> configsVect;
-  configsVect.reserve(ctune.size());
-for (const string& s : ctune) {
-    configsVect.push_back(getTuneConfigs(s));
+// Rewrite config.txt as it was before the option timings plus the settings chosen so far, so that a -tune that is stopped (or crashes, or
+// hangs and is killed) before the end of the timings keeps them.  The end of the timings writes config.txt again with all the settings.
+static void savePartialConfig(const vector<pair<string,int>> &newConfigKeyVals, const vector<pair<string,int>> &suggestedConfigKeyVals) {
+  if (!configBeforeOptions) return;
+  CycleFile config{"config.txt"};
+  if (!configBeforeOptions->empty()) { config->write(*configBeforeOptions); }   // File::write of 0 bytes is a WriteError
+  config->write("\n# Settings chosen so far by a -tune run that had not finished timing the options when this was written.");
+  for (u32 i = 0; i < newConfigKeyVals.size(); ++i) {
+    config->write(i == 0 ? "\n   -use " : ",");
+    config->printf("%s=%u", newConfigKeyVals[i].first.c_str(), newConfigKeyVals[i].second);
   }
-
-  vector<Entry> results;
-
-  auto shapes = FFTShape::multiSpec(args->fftSpec);
-  {
-    string str;
-    for (const auto& s : shapes) { str += s.spec() + ','; }
-    if (!str.empty()) { str.pop_back(); }
-    log("FFTs: %s\n", str.c_str());
+  for (u32 i = 0; i < suggestedConfigKeyVals.size(); ++i) {
+    config->write(i == 0 ? "\n# Slightly faster, to be timed over a longer duration:\n#  -use " : ",");
+    config->printf("%s=%u", suggestedConfigKeyVals[i].first.c_str(), suggestedConfigKeyVals[i].second);
   }
-
-  for (FFTShape const shape : shapes) {
-    FFTConfig const fft{shape, 101, CARRY_32};
-    u64 const exponent = primes.prevPrime(fft.maxExp());
-    // log("tuning %10s with exponent %" PRIu64 "\n", fft.shape.spec().c_str(), exponent);
-
-    vector<int> bestPos(configsVect.size());
-    Entry best{.shape={}, .config={}, .cost=1e9};
-
-    for (u32 i = 0; i < configsVect.size(); ++i) {
-      for (u32 pos = i ? 1 : 0; pos < configsVect[i].size(); ++pos) {
-        vector<KeyVal> c;
-
-        for (u32 k = 0; k < i; ++k) {
-          add(c, configsVect[k][bestPos[k]]);
-        }
-        add(c, configsVect[i][pos]);
-        for (u32 k = i + 1; k < configsVect.size(); ++k) {
-          add(c, configsVect[k][bestPos[k]]);
-        }
-        auto cost = timeConfig(exponent, shared, fft, c);
-
-        bool const isBest = (cost < best.cost);
-        if (isBest) {
-          bestPos[i] = pos;
-          best = {.shape=shape, .config=c, .cost=cost};
-        }
-        log("%c %6.0f : %s %s\n",
-            isBest ? '*' : ' ', cost, shape.spec().c_str(), toString(c).c_str());
-      }
-    }
-    results.push_back(best);
-    log("%s", formatEntry(best).c_str());
-  }
-  log("\nBest configs (lines can be copied to config.txt):\n%s", formatConfigResults(results).c_str());
+  config->write("\n");
+  writeUntimed(*config, "\n   -use ");
 }
 
-// Add better -use settings to list of changes to be made to config.txt
+// Add better -use settings to list of changes to be made to config.txt.  A current_cost below 0 is a current setting that was not timed
+// (a Minimal tune times fewer values):  the best one timed is then a new setting.
 static void configsUpdate(double current_cost, double best_cost, double threshold, const char *key, u32 value, vector<pair<string,int>> &newConfigKeyVals, vector<pair<string,int>> &suggestedConfigKeyVals) {
   if (best_cost == current_cost) return;
   if (!std::isfinite(best_cost)) return;     // every setting failed its check (Gpu::timePRP returned infinity)
+  if (current_cost < 0) {
+    newConfigKeyVals.emplace_back(key, value);
+    savePartialConfig(newConfigKeyVals, suggestedConfigKeyVals);
+    return;
+  }
   // If best cost is better than current cost by a substantial margin (the threshold) then add the key value pair to suggestedConfigKeyVals
   if (best_cost < (1.0 - threshold) * current_cost)
     newConfigKeyVals.emplace_back(key, value);
   // Otherwise, add the key value pair to newConfigKeyVals
   else
     suggestedConfigKeyVals.emplace_back(key, value);
+  savePartialConfig(newConfigKeyVals, suggestedConfigKeyVals);
 }
 
+// Times one -use option setting.  With -tune workers=N, N identical timing runs share the GPU concurrently (as with -workers N)
+// and the result is the time per iteration of their combined throughput, so options are chosen for a multi-worker setup.
+double Tune::timeOption(u64 exponent, FFTConfig fft, int quick, u32* usedWmul) {
+  if (workers == 1) { return timeConfig(exponent, shared, fft, {}, quick, usedWmul); }
+
+  // Same error handling as timeConfig: a worker that can't be built or run makes the option a failure
+  if (Signal::stopRequested()) { throw "stop requested"; }
+  try {
+    vector<unique_ptr<Gpu>> gpus;
+    for (int i = 0; i < workers; ++i) { gpus.push_back(Gpu::make(exponent, shared, fft, {}, false)); }
+    // The workers are identical, so they all lowered an unusable WMUL the same way
+    if (usedWmul) { *usedWmul = gpus.front()->effectiveWmul(); }
+    LogLink const link = logLink();
+    std::latch start{workers};
+    vector<future<double>> costs;
+    for (auto& gpu : gpus) {
+      costs.push_back(async(launch::async, [&link, &start, gpu = gpu.get(), quick] {
+        LogLinkScope const logScope{link};
+        start.arrive_and_wait();
+        return gpu->timePRP(quick);
+      }));
+    }
+    double worst = 0, rate = 0;
+    for (auto& cost : costs) {
+      double const c = cost.get();
+      worst = std::max(worst, c);
+      rate += 1 / c;
+    }
+    anyCandidateRan = true;
+    // timePRP marks a failed check with infinity; don't let the other workers' rates hide it
+    return std::isinf(worst) ? worst : 1 / rate;
+  } catch (const std::exception& e) {
+    log("%s failed: %s\n", fft.spec().c_str(), e.what());
+  } catch (const string& mes) {
+    log("%s failed: %s\n", fft.spec().c_str(), mes.c_str());
+  }
+  checkGpuCanRun(exponent, shared, fft, true);
+  return numeric_limits<double>::infinity();
+}
+
+#ifdef CUDA_BACKEND
+// Opt in with -tune -use TUNE_PRESETS=2. Each candidate is a complete set
+// of compatible settings. The stock implementation is always timed too.
+static bool waveProfileDevice(const GpuCommon& s) {
+  return getNvidiaComputeCapability(s.context->deviceId()) == 1200 &&
+      !s.args->value("NO_ASM",0) && s.args->value("TUNE_PRESETS",1) != 0;
+}
+static bool waveProfileShape(const FFTShape& f) {
+  return f.width == 512 && f.height == 512 &&
+      ((f.fft_type == FFT3261 && f.middle == 9) ||
+       (f.fft_type == FFT3161 && f.middle == 8) ||
+       (f.fft_type == FFT323161 && (f.middle == 6 || f.middle == 7)));
+}
+
+static bool waveProfile(GpuCommon s, u64 exponent, TuneEntry& e, bool small = false) {
+  if (!waveProfileDevice(s) || !waveProfileShape(e.fft.shape)) return false;
+  const string spec = e.fft.spec();
+  if (!spec.ends_with(":202")) return false;
+  Args local{*s.args};
+  local.profile=false;
+
+  s.args=&local;
+  using Settings = map<string,string>;
+  struct Option {
+    string name;
+    vector<KeyVal> values;
+    vector<double> times;
+    double median = numeric_limits<double>::infinity();
+  };
+  vector<Option> options;
+  set<Settings> seen;
+  auto offer = [&](string name, Settings m) {
+    if (name != "current" && spec != "1:512:8:512:202") m["WAVEFRONT_R2"]="1";
+    // Preserve command-line precedence on reload too. Avoid timing a
+    // conflicting preset with a subset of its interdependent keys.
+    for (const auto& [k,v] : m)
+      if (local.isCommandLineUse(k) && local.flags.at(k)!=v) return;
+    if (seen.insert(m).second)
+      options.push_back({name, vector<KeyVal>(m.begin(),m.end()), {}});
+  };
+  Settings core;
+  auto add = [&](string name, const char* csv) {
+    auto entries=Args::splitUses(csv);
+    core=Settings(entries.begin(),entries.end());
+    offer(name,core);
+  };
+  auto amend = [&](string name,const char* csv) {
+    auto m=core;
+    for(const auto& [k,v]: Args::splitUses(csv)) m[k]=v;
+    offer(name,m);
+  };
+  Settings current(e.uses.begin(), e.uses.end());
+  for(auto it=current.begin(); it!=current.end();) {
+    if (local.isCommandLineUse(it->first) || it->first=="QR25" || it->first.starts_with("Q25_"))
+      it=current.erase(it);
+    else ++it;
+  }
+  offer("current",current);
+  if (small) {
+    // The full-range profile stays valid up to the transform's ordinary limit.
+    // Save only the differences for low exponents, under an independent prefix.
+    auto lowRange = [&](string name, const Settings& profile) {
+      Settings merged=current;
+      for (const auto& [k,v] : profile) {
+        if (local.isCommandLineUse(k) && local.flags.at(k)!=v) return;
+        if (auto it = current.find(k); it == current.end() || it->second != v)
+          merged[k=="QR25" ? k : "Q25_"+k] = v;
+      }
+      offer(name, merged);
+    };
+    auto const entries = Args::splitUses(
+        "AXIS_WEIGHT=5,BIAS61=0,CF_IN=3,CF_OUT=0,CRT_HYBRID_ORDER=1,DIF61=5,EVEN31=19,FASTFP=5,"
+        "FIELD_LOAD31=0,FIELD_LOAD61=2,FIELD_QUEUES=0,FUSE_WEIGHT_BUTTERFLY=1,GF31_CENTER=3,GF31_FSHR=1,"
+        "GF31_IMAD=1,GF31_SQUARE=7,GRAPHS=1,GRAPH_BATCH=199,GRAPH_ORDER=0,GRAPH_PRIORITY=12,GRAPH_TAIL=0,"
+        "H7_CARRY=3,H7_CRT=1,H7_LINK=3,H7_LO=3,H7_LT=3,H7_SHARED=1,HOIST_H=0,HOIST_H31=0,HOIST_H32=0,"
+        "HOIST_H61=0,HYBRID_WEIGHT_TABLE=3,INPLACE=1,INPLACE_TILE=16,INPLACE_TILE31=16,INPLACE_TILE61=16,"
+        "L1CUDA=3,L2BASE=3,L2PERSIST=1,L2PERSISTPCT=60,L2RATIO=100,LAYOUT32=8,LAYOUT61=8,LOADS=41542,"
+        "MODM31=2,MULTI_Q=1,NOREG=0,NTT_TRANSPOSE31=0,NTT_TRANSPOSE61=0,NTT_WEIGHT_TABLE=1,NVRTC_NTT_MIDDLE31=0,"
+        "NVRTC_NTT_MIDDLE61=0,NVRTC_NTT_TAIL31=0,NVRTC_NTT_TAIL61=0,PAIR61=0,PDL=0,PDL_EARLY=0,"
+        "PFA3_FOLD31=2,PFA3_FOLD61=2,PFA_CARRY_SEED=2,PFA_LINEAR=1,PFA_SLAB=2,PFA_TABLE61=1,QR25=1,"
+        "QROT61=19,REGCF323161=168,REGMI31=-1,REGMI32=59,REGMI61=80,REGMO31=-1,REGMO32=5,REGMO61=80,"
+        "REGTS31=-1,REGTS32=74,REGTS61=168,SCALE31_FOLD=1,SCALE31_SMALL=3,SCALE61_BXLOAD=2,SCALE61_FOLD=2,"
+        "SCALE61_MUL=0,SCALE61_SMALL=3,SHUFL_BYTES_H=8,SHUFL_BYTES_H31=8,SHUFL_BYTES_H32=8,SHUFL_BYTES_H61=16,"
+        "SHUFL_BYTES_W=16,SIX31=9,SIX61=6,STORES=0,TABMUL_CHAIN32=1,TAIL_FACTORED_PAIR31=1,TAIL_KERNELS=2,"
+        "TAIL_MIXED31=1,TAIL_TRIGS31=1,TAIL_TRIGS32=1,TAIL_TRIGS61=0,TW_RAW31=5,UINT_MUL61=0,WEAVE32=10,"
+        "WEAVE61=10,WIDE_MID=6,WMUL=2,ZEROHACK_H=0");
+    Settings compact(entries.begin(), entries.end());
+    lowRange("compact-25", compact);
+    compact["SIX61"] = "7";
+    compact["UINT_MUL61"] = "16";
+    lowRange("compact-25-limbs", compact);
+  } else {
+    if (spec == "2:512:9:512:202") {
+      add("native",
+          "BIAS61=0,CARRY_FOLD3261=1,CRT_HYBRID_ORDER=1,FIELD_LOAD31=0,FIELD_LOAD61=2,GRAPHS=1,"
+          "GRAPH_BATCH=16,GRAPH_ORDER=0,GRAPH_PRIORITY=0,GRAPH_TAIL=0,HOIST_H31=0,HOIST_H32=0,"
+          "HOIST_H61=0,HYBRID_WEIGHT_TABLE=2,INPLACE=1,INPLACE_TILE31=16,INPLACE_TILE61=8,"
+          "L1CUDA=3,L2PERSIST=1,L2PERSISTPCT=100,LOADS=51501,MODM31=1,MULTI_Q=1,NOREG=0,NTT_TRANSPOSE31=0,"
+          "NTT_TRANSPOSE61=3,NTT_WEIGHT_TABLE=0,NVRTC_NTT_MIDDLE61=0,NVRTC_NTT_TAIL61=0,PDL=0,"
+          "PDL_EARLY=0,PFA3_FOLD61=1,PFA9_FOLD61=0,PFA_CARRY_SEED=0,REGCF3261=4,REGMI32=5,"
+          "REGMI61=116,REGMO32=6,REGMO61=8,REGTS32=50,REGTS61=122,SCALE31_FOLD=1,SCALE31_SMALL=3,"
+          "SCALE61_BXLOAD=2,SCALE61_DOT7=1,SCALE61_FOLD=1,SCALE61_MUL=0,SCALE61_SMALL=3,SHUFL_BYTES_H31=8,"
+          "SHUFL_BYTES_H32=8,SHUFL_BYTES_H61=8,SHUFL_BYTES_W=16,STORES=20,TABMUL_CHAIN32=1,"
+          "TAIL_FACTORED_PAIR31=0,TAIL_MIXED31=1,TAIL_TRIGS31=1");
+      amend("paired-61", "CARRY_FOLD3261=0,GRAPH_BATCH=199,H7_X61=1,NTT_TRANSPOSE61=4,PAIR61=1");
+    }
+    if (spec == "1:512:8:512:202") {
+      // This is the stock two-integer-field implementation. It too gets
+      // a chance to beat the hybrids before the final cost comparison.
+      add("batched", "INPLACE=1,MULTI_Q=1,GRAPHS=1,GRAPH_BATCH=128,NTT_WEIGHT_TABLE=1");
+    }
+    if (spec == "4:512:7:512:202") {
+      add("native",
+          "BIAS61=0,CRT_HYBRID_ORDER=1,FIELD_LOAD31=0,FIELD_LOAD61=4,FIELD_QUEUES=4,GRAPHS=1,"
+          "GRAPH_BATCH=128,GRAPH_ORDER=0,GRAPH_PRIORITY=0,GRAPH_TAIL=1,HOIST_H31=0,HOIST_H32=0,"
+          "HOIST_H61=0,HYBRID_WEIGHT_TABLE=2,INPLACE=1,INPLACE_TILE31=16,INPLACE_TILE61=8,"
+          "L1CUDA=0,L2PERSIST=1,L2PERSISTPCT=100,LOADS=20522,MODM31=1,MULTI_Q=1,NOREG=0,NTT_TRANSPOSE31=1,"
+          "NTT_TRANSPOSE61=0,NVRTC_NTT_MIDDLE31=0,NVRTC_NTT_MIDDLE61=0,NVRTC_NTT_TAIL31=0,"
+          "NVRTC_NTT_TAIL61=0,PDL=0,PDL_EARLY=0,REGCF323161=137,REGMI31=6,REGMI32=42,REGMI61=69,"
+          "REGMO31=53,REGMO32=48,REGMO61=88,REGTS31=72,REGTS32=63,REGTS61=96,SCALE31_FOLD=1,"
+          "SCALE31_SMALL=3,SCALE61_BXLOAD=0,SCALE61_FOLD=2,SCALE61_MUL=0,SCALE61_SMALL=0,SHUFL_BYTES_H=16,"
+          "SHUFL_BYTES_H31=16,SHUFL_BYTES_H32=16,SHUFL_BYTES_H61=16,STORES=0,TABMUL_CHAIN32=1,"
+          "TAIL_FACTORED_PAIR31=0,TAIL_MIXED31=2,TAIL_TRIGS31=0");
+      add("linked",
+          "BIAS61=1,CRT_HYBRID_ORDER=1,DISABLE_MUL64=0,ENABLE_ALT_MUL64=0,ENABLE_MAD64=0,FIELD_LOAD31=4,"
+          "FIELD_LOAD61=4,FIELD_QUEUES=0,FUSE_WEIGHT_BUTTERFLY=1,GF31_CENTER=7,GF31_FSHR=1,"
+          "GF31_IMAD=1,GF31_SQUARE=7,GF61_NARROW=0,GRAPHS=1,GRAPH_BATCH=199,GRAPH_ORDER=0,"
+          "GRAPH_PRIORITY=0,GRAPH_TAIL=0,H7_CARRY=1,H7_LINK=3,H7_X31=0,H7_X32=0,HOIST_H=0,"
+          "HOIST_H31=0,HOIST_H32=0,HOIST_H61=0,HYBRID_WEIGHT_TABLE=3,INPLACE=1,INPLACE_TILE=16,"
+          "INPLACE_TILE31=16,INPLACE_TILE61=16,L1CUDA=3,L2PERSIST=1,L2PERSISTPCT=65,LOADS=41542,"
+          "MODM31=2,MULTI_Q=1,NOREG=0,NTT_TRANSPOSE31=0,NTT_TRANSPOSE61=0,NTT_WEIGHT_TABLE=0,"
+          "NVRTC_NTT_MIDDLE31=0,NVRTC_NTT_MIDDLE61=0,NVRTC_NTT_TAIL31=0,NVRTC_NTT_TAIL61=0,"
+          "PAIR61=1,PDL=0,PDL_EARLY=0,PFA_DEFER61=1,PFA_QLOAD=0,PFA_TABLE31=1,PFA_TABLE61=1,"
+          "PFA_TABLE_IN=1,PFA_TABLE_OUT=1,REGCF323161=-1,REGMI31=-1,REGMI32=-1,REGMI61=-1,"
+          "REGMO31=-1,REGMO32=-1,REGMO61=-1,REGTS31=-1,REGTS32=-1,REGTS61=-1,SCALE31_FOLD=1,"
+          "SCALE31_PFA=1,SCALE31_SMALL=3,SCALE61_BXLOAD=2,SCALE61_DOT7=1,SCALE61_FOLD=2,SCALE61_MUL=0,"
+          "SCALE61_PFA=0,SCALE61_SMALL=3,SHUFL_BYTES_H=8,SHUFL_BYTES_H31=8,SHUFL_BYTES_H32=8,"
+          "SHUFL_BYTES_H61=16,SHUFL_BYTES_W=8,STORES=0,TABMUL_CHAIN32=1,TAIL_FACTORED_PAIR31=0,"
+          "TAIL_KERNELS=2,TAIL_MIXED31=0,TAIL_TRIGS31=0,TAIL_TRIGS32=0,TAIL_TRIGS61=1,ZEROHACK_H=0");
+      amend("radix-seven",
+          "H7_WIN61=3,PFA_DEFER61=0");
+      amend("shared",
+          "H7_SHARED=1,REGTS31=80");
+      amend("shared-3",
+          "H7_SHARED=1,REGTS31=80,REGTS61=3");
+      amend("shared-3-radix-seven",
+          "H7_SHARED=1,H7_WIN61=3,PFA_DEFER61=0,REGTS31=80,REGTS61=3");
+    }
+    // Measure complete, coupled settings. The current profile is always the control.
+    if (spec == "4:512:6:512:202") {
+      add("split-weights",
+          "AXIS_WEIGHT=1,BIAS61=0,CF_IN=3,CF_OUT=1,CRT_HYBRID_ORDER=1,DIF61=5,EVEN31=19,FASTFP=5,"
+          "FIELD_LOAD31=0,FIELD_LOAD61=2,FIELD_QUEUES=0,GF31_CENTER=3,GF31_FSHR=1,GF31_IMAD=1,GF31_SQUARE=7,"
+          "GRAPHS=1,GRAPH_BATCH=199,GRAPH_ORDER=0,GRAPH_PRIORITY=12,GRAPH_TAIL=0,H7_CARRY=3,H7_CRT=1,"
+          "H7_LINK=3,H7_SHARED=1,HOIST_H=0,HOIST_H31=0,HOIST_H32=0,HOIST_H61=0,HYBRID_WEIGHT_TABLE=3,"
+          "INPLACE=1,INPLACE_TILE=16,INPLACE_TILE31=16,INPLACE_TILE61=16,L1CUDA=3,L2BASE=3,L2PERSIST=1,"
+          "L2PERSISTPCT=60,L2RATIO=100,LAYOUT32=8,LAYOUT61=8,LOADS=41542,MODM31=2,MULTI_Q=1,NOREG=0,"
+          "NTT_TRANSPOSE31=0,NTT_TRANSPOSE61=0,NTT_WEIGHT_TABLE=1,NVRTC_NTT_MIDDLE31=0,NVRTC_NTT_MIDDLE61=0,"
+          "NVRTC_NTT_TAIL31=0,NVRTC_NTT_TAIL61=0,PAIR61=1,PDL=0,PDL_EARLY=0,PFA3_FOLD31=2,PFA3_FOLD61=2,"
+          "PFA_CARRY_SEED=2,PFA_LINEAR=1,PFA_SLAB=2,PFA_TABLE61=1,QROT61=19,REGCF323161=136,REGMI31=40,"
+          "REGMI32=59,REGMI61=80,REGMO31=40,REGMO32=5,REGMO61=80,REGTS31=80,REGTS32=74,REGTS61=168,"
+          "SCALE31_FOLD=1,SCALE31_SMALL=3,SCALE61_BXLOAD=2,SCALE61_FOLD=2,SCALE61_MUL=0,SCALE61_SMALL=3,"
+          "SHUFL_BYTES_H=8,SHUFL_BYTES_H31=8,SHUFL_BYTES_H32=8,SHUFL_BYTES_H61=16,SHUFL_BYTES_W=16,"
+          "SIX31=9,SIX61=6,STORES=0,TABMUL_CHAIN32=1,TAIL_FACTORED_PAIR31=1,TAIL_KERNELS=2,TAIL_MIXED31=1,"
+          "TAIL_TRIGS31=1,TAIL_TRIGS32=1,TAIL_TRIGS61=1,TW_RAW31=5,WEAVE32=10,WEAVE61=10,WIDE_MID=6,"
+          "WMUL=2,ZEROHACK_H=0");
+      core.erase("AXIS_WEIGHT");
+      offer("packed", core);
+    }
+    if (spec == "2:512:9:512:202") {
+      add("split-weights",
+          "AXIS_WEIGHT=5,BIAS61=0,CARRY_FAST2=1,CARRY_FOLD3261=1,CF_IN=0,CF_OUT=0,CRT_HYBRID_ORDER=1,"
+          "DIF61=0,FASTFP=2,FIELD_LOAD31=0,FIELD_LOAD61=2,GRAPHS=1,GRAPH_BATCH=199,GRAPH_ORDER=0,"
+          "GRAPH_PRIORITY=0,GRAPH_TAIL=0,HOIST_H31=0,HOIST_H32=0,HOIST_H61=0,HYBRID_WEIGHT_TABLE=2,"
+          "INPLACE=1,INPLACE_TILE31=16,INPLACE_TILE61=8,L1CUDA=3,L2PERSIST=1,L2PERSISTPCT=65,LAYOUT32=1,"
+          "LAYOUT61=1,LOADS=51501,MODM31=1,MULTI_Q=1,NINE_MAD=24,NOREG=0,NTT_TRANSPOSE31=0,NTT_TRANSPOSE61=0,"
+          "NTT_WEIGHT_TABLE=0,NVRTC_NTT_MIDDLE61=0,NVRTC_NTT_TAIL61=0,PAIR61=1,PDL=0,PDL_EARLY=0,"
+          "PFA3_FOLD61=1,PFA9_FOLD61=0,PFA_CARRY_SEED=0,PFA_LINEAR=1,PFA_SLAB=1,PFA_TABLE61=1,QROT61=0,"
+          "REGCF3261=4,REGMI32=5,REGMI61=104,REGMO32=6,REGMO61=8,REGTS32=50,REGTS61=120,SCALE31_FOLD=1,"
+          "SCALE31_SMALL=3,SCALE61_BXLOAD=2,SCALE61_DOT7=1,SCALE61_FOLD=1,SCALE61_MUL=0,SCALE61_SMALL=3,"
+          "SHUFL_BYTES_H31=8,SHUFL_BYTES_H32=8,SHUFL_BYTES_H61=16,SHUFL_BYTES_W=16,STORES=20,TABMUL_CHAIN32=1,"
+          "TAIL_FACTORED_PAIR31=0,TAIL_MIXED31=1,TAIL_TRIGS31=1,TAIL_TRIGS61=1,WEAVE32=277,WEAVE61=277,"
+          "WIN9_61=5,XBUF61=2");
+      core.erase("AXIS_WEIGHT");
+      core["FASTFP"] = "3";
+      offer("packed", core);
+    }
+    if (spec == "4:512:7:512:202") {
+      add("split-weights",
+          "AXIS_WEIGHT=5,BIAS61=1,CF_IN=0,CF_OUT=0,CRT_HYBRID_ORDER=1,DFT7_DOT31=5,DIF61=10,DISABLE_MUL64=0,"
+          "ENABLE_ALT_MUL64=0,ENABLE_MAD64=0,EVEN31=3,FASTFP=5,FIELD_LOAD31=4,FIELD_LOAD61=4,FIELD_QUEUES=0,"
+          "FUSE_WEIGHT_BUTTERFLY=1,GF31_CENTER=7,GF31_FSHR=1,GF31_IMAD=1,GF31_SQUARE=7,GF61_NARROW=0,"
+          "GRAPHS=1,GRAPH_BATCH=199,GRAPH_ORDER=0,GRAPH_PRIORITY=0,GRAPH_TAIL=0,H7_CARRY=2,H7_CRT=1,"
+          "H7_LINK=3,H7_SHARED=1,H7_WIN61=3,H7_X31=0,H7_X32=0,HOIST_H=0,HOIST_H31=0,HOIST_H32=0,"
+          "HOIST_H61=0,HYBRID_WEIGHT_TABLE=3,INPLACE=1,INPLACE_TILE=16,INPLACE_TILE31=16,INPLACE_TILE61=16,"
+          "L1CUDA=3,L2PERSIST=1,L2PERSISTPCT=65,LAYOUT32=36,LAYOUT61=13,LOADS=41542,MODM31=2,MULTI_Q=1,"
+          "NOREG=0,NTT_TRANSPOSE31=0,NTT_TRANSPOSE61=0,NTT_WEIGHT_TABLE=0,NVRTC_NTT_MIDDLE31=0,NVRTC_NTT_MIDDLE61=0,"
+          "NVRTC_NTT_TAIL31=0,NVRTC_NTT_TAIL61=0,PAIR61=1,PDL=0,PDL_EARLY=0,PFA_DEFER61=0,PFA_LINEAR=1,"
+          "PFA_QLOAD=0,PFA_SLAB=3,PFA_TABLE31=1,PFA_TABLE61=1,PFA_TABLE_IN=1,PFA_TABLE_OUT=1,QROT61=19,"
+          "REGCF323161=-1,REGMI31=-1,REGMI32=-1,REGMI61=-1,REGMO31=-1,REGMO32=-1,REGMO61=-1,REGTS31=80,"
+          "REGTS32=-1,REGTS61=3,SCALE31_FOLD=1,SCALE31_PFA=1,SCALE31_SMALL=3,SCALE61_BXLOAD=2,SCALE61_DOT7=1,"
+          "SCALE61_FOLD=2,SCALE61_MUL=0,SCALE61_PFA=0,SCALE61_SMALL=3,SHUFL_BYTES_H=8,SHUFL_BYTES_H31=8,"
+          "SHUFL_BYTES_H32=8,SHUFL_BYTES_H61=16,SHUFL_BYTES_W=8,STORES=0,TABMUL_CHAIN32=1,TAIL_FACTORED_PAIR31=0,"
+          "TAIL_KERNELS=2,TAIL_MIXED31=0,TAIL_TRIGS31=0,TAIL_TRIGS32=0,TAIL_TRIGS61=1,TW_RAW31=1,"
+          "WEAVE32=10,WEAVE61=10,WIDE_MID=6,ZEROHACK_H=0");
+      core.erase("AXIS_WEIGHT");
+      core["FASTFP"] = "7";
+      offer("packed", core);
+    }
+  }
+  if (options.empty()) return false;
+  auto timing = [&](const Option& o, int quick) {
+    return timeConfig(exponent,s,e.fft,{},quick,nullptr,o.values);
+  };
+  // Compile and check all options before timing. A compilation pause can
+  // cool the GPU and bias a single first result by several percent.
+  log("CUDA profiles for %s, %u complete settings\n",spec.c_str(),u32(options.size()));
+  // Upstream uses a wall-clock target per timing. Quick level 5 is the
+  // shortest run with the same 1000-iteration blocks as the production tests.
+  constexpr int sample = 5;
+  for (auto& o : options)
+    if (!std::isfinite(timing(o, sample))) o.times.push_back(numeric_limits<double>::infinity());
+  size_t n=options.size();
+  // timePRP includes its own one-second settling period on every call.
+  // Rotate the order so no one candidate always follows a compilation.
+  for(size_t r=0;r<3;++r) {
+    for(size_t j=0;j<n;++j) {
+      auto& o=options[r==0 ? j : r==1 ? n-1-j : (j+(n+1)/2)%n];
+      if(o.times.size()!=r || (!o.times.empty()&&!std::isfinite(o.times.back()))) continue;
+      o.times.push_back(timing(o, sample));
+    }
+  }
+  for (auto& o: options) {
+    if(o.times.size()!=3 || !std::ranges::all_of(o.times,[](double x){return std::isfinite(x);})) continue;
+    auto v=o.times;
+    std::sort(v.begin(),v.end());
+    o.median=v[1];
+    log("  %s  %.3f, %.3f, %.3f  median %.3f us/iter\n",
+        o.name.c_str(),o.times[0],o.times[1],o.times[2],o.median);
+  }
+  auto& initial=options.front();
+  auto* best=&initial;
+  for(auto& o: options) if(o.median < best->median) best=&o;
+  if(!std::isfinite(best->median)) return false;
+  if(best!=&initial && std::isfinite(initial.median)) {
+    unsigned wins=0;
+    for(unsigned j=0;j<3;++j) wins+=best->times[j]<initial.times[j];
+    if(wins<2 || best->median>=initial.median*0.999) best=&initial;
+  }
+  // Recreate the selected profile. The score is the measured median.
+  if (!std::isfinite(timing(*best, sample))) return false;
+  e.uses=best->values;
+  if (small) {
+    log("Verified low-exponent profile %s for %s, %.3f us/iter, %u keys\n",
+        best->name.c_str(),spec.c_str(),best->median,u32(e.uses.size()));
+    return true;
+  }
+  e.cost=best->median;
+  log("Verified CUDA profile %s for %s, %.3f us/iter, %u keys\n",
+      best->name.c_str(),spec.c_str(),e.cost,u32(e.uses.size()));
+  // Do not replace the full-range selection cost with a lower-exponent time.
+  int const requested = local.value("TUNE_EXP",0);
+  if (spec=="4:512:6:512:202" && !local.isCommandLineUse("QR25") &&
+      std::ranges::any_of(e.uses, [](const auto& kv) { return kv.first == "WAVEFRONT_R2" && kv.second == "1"; }) &&
+      (!requested || (requested >= 144967297 && requested <= 146000000)))
+    return waveProfile(s, requested ? u64(requested) : 145158329ull, e, true);
+  return true;
+}
+#endif
+
 void Tune::tune() {
+  Timer const tuneTimer;
   Args *args = shared.args;
+#ifdef CUDA_BACKEND
+  if (args->value("TUNE_PRESETS", 0) == 2 && args->tune.empty() &&
+      args->fftSpec.empty() && waveProfileDevice(shared)) {
+    // Collect all timings first. A slow untuned shape can still become
+    // the fastest one after applying the linked field and carry settings.
+    const auto shapes = FFTShape::multiSpec("4:512:6:512,2:512:9:512,1:512:8:512,4:512:7:512");
+    auto previous = TuneEntry::readTuneFile(*args);
+    int const requested = args->value("TUNE_EXP", 0);
+    vector<TuneEntry> measured;
+    for (auto const& shape : shapes) {
+      FFTConfig fft{shape, 202, CARRY_AUTO};
+      if (requested > 0 && u64(requested) > fft.maxExp()) continue;
+      TuneEntry e{0, fft, TuneEntry::usesFor(*args, fft)};
+      if (!waveProfile(shared, primes.prevPrime(fft.maxExp()), e))
+        throw "Failed to validate a wavefront tuning candidate";
+      measured.push_back(std::move(e));
+    }
+    if (measured.empty()) throw "No R2 transform covers the requested exponent";
+    {
+      // The raw rows may include dominated candidates. Only the selected
+      // rows below satisfy writeTuneFile's increasing cost and exponent invariant.
+      CycleFile candidates{"tune-candidates.txt"};
+      for (const auto& e : measured) {
+        string text;
+        for (const auto& [key, val] : e.uses) text += ", " + key + '=' + val;
+        candidates->printf("%6.1f %14s # %" PRIu64 "%s\n", e.cost, e.fft.spec().c_str(), e.fft.maxExp(), text.c_str());
+      }
+    }
+    vector<TuneEntry> results;
+    for (auto const& e : previous)
+      if (std::ranges::none_of(measured, [&](const auto& m) { return m.fft.spec() == e.fft.spec(); }))
+        e.update(results);
+    for (auto const& e : measured) e.update(results);
+    TuneEntry::writeTuneFile(results);
+    return;
+  }
+#endif
   vector<FFTShape> shapes = FFTShape::multiSpec(args->fftSpec);
 
   // There are some options and variants that are different based on GPU manufacturer
@@ -1516,8 +839,8 @@ void Tune::tune() {
         || (NVIDIAGPU && getNvidiaComputeCapability(shared.context->deviceId()) >= 300));
 
   bool tune_config = true;
-  bool execution_only = false;
   bool regs_only = false;
+  retune = Args::retuneKeys("short").value();   // -tune adds FFTs with the short retune, -tune regs=<val> chooses
   bool variants_only = false;
   double fine_pct = 0;                          // -tune fine: FFTs within this percent of earning a tune.txt entry get their register limits tuned
   bool time_FFTs = false;
@@ -1526,7 +849,6 @@ void Tune::tune() {
   u32 time_FFT6431 = 0;                         // FP64+M31 FFTs, an optional group like the ones below
   // Optional groups of FFTs: 0 = don't time them, 1 = time them, 2 = time only the groups set to 2.  A bare name means 1.
   u32 time_1K_256 = 0;                          // 1K:256 and 256:1K shapes (512:512 is almost always better)
-  u32 time_4K = 0;                              // The 4K-wide shapes that are not favored (height < 1K or middle < 9)
   u32 time_M61 = 0;                             // Type 3, M61-only NTTs
   u32 time_PFA = 1;                             // Hybrid FFT/NTTs (an FP32 or FP64 part) with a non-power-of-two middle.  Timed by default.
   bool time_inplace_only = NVIDIAGPU;           // Default is nVidia is better off with INPLACE=1, AMD GPUs need to time extra options used when INPLACE=0
@@ -1535,13 +857,16 @@ void Tune::tune() {
   u64 max_exponent = 350000000;
   if (!args->fftSpec.empty()) { min_exponent = 0; max_exponent = 1000000000000ull; }
   bool range_given = false;                     // minexp= or maxexp= was given
-  u32 warmup_secs = 300;                        // Seconds the GPU runs before the first timing (warmup=)
+  u32 warmup_secs = 15;                         // Seconds the GPU runs before the first timing (warmup=)
+  // -tune level=minimal|adequate|robust (what -setup runs):  minimal times the config.txt settings that matter most and sets the others
+  // to their expected best values (untimedConfigKeyVals), times one FFT family without type 2 or the mirrored shapes, and does not tune
+  // the register usage.  adequate is -tune without the register tuning; robust is -tune followed by -tune variants (FP64).
+  string level;
 
   // Parse input args
   for (const string& s : split(args->tune, ',')) {
     if (s.empty()) continue;
     if (s == "noconfig") tune_config = false;
-    if (s == "execution") execution_only = true;
     if (s == "regs") regs_only = true;
     if (s == "variants") variants_only = true;
     if (s == "fine") fine_pct = 2;
@@ -1552,7 +877,6 @@ void Tune::tune() {
     if (s == "fp32") time_FP32 = 1;
     if (s == "inplace") time_inplace_only = true;
     if (s == "1k256") time_1K_256 = 1;
-    if (s == "4k") time_4K = 1;
     if (s == "m61") time_M61 = 1;
     if (s == "pfa") time_PFA = 1;
     auto keyVal = split(s, '=');
@@ -1569,39 +893,24 @@ void Tune::tune() {
         range_given = true;
       }
       if (keyVal.front() == "1k256") time_1K_256 = stoi(keyVal.back());
-      if (keyVal.front() == "4k") time_4K = stoi(keyVal.back());
       if (keyVal.front() == "m61") time_M61 = stoi(keyVal.back());
       if (keyVal.front() == "pfa") time_PFA = stoi(keyVal.back());
       if (keyVal.front() == "fp6431") time_FFT6431 = stoi(keyVal.back());
       if (keyVal.front() == "fp32") time_FP32 = stoi(keyVal.back());
       if (keyVal.front() == "fine") fine_pct = stod(keyVal.back());
-      if (keyVal.front() == "tk") tkOption = keyVal.back() == "auto" ? -1 : stoi(keyVal.back());
+      if (keyVal.front() == "regs") { regs_only = true; retune = Args::retuneKeys(keyVal.back()).value(); }
+      if (keyVal.front() == "workers") workers = std::clamp(stoi(keyVal.back()), 1, 4);
+      if (keyVal.front() == "level") level = keyVal.back();
     }
   }
+  bool const minimal = level == "minimal";
+  bool const noRegs = minimal || level == "adequate";
+  bool const robust = level == "robust";
+  untimedConfigKeyVals.clear();
+  if (!level.empty()) { log("Tune level %s:  %s\n", level.c_str(), tuneLevelText(level)); }
   quick = std::max(quick, 1);
   quick = std::min(quick, 10);
-  bool waveDefault = false;
-#ifdef CUDA_BACKEND
-  // An explicit list of supported geometries can bypass the global
-  // coordinate search. Preserve special tuning modes and group filters.
-  bool simpleRequest=true;
-  for(const auto& x: split(args->tune,',')) {
-    if(!x.empty() && x!="execution" && !x.starts_with("warmup=") &&
-       !x.starts_with("quick=") && !x.starts_with("workers=")) simpleRequest=false;
-  }
-  waveDefault = args->fftSpec.empty() && args->tune.empty() &&
-      waveProfileDevice(shared) && shared.args->value("TUNE_PRESETS",2)==2;
-  if (waveDefault) {
-    shapes = FFTShape::multiSpec("4:512:6:512,2:512:9:512,1:512:8:512,4:512:7:512");
-    log("Wavefront profile scan on CUDA SM 12.0. Use -use TUNE_PRESETS=1 for the general range.\n");
-  }
-  if((waveDefault || !args->fftSpec.empty()) && !shapes.empty() && simpleRequest &&
-     waveProfileDevice(shared) && ranges::all_of(shapes,waveProfileShape)) {
-    execution_only=true;
-    if(args->tune.find("warmup=")==string::npos) warmup_secs=20;
-    log("Measuring CUDA profiles for all %u requested geometries before selection\n",u32(shapes.size()));
-  }
-#endif
+  inplaceOnly = time_inplace_only;
 
   // A GPU slows down for minutes as it heats up (clock boost, then the fan and the power limit catch up), and every option is timed
   // once, one after the other:  timed cold, the first options look faster than the later ones.  So run the GPU until it is hot.
@@ -1614,36 +923,7 @@ void Tune::tune() {
     while (timer.at() < warmup_secs) { timeConfig(exponent, shared, fft, {}, quick); }
   }
 
-  if (execution_only) {
-    if (!tune_config || regs_only || variants_only || fine_pct > 0) throw "-tune execution cannot be combined with noconfig, regs, variants or fine";
-    auto entries = TuneEntry::readTuneFile(*args);
-    auto requested = (args->fftSpec.empty() && !waveDefault) ? vector<FFTShape>{} : shapes;
-    if (requested.empty() && entries.empty()) requested.push_back(FFTShape(FFT3161, 512, 7, 512));
-    for (auto const& shape : requested) {
-      if (std::ranges::any_of(entries, [&](auto const& e) { return e.fft.shape.spec() == shape.spec(); })) continue;
-      FFTConfig const fft{shape, shape.fft_type == FFT64 ? 101u : 202u, CARRY_AUTO};
-      auto const uses = TuneEntry::usesFor(*args, fft);
-      double const cost = timeConfig(primes.prevPrime(fft.maxExp()), shared, fft, {}, 1, nullptr, uses);
-      if (!std::isfinite(cost)) throw "no verified initial execution profile";
-      entries.push_back(TuneEntry{cost, fft, uses});
-    }
-    if (requested.empty()) {
-      tuneEntryExecution(quick, {}, range_given ? min_exponent : 0,
-                         range_given ? max_exponent : UINT64_MAX / 2);
-    } else {
-      vector<TuneEntry> candidates;
-      for (const auto& e : entries) {
-        if (std::ranges::any_of(requested, [&](const FFTShape& shape) { return shape.spec() == e.fft.shape.spec(); })
-            && (!range_given || (e.fft.maxExp() >= min_exponent && e.fft.maxExp() <= 1.3 * max_exponent))) {
-          candidates.push_back(e);
-        }
-      }
-      refineCandidates(candidates, quick, false, true);
-    }
-    return;
-  }
-
-  // Only (re)tune the register limits of the existing tune.txt entries -- those of the -fft shapes, if given, and those used for the
+  // Only retune the settings of the existing tune.txt entries -- those of the -fft shapes, if given, and those used for the
   // exponents between minexp and maxexp, if either is given
   if (regs_only) {
     regTune(quick, args->fftSpec.empty() ? vector<FFTShape>{} : shapes, nullptr,
@@ -1692,7 +972,7 @@ void Tune::tune() {
 
   // A group set to 2 asks to time only those FFTs, e.g. fp6431=2 to add FFT6431 to a tune.txt made with -tune fp64.  The config.txt
   // settings are left as they are.
-  bool const onlyGroups = time_1K_256 == 2 || time_4K == 2 || time_M61 == 2 || time_PFA == 2 || time_FFT6431 == 2 || time_FP32 == 2;
+  bool const onlyGroups = time_1K_256 == 2 || time_M61 == 2 || time_PFA == 2 || time_FFT6431 == 2 || time_FP32 == 2;
   // A group set to 2 must not be left out by the FFT types timed: the FFTs with an FP32 part are NTT hybrids, and the PFA hybrids
   // are FP32 (NTT) or FP64+M31 FFTs
   if (time_FP32 == 2 || time_PFA == 2) { time_NTTs = true; }
@@ -1704,8 +984,7 @@ void Tune::tune() {
 
   // Look for best settings of various options.  Append best settings to config.txt.
   if (tune_config) {
-    auto const originalFlags = args->flags;
-    auto const originalPerFft = args->perFftConfig;
+    if (workers > 1) { log("Timing each option with %d concurrent workers.  Times are microseconds per iteration of their combined throughput.\n", workers); }
     vector<pair<string,int>> newConfigKeyVals;
     vector<pair<string,int>> suggestedConfigKeyVals;
 
@@ -1760,9 +1039,9 @@ void Tune::tune() {
         ntt = smallest(FFT3161, 202, ntt);
         log("Timing them at %" PRIu64 ", the middle of the exponent range\n", probe_exponent);
       }
-      double const fp64_time = timeConfig(probe_exponent, shared, fft, {}, quick);
+      double const fp64_time = timeOption(probe_exponent, fft, quick);
       log("Time for FP64 FFT %12s is %6.1f\n", fft.spec().c_str(), fp64_time);
-      double const ntt_time = timeConfig(probe_exponent, shared, ntt, {}, quick);
+      double const ntt_time = timeOption(probe_exponent, ntt, quick);
       log("Time for M31*M61 NTT %12s is %6.1f\n", ntt.spec().c_str(), ntt_time);
       if (fp64_time < ntt_time) {
         defaultShape = &defaultFFTShape;
@@ -1783,7 +1062,28 @@ void Tune::tune() {
           time_FFTs = true;
         }
       }
+      if (minimal && time_FFTs && time_NTTs) {
+        bool const fp64 = defaultShape == &defaultFFTShape;
+        log("A Minimal tune times only the faster family, the %s.\n", fp64 ? "FP64 FFTs" : "integer NTTs");
+        (fp64 ? time_NTTs : time_FFTs) = false;
+      }
     }
+
+    // Without -fft, an exponent range without 141M (e.g. minexp=330M,maxexp=336M) has its options timed on the FFTs that handle its
+    // middle, as the probe above chose them:  the smallest favored shape of each type, not the 141M wavefront shapes.
+    u64 const range_exponent = args->fftSpec.empty() && range_given && (141000001 < min_exponent || 141000001 > max_exponent)
+                               ? primes.prevPrime(min_exponent / 2 + max_exponent / 2) : 0;
+    auto const rangeShape = [&](enum FFT_TYPES type, u32 variant, FFTShape fallback) {
+      if (range_exponent == 0) { return fallback; }
+      vector<FFTShape> sizes = FFTShape::allShapes();
+      std::ranges::stable_sort(sizes, [](const FFTShape& a, const FFTShape& b) { return a.size() < b.size(); });
+      for (const FFTShape& shape : sizes) {
+        if (shape.fft_type == type && shape.isFavoredShape() && FFTConfig{shape, variant, CARRY_AUTO}.maxExp() >= range_exponent) { return shape; }
+      }
+      return fallback;
+    };
+    if (time_FFTs) { defaultFFTShape = rangeShape(FFT64, 101, defaultFFTShape); }
+    if (time_NTTs) { defaultNTTShape = rangeShape(FFT3161, 202, defaultNTTShape); }
 
     log("\n");
     log("Beginning timing of various options.  These settings will be appended to config.txt.\n");
@@ -1791,6 +1091,12 @@ void Tune::tune() {
     log("\n");
 
     u32 const variant = (defaultShape == &defaultFFTShape) ? 101 : 202;
+    {
+      bool const otherFP64 = time_FFTs && defaultShape == &defaultNTTShape, otherNTT = time_NTTs && defaultShape == &defaultFFTShape;
+      string const other = otherFP64 ? ", the FP64 options on " + FFTConfig{defaultFFTShape, 101, CARRY_AUTO}.spec()
+                         : otherNTT ? ", the NTT options on " + FFTConfig{defaultNTTShape, 202, CARRY_AUTO}.spec() : "";
+      log("Timing the options on %s%s\n", FFTConfig{*defaultShape, variant, CARRY_AUTO}.spec().c_str(), other.c_str());
+    }
 //GW: if fft spec on the command line specifies a variant then we should use that variant (I get some interesting results with 000 vs 101 vs 201 vs 202 likely due to rocm optimizer)
 
     // IN_WG/SIZEX, OUT_WG/SIZEX, PAD, MIDDLE_IN/OUT_LDS_TRANSPOSE apply only if INPLACE=0
@@ -1798,9 +1104,10 @@ void Tune::tune() {
     u32 const default_inplace = NVIDIAGPU ? 1 : AMDGPU && getAmdWavefrontWidth(shared.context->deviceId()) == 32 ? 2 : 0;
     u32 const current_inplace = args->value("INPLACE", default_inplace);
     args->flags["INPLACE"] = to_string(0);
+    if (File f = File::openRead("config.txt")) { configBeforeOptions = f.readAll(); } else { configBeforeOptions = ""; }
 
-    // Find best IN_WG,IN_SIZEX,OUT_WG,OUT_SIZEX settings
-    if (!time_inplace_only) {
+    // Find best IN_WG,IN_SIZEX,OUT_WG,OUT_SIZEX settings (a Minimal tune keeps the defaults of these and of the next three)
+    if (!time_inplace_only && !minimal) {
       FFTConfig const fft{*defaultShape, variant, CARRY_AUTO};
       u64 const exponent = primes.prevPrime(fft.maxExp());
       u32 best_in_wg = 0;
@@ -1813,8 +1120,8 @@ void Tune::tune() {
         for (u32 const in_sizex : {8, 16, 32}) {
           args->flags["IN_WG"] = to_string(in_wg);
           args->flags["IN_SIZEX"] = to_string(in_sizex);
-          double const cost = timeConfig(exponent, shared, fft, {}, quick);
-          if (args->verbose) log("Time for %12s using IN_WG=%u, IN_SIZEX=%u is %6.1f\n", fft.spec().c_str(), in_wg, in_sizex, cost);
+          double const cost = timeOption(exponent, fft, quick);
+          log("Time for %12s using IN_WG=%u, IN_SIZEX=%u is %6.1f\n", fft.spec().c_str(), in_wg, in_sizex, cost);
           if (in_wg == current_in_wg && in_sizex == current_in_sizex) current_cost = cost;
           if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_in_wg = in_wg; best_in_sizex = in_sizex; }
         }
@@ -1835,8 +1142,8 @@ void Tune::tune() {
         for (u32 const out_sizex : {8, 16, 32}) {
           args->flags["OUT_WG"] = to_string(out_wg);
           args->flags["OUT_SIZEX"] = to_string(out_sizex);
-          double const cost = timeConfig(exponent, shared, fft, {}, quick);
-          if (args->verbose) log("Time for %12s using OUT_WG=%u, OUT_SIZEX=%u is %6.1f\n", fft.spec().c_str(), out_wg, out_sizex, cost);
+          double const cost = timeOption(exponent, fft, quick);
+          log("Time for %12s using OUT_WG=%u, OUT_SIZEX=%u is %6.1f\n", fft.spec().c_str(), out_wg, out_sizex, cost);
           if (out_wg == current_out_wg && out_sizex == current_out_sizex) current_cost = cost;
           if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_out_wg = out_wg; best_out_sizex = out_sizex; }
         }
@@ -1849,7 +1156,7 @@ void Tune::tune() {
     }
 
     // Find best PAD setting.  Default is 256 bytes for AMD, 0 for all others.
-    if (!time_inplace_only) {
+    if (!time_inplace_only && !minimal) {
       FFTConfig const fft{*defaultShape, variant, CARRY_AUTO};
       u64 const exponent = primes.prevPrime(fft.maxExp());
       u32 best_pad = 0;
@@ -1858,8 +1165,8 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 const pad : {0, 64, 128, 256, 512}) {
         args->flags["PAD"] = to_string(pad);
-        double const cost = timeConfig(exponent, shared, fft, {}, quick);
-        if (args->verbose) log("Time for %12s using PAD=%u is %6.1f\n", fft.spec().c_str(), pad, cost);
+        double const cost = timeOption(exponent, fft, quick);
+        log("Time for %12s using PAD=%u is %6.1f\n", fft.spec().c_str(), pad, cost);
         if (pad == current_pad) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_pad = pad; }
       }
@@ -1869,7 +1176,7 @@ void Tune::tune() {
     }
 
     // Find best MIDDLE_IN_LDS_TRANSPOSE setting
-    if (!time_inplace_only) {
+    if (!time_inplace_only && !minimal) {
       FFTConfig const fft{*defaultShape, variant, CARRY_AUTO};
       u64 const exponent = primes.prevPrime(fft.maxExp());
       u32 best_middle_in_lds_transpose = 0;
@@ -1878,8 +1185,8 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 const middle_in_lds_transpose : {0, 1}) {
         args->flags["MIDDLE_IN_LDS_TRANSPOSE"] = to_string(middle_in_lds_transpose);
-        double const cost = timeConfig(exponent, shared, fft, {}, quick);
-        if (args->verbose) log("Time for %12s using MIDDLE_IN_LDS_TRANSPOSE=%u is %6.1f\n", fft.spec().c_str(), middle_in_lds_transpose, cost);
+        double const cost = timeOption(exponent, fft, quick);
+        log("Time for %12s using MIDDLE_IN_LDS_TRANSPOSE=%u is %6.1f\n", fft.spec().c_str(), middle_in_lds_transpose, cost);
         if (middle_in_lds_transpose == current_middle_in_lds_transpose) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_middle_in_lds_transpose = middle_in_lds_transpose; }
       }
@@ -1889,7 +1196,7 @@ void Tune::tune() {
     }
 
     // Find best MIDDLE_OUT_LDS_TRANSPOSE setting
-    if (!time_inplace_only) {
+    if (!time_inplace_only && !minimal) {
       FFTConfig const fft{*defaultShape, variant, CARRY_AUTO};
       u64 const exponent = primes.prevPrime(fft.maxExp());
       u32 best_middle_out_lds_transpose = 0;
@@ -1898,8 +1205,8 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 const middle_out_lds_transpose : {0, 1}) {
         args->flags["MIDDLE_OUT_LDS_TRANSPOSE"] = to_string(middle_out_lds_transpose);
-        double const cost = timeConfig(exponent, shared, fft, {}, quick);
-        if (args->verbose) log("Time for %12s using MIDDLE_OUT_LDS_TRANSPOSE=%u is %6.1f\n", fft.spec().c_str(), middle_out_lds_transpose, cost);
+        double const cost = timeOption(exponent, fft, quick);
+        log("Time for %12s using MIDDLE_OUT_LDS_TRANSPOSE=%u is %6.1f\n", fft.spec().c_str(), middle_out_lds_transpose, cost);
         if (middle_out_lds_transpose == current_middle_out_lds_transpose) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_middle_out_lds_transpose = middle_out_lds_transpose; }
       }
@@ -1912,6 +1219,7 @@ void Tune::tune() {
     if (time_inplace_only) {
       args->flags["INPLACE"] = to_string(1);
       newConfigKeyVals.emplace_back("INPLACE", 1);
+      savePartialConfig(newConfigKeyVals, suggestedConfigKeyVals);
     }
     // Find best INPLACE setting
     else {
@@ -1920,10 +1228,11 @@ void Tune::tune() {
       u32 best_inplace = 0;
       double best_cost = -1.0;
       double current_cost = -1.0;
-      for (u32 const inplace : {0, 1, 2}) {        // 1 = nVidia friendly layout, 2 = AMD friendly layout
+      for (u32 const inplace : {0, 1, 2, 3}) {     // 1 = nVidia friendly layout, 2 = AMD friendly layout, 3 = padded layout
+        if (minimal && (inplace == 1 || inplace == 2)) { continue; }     // Minimal:  not in place (default IN/OUT/PAD settings) or padded
         args->flags["INPLACE"] = to_string(inplace);
-        double const cost = timeConfig(exponent, shared, fft, {}, quick);
-        if (args->verbose) log("Time for %12s using INPLACE=%u is %6.1f\n", fft.spec().c_str(), inplace, cost);
+        double const cost = timeOption(exponent, fft, quick);
+        log("Time for %12s using INPLACE=%u is %6.1f\n", fft.spec().c_str(), inplace, cost);
         if (inplace == current_inplace) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_inplace = inplace; }
       }
@@ -1937,6 +1246,20 @@ void Tune::tune() {
       u32 loads = args->value("LOADS", 0);
       u32 stores = args->value("STORES", 0);
 
+      // A Minimal tune sets the other digits to the values expected to be best.  Data used once is loaded and stored nontemporally (the
+      // carry shuttle, the trig data used once), trig data used more than once temporally.  With the PTX hints the carry shuttle is
+      // loaded as its last use and stored to L2.  These are what a full -tune found on a Radeon VII (LOADS=10011, STORES=11) and an RTX
+      // 5080 (carry shuttle 4/2, trig loads 0).
+      if (minimal) {
+        bool const hints = NVIDIAGPU && !NO_ASM;
+        u32 const cs_load = hints ? 4 : 1, cs_store = hints ? 2 : 1, once_load = hints ? 0 : 1;
+        loads = once_load * 10000 + cs_load * 10 + loads % 10;      // trig several uses and frequently used:  0
+        stores = stores / 100 * 100 + cs_store * 10 + stores % 10;
+        args->flags["LOADS"] = to_string(loads);
+        args->flags["STORES"] = to_string(stores);
+        log("Minimal tune:  LOADS=%u, STORES=%u except for the FFT data digit, which is timed\n", loads, stores);
+      }
+
       // Find best FFT data LOADS setting
       if (true) {
         FFTConfig const fft{*defaultShape, variant, CARRY_AUTO};
@@ -1945,9 +1268,11 @@ void Tune::tune() {
         double best_cost = -1.0;
         for (u32 const fft_load : {0, 1, 2, 3, 4}) {
           if (fft_load >= 2 && (!NVIDIAGPU || NO_ASM)) continue;
+          // Minimal:  temporal or not.  With the PTX hints that is last use (4), which won on an RTX 5080.
+          if (minimal && fft_load != 0 && fft_load != (NVIDIAGPU && !NO_ASM ? 4u : 1u)) continue;
           args->flags["LOADS"] = to_string(loads / 10 * 10 + fft_load);
-          double const cost = timeConfig(exponent, shared, fft, {}, quick);
-          if (args->verbose) log("Time for %12s using FFT load=%u is %6.1f\n", fft.spec().c_str(), fft_load, cost);
+          double const cost = timeOption(exponent, fft, quick);
+          log("Time for %12s using FFT load=%u is %6.1f\n", fft.spec().c_str(), fft_load, cost);
           if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_fft_load = fft_load; }
         }
         log("Best FFT load is %u.  Default is 0.\n", best_fft_load);
@@ -1963,9 +1288,10 @@ void Tune::tune() {
         double best_cost = -1.0;
         for (u32 const fft_store : {0, 1, 2, 3}) {
           if (fft_store >= 2 && (!NVIDIAGPU || NO_ASM)) continue;
+          if (minimal && fft_store >= 2) continue;     // Minimal:  temporal or not
           args->flags["STORES"] = to_string(stores / 10 * 10 + fft_store);
-          double const cost = timeConfig(exponent, shared, fft, {}, quick);
-          if (args->verbose) log("Time for %12s using FFT store=%u is %6.1f\n", fft.spec().c_str(), fft_store, cost);
+          double const cost = timeOption(exponent, fft, quick);
+          log("Time for %12s using FFT store=%u is %6.1f\n", fft.spec().c_str(), fft_store, cost);
           if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_fft_store = fft_store; }
         }
         log("Best FFT store is %u.  Default is 0.\n", best_fft_store);
@@ -1974,7 +1300,7 @@ void Tune::tune() {
       }
 
       // Find best carryShuttle LOADS/STORES settings
-      if (true) {
+      if (!minimal) {
         FFTConfig const fft{*defaultShape, variant, CARRY_AUTO};
         u64 const exponent = primes.prevPrime(fft.maxExp());
         u32 best_cs_load = 0, best_cs_store = 0;
@@ -1985,8 +1311,8 @@ void Tune::tune() {
           u32 const cs_store = cs == 0 ? 0 : cs == 1 ? 1 : 2;
           args->flags["LOADS"] = to_string(loads / 100 * 100 + cs_load * 10 + loads % 10);
           args->flags["STORES"] = to_string(stores / 100 * 100 + cs_store * 10 + stores % 10);
-          double const cost = timeConfig(exponent, shared, fft, {}, quick);
-          if (args->verbose) log("Time for %12s using carry shuttle load=%u, store=%u is %6.1f\n", fft.spec().c_str(), cs_load, cs_store, cost);
+          double const cost = timeOption(exponent, fft, quick);
+          log("Time for %12s using carry shuttle load=%u, store=%u is %6.1f\n", fft.spec().c_str(), cs_load, cs_store, cost);
           if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_cs_load = cs_load; best_cs_store = cs_store; }
         }
         log("Best carry shuttle load/store is %u/%u.  Default is 0/0.\n", best_cs_load, best_cs_store);
@@ -1997,7 +1323,7 @@ void Tune::tune() {
       }
 
       // Find best TRIG frequently used data LOADS setting
-      if (true) {
+      if (!minimal) {
         FFTConfig const fft{*defaultShape, variant, CARRY_AUTO};
         u64 const exponent = primes.prevPrime(fft.maxExp());
         u32 best_trig_load = 0;
@@ -2005,8 +1331,8 @@ void Tune::tune() {
         for (u32 const trig_load : {0, 5}) {
           if (trig_load >= 2 && (!NVIDIAGPU || NO_ASM)) continue;
           args->flags["LOADS"] = to_string(loads / 1000 * 1000 + trig_load * 100 + loads % 100);
-          double const cost = timeConfig(exponent, shared, fft, {}, quick);
-          if (args->verbose) log("Time for %12s using Trig frequently used load=%u is %6.1f\n", fft.spec().c_str(), trig_load, cost);
+          double const cost = timeOption(exponent, fft, quick);
+          log("Time for %12s using Trig frequently used load=%u is %6.1f\n", fft.spec().c_str(), trig_load, cost);
           if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_trig_load = trig_load; }
         }
         log("Best Trig frequently used load is %u.  Default is 0.\n", best_trig_load);
@@ -2015,7 +1341,7 @@ void Tune::tune() {
       }
 
       // Find best TRIG several uses data LOADS setting
-      if (true) {
+      if (!minimal) {
         FFTConfig const fft{*defaultShape, variant, CARRY_AUTO};
         u64 const exponent = primes.prevPrime(fft.maxExp());
         u32 best_trig_load = 0;
@@ -2023,8 +1349,8 @@ void Tune::tune() {
         for (u32 const trig_load : {0, 1, 2, 3, 4, 5}) {
           if (trig_load >= 2 && (!NVIDIAGPU || NO_ASM)) continue;
           args->flags["LOADS"] = to_string(loads / 10000 * 10000 + trig_load * 1000 + loads % 1000);
-          double const cost = timeConfig(exponent, shared, fft, {}, quick);
-          if (args->verbose) log("Time for %12s using Trig several uses load=%u is %6.1f\n", fft.spec().c_str(), trig_load, cost);
+          double const cost = timeOption(exponent, fft, quick);
+          log("Time for %12s using Trig several uses load=%u is %6.1f\n", fft.spec().c_str(), trig_load, cost);
           if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_trig_load = trig_load; }
         }
         log("Best Trig several uses load is %u.  Default is 0.\n", best_trig_load);
@@ -2033,7 +1359,7 @@ void Tune::tune() {
       }
 
       // Find best TRIG used once data LOADS setting
-      if (true) {
+      if (!minimal) {
         FFTConfig const fft{*defaultShape, variant, CARRY_AUTO};
         u64 const exponent = primes.prevPrime(fft.maxExp());
         u32 best_trig_load = 0;
@@ -2041,8 +1367,8 @@ void Tune::tune() {
         for (u32 const trig_load : {0, 1, 2, 3, 4, 5}) {
           if (trig_load >= 2 && (!NVIDIAGPU || NO_ASM)) continue;
           args->flags["LOADS"] = to_string(trig_load * 10000 + loads % 10000);
-          double const cost = timeConfig(exponent, shared, fft, {}, quick);
-          if (args->verbose) log("Time for %12s using Trig used once load=%u is %6.1f\n", fft.spec().c_str(), trig_load, cost);
+          double const cost = timeOption(exponent, fft, quick);
+          log("Time for %12s using Trig used once load=%u is %6.1f\n", fft.spec().c_str(), trig_load, cost);
           if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_trig_load = trig_load; }
         }
         log("Best Trig used once load is %u.  Default is 0.\n", best_trig_load);
@@ -2051,18 +1377,24 @@ void Tune::tune() {
       }
 
       // Write accumulated LOADS/STORES settings
-      configsUpdate(1.000, 0.000, 0.000, "LOADS", loads, newConfigKeyVals, suggestedConfigKeyVals);
+      if (minimal) {
+        untimedConfigKeyVals.emplace_back("LOADS", loads);
+        untimedConfigKeyVals.emplace_back("STORES", stores);
+        savePartialConfig(newConfigKeyVals, suggestedConfigKeyVals);
+      } else {
+        configsUpdate(1.000, 0.000, 0.000, "LOADS", loads, newConfigKeyVals, suggestedConfigKeyVals);
+        configsUpdate(1.000, 0.000, 0.000, "STORES", stores, newConfigKeyVals, suggestedConfigKeyVals);
+      }
       args->flags["LOADS"] = to_string(loads);
-      configsUpdate(1.000, 0.000, 0.000, "STORES", stores, newConfigKeyVals, suggestedConfigKeyVals);
       args->flags["STORES"] = to_string(stores);
     }
 
-#ifndef CUDA_BACKEND
+#if !defined(CUDA_BACKEND) && !defined(METAL_BACKEND)
     // Find best FAST_BARRIER setting.  Skip it where it provably can't do anything: base.cl forces it off
     // whenever the compiled wavefront isn't 64 (RDNA under ROCm's OpenCL compiler always picks 32) or the
     // device is CDNA2/CDNA3 (gfx90a, gfx94x/gfx95x -- wave64 too, but with the same non-waiting barrier as
     // RDNA), so testing FAST_BARRIER=1 there would just repeat the FAST_BARRIER=0 timing.
-    if (!amdFastBarrierUnsafe(shared.context->deviceId())) {                 // FAST_BARRIER now works for nVidia GPUs too (from what I've seen)
+    if (!minimal && !amdFastBarrierUnsafe(shared.context->deviceId())) {     // FAST_BARRIER now works for nVidia GPUs too (from what I've seen)
       FFTConfig const fft{*defaultShape, variant, CARRY_AUTO};
       u64 const exponent = primes.prevPrime(fft.maxExp());
       u32 best_fast_barrier = 0;
@@ -2071,8 +1403,8 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 const fast_barrier : {0, 1}) {
         args->flags["FAST_BARRIER"] = to_string(fast_barrier);
-        double const cost = timeConfig(exponent, shared, fft, {}, quick);
-        if (args->verbose) log("Time for %12s using FAST_BARRIER=%u is %6.1f\n", fft.spec().c_str(), fast_barrier, cost);
+        double const cost = timeOption(exponent, fft, quick);
+        log("Time for %12s using FAST_BARRIER=%u is %6.1f\n", fft.spec().c_str(), fast_barrier, cost);
         if (fast_barrier == current_fast_barrier) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_fast_barrier = fast_barrier; }
       }
@@ -2082,8 +1414,10 @@ void Tune::tune() {
     }
 #endif
 
+    // A Minimal tune leaves the settings from here to CMUL61WHERE, the unrolls, 256RADIX8 and PDL at their defaults:  on an RTX 5080 and a
+    // Radeon VII they made 0.5% or less.
     // Find best TAIL_TRIGS setting
-    if (time_FFTs) {
+    if (time_FFTs && !minimal) {
       FFTConfig const fft{defaultFFTShape, 101, CARRY_AUTO};
       u64 const exponent = primes.prevPrime(fft.maxExp());
       u32 best_tail_trigs = 0;
@@ -2092,8 +1426,8 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 const tail_trigs : {0, 1, 2}) {
         args->flags["TAIL_TRIGS"] = to_string(tail_trigs);
-        double const cost = timeConfig(exponent, shared, fft, {}, quick);
-        if (args->verbose) log("Time for %12s using TAIL_TRIGS=%u is %6.1f\n", fft.spec().c_str(), tail_trigs, cost);
+        double const cost = timeOption(exponent, fft, quick);
+        log("Time for %12s using TAIL_TRIGS=%u is %6.1f\n", fft.spec().c_str(), tail_trigs, cost);
         if (tail_trigs == current_tail_trigs) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_tail_trigs = tail_trigs; }
       }
@@ -2103,7 +1437,7 @@ void Tune::tune() {
     }
 
     // Find best TAIL_TRIGS31 setting
-    if (time_NTTs) {
+    if (time_NTTs && !minimal) {
       FFTConfig fft{defaultNTTShape, 202, CARRY_AUTO};
       if (!fft.NTT_GF31) fft = FFTConfig(FFTShape(FFT3161, 512, 7, 512), 202, CARRY_AUTO);
       u64 const exponent = primes.prevPrime(fft.maxExp());
@@ -2113,8 +1447,8 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 const tail_trigs : {0, 1}) {
         args->flags["TAIL_TRIGS31"] = to_string(tail_trigs);
-        double const cost = timeConfig(exponent, shared, fft, {}, quick);
-        if (args->verbose) log("Time for %12s using TAIL_TRIGS31=%u is %6.1f\n", fft.spec().c_str(), tail_trigs, cost);
+        double const cost = timeOption(exponent, fft, quick);
+        log("Time for %12s using TAIL_TRIGS31=%u is %6.1f\n", fft.spec().c_str(), tail_trigs, cost);
         if (tail_trigs == current_tail_trigs) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_tail_trigs = tail_trigs; }
       }
@@ -2124,9 +1458,9 @@ void Tune::tune() {
     }
 
     // Find best TAIL_TRIGS32 setting
-    if (time_NTTs && time_FP32) {
+    if (time_NTTs && time_FP32 && !minimal) {
       FFTConfig fft{defaultNTTShape, 202, CARRY_AUTO};
-      if (!fft.FFT_FP32) fft = FFTConfig(FFTShape(FFT3261, 512, 8, 512), 202, CARRY_AUTO);
+      if (!fft.FFT_FP32) fft = FFTConfig(rangeShape(FFT3261, 202, FFTShape(FFT3261, 512, 8, 512)), 202, CARRY_AUTO);
       u64 const exponent = primes.prevPrime(u64(fft.maxBpw() * 0.95 * fft.shape.size()));   // Back off the maxExp as different settings will have different maxBpw
       u32 best_tail_trigs = 0;
       u32 const current_tail_trigs = args->value("TAIL_TRIGS32", 2);
@@ -2134,8 +1468,8 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 const tail_trigs : {0, 1, 2}) {
         args->flags["TAIL_TRIGS32"] = to_string(tail_trigs);
-        double const cost = timeConfig(exponent, shared, fft, {}, quick);
-        if (args->verbose) log("Time for %12s using TAIL_TRIGS32=%u is %6.1f\n", fft.spec().c_str(), tail_trigs, cost);
+        double const cost = timeOption(exponent, fft, quick);
+        log("Time for %12s using TAIL_TRIGS32=%u is %6.1f\n", fft.spec().c_str(), tail_trigs, cost);
         if (tail_trigs == current_tail_trigs) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_tail_trigs = tail_trigs; }
       }
@@ -2145,7 +1479,7 @@ void Tune::tune() {
     }
 
     // Find best TAIL_TRIGS61 setting
-    if (time_NTTs) {
+    if (time_NTTs && !minimal) {
       FFTConfig fft{defaultNTTShape, 202, CARRY_AUTO};
       if (!fft.NTT_GF61) fft = FFTConfig(FFTShape(FFT3161, 512, 7, 512), 202, CARRY_AUTO);
       u64 const exponent = primes.prevPrime(fft.maxExp());
@@ -2155,8 +1489,8 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 const tail_trigs : {0, 1}) {
         args->flags["TAIL_TRIGS61"] = to_string(tail_trigs);
-        double const cost = timeConfig(exponent, shared, fft, {}, quick);
-        if (args->verbose) log("Time for %12s using TAIL_TRIGS61=%u is %6.1f\n", fft.spec().c_str(), tail_trigs, cost);
+        double const cost = timeOption(exponent, fft, quick);
+        log("Time for %12s using TAIL_TRIGS61=%u is %6.1f\n", fft.spec().c_str(), tail_trigs, cost);
         if (tail_trigs == current_tail_trigs) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_tail_trigs = tail_trigs; }
       }
@@ -2166,7 +1500,7 @@ void Tune::tune() {
     }
 
     // Find best TABMUL_CHAIN setting
-    if (time_FFTs) {
+    if (time_FFTs && !minimal) {
       FFTConfig const fft{defaultFFTShape, 101, CARRY_AUTO};
       u64 const exponent = primes.prevPrime(fft.maxExp());
       u32 best_tabmul_chain = 0;
@@ -2175,8 +1509,8 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 const tabmul_chain : {0, 1}) {
         args->flags["TABMUL_CHAIN"] = to_string(tabmul_chain);
-        double const cost = timeConfig(exponent, shared, fft, {}, quick);
-        if (args->verbose) log("Time for %12s using TABMUL_CHAIN=%u is %6.1f\n", fft.spec().c_str(), tabmul_chain, cost);
+        double const cost = timeOption(exponent, fft, quick);
+        log("Time for %12s using TABMUL_CHAIN=%u is %6.1f\n", fft.spec().c_str(), tabmul_chain, cost);
         if (tabmul_chain == current_tabmul_chain) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_tabmul_chain = tabmul_chain; }
       }
@@ -2186,7 +1520,7 @@ void Tune::tune() {
     }
 
     // Find best TABMUL_CHAIN31 setting
-    if (time_NTTs) {
+    if (time_NTTs && !minimal) {
       FFTConfig fft{defaultNTTShape, 202, CARRY_AUTO};
       if (!fft.NTT_GF31) fft = FFTConfig(FFTShape(FFT3161, 512, 7, 512), 202, CARRY_AUTO);
       u64 const exponent = primes.prevPrime(fft.maxExp());
@@ -2196,8 +1530,8 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 const tabmul_chain : {0, 1}) {
         args->flags["TABMUL_CHAIN31"] = to_string(tabmul_chain);
-        double const cost = timeConfig(exponent, shared, fft, {}, quick);
-        if (args->verbose) log("Time for %12s using TABMUL_CHAIN31=%u is %6.1f\n", fft.spec().c_str(), tabmul_chain, cost);
+        double const cost = timeOption(exponent, fft, quick);
+        log("Time for %12s using TABMUL_CHAIN31=%u is %6.1f\n", fft.spec().c_str(), tabmul_chain, cost);
         if (tabmul_chain == current_tabmul_chain) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_tabmul_chain = tabmul_chain; }
       }
@@ -2207,9 +1541,9 @@ void Tune::tune() {
     }
 
     // Find best TABMUL_CHAIN32 setting
-    if (time_NTTs && time_FP32) {
+    if (time_NTTs && time_FP32 && !minimal) {
       FFTConfig fft{defaultNTTShape, 202, CARRY_AUTO};
-      if (!fft.FFT_FP32) fft = FFTConfig(FFTShape(FFT3261, 512, 8, 512), 202, CARRY_AUTO);
+      if (!fft.FFT_FP32) fft = FFTConfig(rangeShape(FFT3261, 202, FFTShape(FFT3261, 512, 8, 512)), 202, CARRY_AUTO);
       u64 const exponent = primes.prevPrime(u64(fft.maxBpw() * 0.95 * fft.shape.size()));   // Back off the maxExp as different settings will have different maxBpw
       u32 best_tabmul_chain = 0;
       u32 const current_tabmul_chain = args->value("TABMUL_CHAIN32", 0);
@@ -2217,8 +1551,8 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 const tabmul_chain : {0, 1}) {
         args->flags["TABMUL_CHAIN32"] = to_string(tabmul_chain);
-        double const cost = timeConfig(exponent, shared, fft, {}, quick);
-        if (args->verbose) log("Time for %12s using TABMUL_CHAIN32=%u is %6.1f\n", fft.spec().c_str(), tabmul_chain, cost);
+        double const cost = timeOption(exponent, fft, quick);
+        log("Time for %12s using TABMUL_CHAIN32=%u is %6.1f\n", fft.spec().c_str(), tabmul_chain, cost);
         if (tabmul_chain == current_tabmul_chain) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_tabmul_chain = tabmul_chain; }
       }
@@ -2227,25 +1561,34 @@ void Tune::tune() {
       args->flags["TABMUL_CHAIN32"] = to_string(best_tabmul_chain);
     }
 
-    // Find best TABMUL_CHAIN61 setting
+    // Find best CMUL61WHERE setting:  time 0 and each table's digit alone (1, 10, 100).  Taking the digits as independent, the best setting
+    // is the sum of those that beat 0, and a setting's cost is 0's cost plus each of its digits' gains.
     if (time_NTTs) {
       FFTConfig fft{defaultNTTShape, 202, CARRY_AUTO};
       if (!fft.NTT_GF61) fft = FFTConfig(FFTShape(FFT3161, 512, 7, 512), 202, CARRY_AUTO);
       u64 const exponent = primes.prevPrime(fft.maxExp());
-      u32 best_tabmul_chain = 0;
-      u32 const current_tabmul_chain = args->value("TABMUL_CHAIN61", 0);
-      double best_cost = -1.0;
-      double current_cost = -1.0;
-      for (u32 const tabmul_chain : {0, 1}) {
-        args->flags["TABMUL_CHAIN61"] = to_string(tabmul_chain);
-        double const cost = timeConfig(exponent, shared, fft, {}, quick);
-        if (args->verbose) log("Time for %12s using TABMUL_CHAIN61=%u is %6.1f\n", fft.spec().c_str(), tabmul_chain, cost);
-        if (tabmul_chain == current_tabmul_chain) current_cost = cost;
-        if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_tabmul_chain = tabmul_chain; }
+      u32 const current_where = args->value("CMUL61WHERE", cmul61WhereDefault(isAmdGpu(shared.context->deviceId())));
+      auto timeWhere = [&](u32 where) {
+        args->flags["CMUL61WHERE"] = to_string(where);
+        double const cost = timeOption(exponent, fft, quick);
+        log("Time for %12s using CMUL61WHERE=%u is %6.1f\n", fft.spec().c_str(), where, cost);
+        return cost;
+      };
+      double const cost0 = timeWhere(0);
+      double gain[3];
+      u32 best_where = 0;
+      for (u32 d = 0, place = 1; d < 3; ++d, place *= 10) {
+        gain[d] = timeWhere(place) - cost0;
+        if (gain[d] < 0) best_where += place;
       }
-      log("Best TABMUL_CHAIN61 is %u.  Default TABMUL_CHAIN61 is 0.\n", best_tabmul_chain);
-      configsUpdate(current_cost, best_cost, 0.003, "TABMUL_CHAIN61", best_tabmul_chain, newConfigKeyVals, suggestedConfigKeyVals);
-      args->flags["TABMUL_CHAIN61"] = to_string(best_tabmul_chain);
+      auto estimate = [&](u32 where) {
+        double cost = cost0;
+        for (u32 d = 0, place = 1; d < 3; ++d, place *= 10) { if (where / place % 10) cost += gain[d]; }
+        return cost;
+      };
+      log("Best CMUL61WHERE is %u.  Default CMUL61WHERE is %u.\n", best_where, current_where);
+      configsUpdate(estimate(current_where), estimate(best_where), 0.0, "CMUL61WHERE", best_where, newConfigKeyVals, suggestedConfigKeyVals);
+      args->flags["CMUL61WHERE"] = to_string(best_where);
     }
 
     // Find best MODM31 setting
@@ -2260,8 +1603,8 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 const modm31 : {0, 1, 2, 3}) {
         args->flags["MODM31"] = to_string(modm31);
-        double const cost = timeConfig(exponent, shared, fft, {}, quick);
-        if (args->verbose) log("Time for %12s using MODM31=%u is %6.1f\n", fft.spec().c_str(), modm31, cost);
+        double const cost = timeOption(exponent, fft, quick);
+        log("Time for %12s using MODM31=%u is %6.1f\n", fft.spec().c_str(), modm31, cost);
         if (modm31 == current_modm31) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_modm31 = modm31; }
       }
@@ -2271,7 +1614,7 @@ void Tune::tune() {
     }
 
     // Find best UNROLL_W setting
-    if (true) {
+    if (!minimal) {
       FFTConfig const fft{*defaultShape, variant, CARRY_AUTO};
       u64 const exponent = primes.prevPrime(fft.maxExp());
       u32 best_unroll_w = 0;
@@ -2280,8 +1623,8 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 const unroll_w : {0, 1}) {
         args->flags["UNROLL_W"] = to_string(unroll_w);
-        double const cost = timeConfig(exponent, shared, fft, {}, quick);
-        if (args->verbose) log("Time for %12s using UNROLL_W=%u is %6.1f\n", fft.spec().c_str(), unroll_w, cost);
+        double const cost = timeOption(exponent, fft, quick);
+        log("Time for %12s using UNROLL_W=%u is %6.1f\n", fft.spec().c_str(), unroll_w, cost);
         if (unroll_w == current_unroll_w) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_unroll_w = unroll_w; }
       }
@@ -2291,7 +1634,7 @@ void Tune::tune() {
     }
 
     // Find best UNROLL_H setting
-    if (true) {
+    if (!minimal) {
       FFTConfig const fft{*defaultShape, variant, CARRY_AUTO};
       u64 const exponent = primes.prevPrime(fft.maxExp());
       u32 best_unroll_h = 0;
@@ -2300,8 +1643,8 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 const unroll_h : {0, 1}) {
         args->flags["UNROLL_H"] = to_string(unroll_h);
-        double const cost = timeConfig(exponent, shared, fft, {}, quick);
-        if (args->verbose) log("Time for %12s using UNROLL_H=%u is %6.1f\n", fft.spec().c_str(), unroll_h, cost);
+        double const cost = timeOption(exponent, fft, quick);
+        log("Time for %12s using UNROLL_H=%u is %6.1f\n", fft.spec().c_str(), unroll_h, cost);
         if (unroll_h == current_unroll_h) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_unroll_h = unroll_h; }
       }
@@ -2311,7 +1654,7 @@ void Tune::tune() {
     }
 
     // Find best 256RADIX8_W setting.  It only matters at a width of 256, so time the default shape with width and height 256.
-    if (true) {
+    if (!minimal) {
       FFTConfig const fft{FFTShape(defaultShape->fft_type, 256, defaultShape->middle, 256), variant, CARRY_AUTO};
       u64 const exponent = primes.prevPrime(fft.maxExp());
       u32 best_radix8_w = 0;
@@ -2320,8 +1663,8 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 const radix8_w : {0, 1}) {
         args->flags["256RADIX8_W"] = to_string(radix8_w);
-        double const cost = timeConfig(exponent, shared, fft, {}, quick);
-        if (args->verbose) log("Time for %12s using 256RADIX8_W=%u is %6.1f\n", fft.spec().c_str(), radix8_w, cost);
+        double const cost = timeOption(exponent, fft, quick);
+        log("Time for %12s using 256RADIX8_W=%u is %6.1f\n", fft.spec().c_str(), radix8_w, cost);
         if (radix8_w == current_radix8_w) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_radix8_w = radix8_w; }
       }
@@ -2331,7 +1674,7 @@ void Tune::tune() {
     }
 
     // Find best 256RADIX8_H setting.  It only matters at a height of 256, so time the default shape with height and width 256.
-    if (true) {
+    if (!minimal) {
       FFTConfig const fft{FFTShape(defaultShape->fft_type, 256, defaultShape->middle, 256), variant, CARRY_AUTO};
       u64 const exponent = primes.prevPrime(fft.maxExp());
       u32 best_radix8_h = 0;
@@ -2340,8 +1683,8 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 const radix8_h : {0, 1}) {
         args->flags["256RADIX8_H"] = to_string(radix8_h);
-        double const cost = timeConfig(exponent, shared, fft, {}, quick);
-        if (args->verbose) log("Time for %12s using 256RADIX8_H=%u is %6.1f\n", fft.spec().c_str(), radix8_h, cost);
+        double const cost = timeOption(exponent, fft, quick);
+        log("Time for %12s using 256RADIX8_H=%u is %6.1f\n", fft.spec().c_str(), radix8_h, cost);
         if (radix8_h == current_radix8_h) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_radix8_h = radix8_h; }
       }
@@ -2350,59 +1693,19 @@ void Tune::tune() {
       args->flags["256RADIX8_H"] = to_string(best_radix8_h);
     }
 
-    // Gpu.cpp turns LDSPAD_W off when width * SHUFL_BYTES_W * WMUL reaches the LDS limit.  The sweeps of SHUFL_BYTES_W and WMUL skip a
-    // value that would do that, so that no timing or saved setting silently carries an untested LDSPAD_W=0.
-    auto const ldsKeepsPadding = [&](u32 shufl_bytes_w, u32 wmul) {
-      u64 const lds_limit = std::min<u64>(32768, getLocalMemSize(shared.context->deviceId()));
-      return u64(defaultShape->width) * shufl_bytes_w * wmul < lds_limit;
+    // A Minimal tune sets ZEROHACK_W, ZEROHACK_H, L1CUDA and TAIL_KERNELS to the values expected to be best
+    auto untimed = [&](const char* key, u32 value) {
+      args->flags[key] = to_string(value);
+      untimedConfigKeyVals.emplace_back(key, value);
+      savePartialConfig(newConfigKeyVals, suggestedConfigKeyVals);
     };
-
-    // Time a key's values on the default shape, as the blocks above, and keep the fastest.  These keys move the time by well under
-    // 1 % on the GPUs measured so far, about the noise of one timing, so only a 1 % gain is written to config.txt (the rest are suggested).
-    auto const tuneKey = [&](const char *key, initializer_list<u32> values, u32 deflt) {
-      FFTConfig const fft{*defaultShape, variant, CARRY_AUTO};
-      u64 const exponent = primes.prevPrime(fft.maxExp());
-      u32 best_value = deflt;
-      u32 const current_value = args->value(key, deflt);
-      double best_cost = -1.0;
-      double current_cost = -1.0;
-      for (u32 const value : values) {
-        if (value != current_value && string(key) == "SHUFL_BYTES_W" && !ldsKeepsPadding(value, args->value("WMUL", 2))) { continue; }
-        args->flags[key] = to_string(value);
-        double const cost = timeConfig(exponent, shared, fft, {}, quick);
-        if (args->verbose) log("Time for %12s using %s=%u is %6.1f\n", fft.spec().c_str(), key, value, cost);
-        if (value == current_value) current_cost = cost;
-        if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_value = value; }
-      }
-      log("Best %s is %u.  Default %s is %u.\n", key, best_value, key, deflt);
-      configsUpdate(current_cost, best_cost, 0.01, key, best_value, newConfigKeyVals, suggestedConfigKeyVals);
-      args->flags[key] = to_string(best_value);
-    };
-
-    // Find best SHUFL_BYTES_W/H settings: the bytes moved per LDS transpose step of fft_WIDTH/fft_HEIGHT (more LDS, fewer barriers)
-    tuneKey("SHUFL_BYTES_W", {4, 8, 16}, 8);
-    tuneKey("SHUFL_BYTES_H", {4, 8, 16}, 8);
-
-    // Find best HOIST_W/H settings (3 is for variant 2 only, see base.cl)
-    tuneKey("HOIST_W", variant_W(variant) == 2 ? initializer_list<u32>{0, 1, 2, 3} : initializer_list<u32>{0, 1, 2}, 0);
-    tuneKey("HOIST_H", variant_H(variant) == 2 ? initializer_list<u32>{0, 1, 2, 3} : initializer_list<u32>{0, 1, 2}, 0);
-
-    // Find best FUSE_WEIGHT_BUTTERFLY setting.  Only the FP64 and FP32 parts have weights to fuse (see base.cl).
-    if (FFTConfig{*defaultShape, variant, CARRY_AUTO}.FFT_FP64 || FFTConfig{*defaultShape, variant, CARRY_AUTO}.FFT_FP32) {
-      tuneKey("FUSE_WEIGHT_BUTTERFLY", {0, 1}, AMDGPU ? 1 : 0);
+    if (minimal) {
+      untimed("ZEROHACK_W", 1);
+      untimed("ZEROHACK_H", 1);
     }
-
-    // Find best OLD_FENCE setting (two fewer full barriers per carryFused group without it).  CUDA build only: off AMD and nVidia
-    // OLD_FENCE=0 is not safe (see Gpu.cpp), on AMD, where 0 is the default, OLD_FENCE=1 measured no faster (7900 XTX), and nVidia's
-    // OpenCL fails to link OLD_FENCE=0's atomic_store on a global atomic_uint (RTX 4070 SUPER).
-#if CUDA_BACKEND
-    if (NVIDIAGPU) {
-      tuneKey("OLD_FENCE", {1, 0}, 1);
-    }
-#endif
 
     // Find best ZEROHACK_W setting
-    if (true) {
+    if (!minimal) {
       FFTConfig const fft{*defaultShape, variant, CARRY_AUTO};
       u64 const exponent = primes.prevPrime(fft.maxExp());
       u32 best_zerohack_w = 0;
@@ -2411,8 +1714,8 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 const zerohack_w : {0, 1}) {
         args->flags["ZEROHACK_W"] = to_string(zerohack_w);
-        double const cost = timeConfig(exponent, shared, fft, {}, quick);
-        if (args->verbose) log("Time for %12s using ZEROHACK_W=%u is %6.1f\n", fft.spec().c_str(), zerohack_w, cost);
+        double const cost = timeOption(exponent, fft, quick);
+        log("Time for %12s using ZEROHACK_W=%u is %6.1f\n", fft.spec().c_str(), zerohack_w, cost);
         if (zerohack_w == current_zerohack_w) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_zerohack_w = zerohack_w; }
       }
@@ -2422,7 +1725,7 @@ void Tune::tune() {
     }
 
     // Find best ZEROHACK_H setting
-    if (true) {
+    if (!minimal) {
       FFTConfig const fft{*defaultShape, variant, CARRY_AUTO};
       u64 const exponent = primes.prevPrime(fft.maxExp());
       u32 best_zerohack_h = 0;
@@ -2431,8 +1734,8 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 const zerohack_h : {0, 1}) {
         args->flags["ZEROHACK_H"] = to_string(zerohack_h);
-        double const cost = timeConfig(exponent, shared, fft, {}, quick);
-        if (args->verbose) log("Time for %12s using ZEROHACK_H=%u is %6.1f\n", fft.spec().c_str(), zerohack_h, cost);
+        double const cost = timeOption(exponent, fft, quick);
+        log("Time for %12s using ZEROHACK_H=%u is %6.1f\n", fft.spec().c_str(), zerohack_h, cost);
         if (zerohack_h == current_zerohack_h) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_zerohack_h = zerohack_h; }
       }
@@ -2450,56 +1753,34 @@ void Tune::tune() {
       double best_cost = -1.0;
       double current_cost = -1.0;
       for (u32 const wmul : {1, 2, 4}) {
-        if (wmul != current_wmul && !ldsKeepsPadding(args->value("SHUFL_BYTES_W", 8), wmul)) { continue; }
         args->flags["WMUL"] = to_string(wmul);
         // A WMUL this FFT or device cannot use is lowered (e.g. 4 to 2 for a 1K width).  Score and save the value that ran.
         u32 used = wmul;
-        double const cost = timeConfig(exponent, shared, fft, {}, quick, &used);
-        if (args->verbose) log("Time for %12s using WMUL=%u is %6.1f\n", fft.spec().c_str(), used, cost);
+        double const cost = timeOption(exponent, fft, quick, &used);
+        log("Time for %12s using WMUL=%u is %6.1f\n", fft.spec().c_str(), used, cost);
         if (wmul == current_wmul) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_wmul = used; }
       }
       log("Best WMUL is %u.  Default WMUL is 2.\n", best_wmul);
       configsUpdate(current_cost, best_cost, 0.000, "WMUL", best_wmul, newConfigKeyVals, suggestedConfigKeyVals);
-      if (best_wmul) { args->flags["WMUL"] = to_string(best_wmul); }       // 0: every WMUL was skipped (ldsKeepsPadding)
-    }
-
-    // Find best MULTI_Q setting (MULTI_Q can only be advantageous when using multiple data types such as FFT3161, FFT6431, etc).
-    // Since FFT6431 is rarely used and FFT3161 is very common, we case off the time_NTTs boolean.
-    if (time_NTTs) {
-      FFTConfig fft{defaultNTTShape, 202, CARRY_AUTO};
-      if (!fft.NTT_GF61) fft = FFTConfig(FFTShape(FFT3161, 512, 7, 512), 202, CARRY_AUTO);
-      u64 exponent = primes.prevPrime(fft.maxExp());
-      u32 best_multi_q = 0;
-      u32 current_multi_q = args->value("MULTI_Q", 0);
-      double best_cost = -1.0;
-      double current_cost = -1.0;
-      for (u32 multi_q : {0, 1}) {
-        args->flags["MULTI_Q"] = to_string(multi_q);
-        double cost = timeConfig(exponent, shared, fft, {}, quick);
-        if (args->verbose) log("Time for %12s using MULTI_Q=%u is %6.1f\n", fft.spec().c_str(), multi_q, cost);
-        if (multi_q == current_multi_q) current_cost = cost;
-        if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_multi_q = multi_q; }
-      }
-      log("Best MULTI_Q is %u.  Default MULTI_Q is 0.\n", best_multi_q);
-      configsUpdate(current_cost, best_cost, 0.000, "MULTI_Q", best_multi_q, newConfigKeyVals, suggestedConfigKeyVals);
-      args->flags["MULTI_Q"] = to_string(best_multi_q);
+      args->flags["WMUL"] = to_string(best_wmul);
     }
 
     // Find best CUDA compiler options
 #if CUDA_BACKEND
-    // Find best L1CUDA setting.
-    if (true) {
+    // Find best L1CUDA setting.  L1CUDA=2 has never won (on an RTX 5080 it took 2.5 times as long), so it is not timed.
+    if (minimal) { untimed("L1CUDA", 3); }
+    if (!minimal) {
       FFTConfig fft{*defaultShape, variant, CARRY_AUTO};
       u64 exponent = primes.prevPrime(fft.maxExp());
       u32 best_l1cuda = 0;
       u32 current_l1cuda = args->value("L1CUDA", 0);
       double best_cost = -1.0;
       double current_cost = -1.0;
-      for (u32 l1cuda : {0, 1, 2, 3}) {
+      for (u32 l1cuda : {0, 1, 3}) {
         args->flags["L1CUDA"] = to_string(l1cuda);
-        double cost = timeConfig(exponent, shared, fft, {}, quick);
-        if (args->verbose) log("Time for %12s using L1CUDA=%u is %6.1f\n", fft.spec().c_str(), l1cuda, cost);
+        double cost = timeOption(exponent, fft, quick);
+        log("Time for %12s using L1CUDA=%u is %6.1f\n", fft.spec().c_str(), l1cuda, cost);
         if (l1cuda == current_l1cuda) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_l1cuda = l1cuda; }
       }
@@ -2508,32 +1789,61 @@ void Tune::tune() {
       args->flags["L1CUDA"] = to_string(best_l1cuda);
     }
 
-    // Find best GRAPHS setting.  Require a clear advantage to override the default GRAPHS setting.  GRAPHS=1 will use less CPU time.
+    // Find best GRAPHS and GRAPH_BATCH settings, together: GRAPH_BATCH (squarings per graph launch) only applies to GRAPHS=1.  Require a
+    // clear advantage to override the default GRAPHS setting.  GRAPHS=1 will use less CPU time.
     if (true) {
       FFTConfig fft{*defaultShape, variant, CARRY_AUTO};
       u64 exponent = primes.prevPrime(fft.maxExp());
-      u32 best_graphs = 0;
-      u32 current_graphs = args->value("GRAPHS", 1);
+      u32 best_graphs = 0, best_batch = 1;
+      u32 const current_graphs = args->value("GRAPHS", 1);
+      u32 const current_batch = current_graphs ? args->value("GRAPH_BATCH", 1) : 1;
       double best_cost = -1.0;
       double current_cost = -1.0;
-      for (u32 graphs : {0, 1}) {
+      for (auto [graphs, batch] : initializer_list<pair<u32, u32>>{{0, 1}, {1, 1}, {1, 4}, {1, 16}, {1, 64}, {1, 128}, {1, 256}}) {
+        if (minimal && !(graphs == 0 || batch == 128)) { continue; }      // Minimal:  no graphs, or batches of 128
         args->flags["GRAPHS"] = to_string(graphs);
-        double cost = timeConfig(exponent, shared, fft, {}, quick);
-        if (args->verbose) log("Time for %12s using GRAPHS=%u is %6.1f\n", fft.spec().c_str(), graphs, cost);
-        if (graphs == current_graphs) current_cost = cost;
-        if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_graphs = graphs; }
+        args->flags["GRAPH_BATCH"] = to_string(batch);
+        double cost = timeOption(exponent, fft, quick);
+        string const batchText = graphs ? ", GRAPH_BATCH=" + to_string(batch) : "";    // GRAPH_BATCH means nothing without graphs
+        log("Time for %12s using GRAPHS=%u%s is %6.1f\n", fft.spec().c_str(), graphs, batchText.c_str(), cost);
+        if (graphs == current_graphs && batch == current_batch) current_cost = cost;
+        if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_graphs = graphs; best_batch = batch; }
       }
-      log("Best GRAPHS is %u.  Default GRAPHS is 1.\n", best_graphs);
-      configsUpdate(current_cost, best_cost, 0.003, "GRAPHS", best_graphs, newConfigKeyVals, suggestedConfigKeyVals);
+      string const bestBatchText = best_graphs ? ", GRAPH_BATCH " + to_string(best_batch) : "";
+      log("Best GRAPHS is %u%s.  Default GRAPHS is 1, GRAPH_BATCH 1.\n", best_graphs, bestBatchText.c_str());
+      if (best_graphs != current_graphs) configsUpdate(current_cost, best_cost, 0.003, "GRAPHS", best_graphs, newConfigKeyVals, suggestedConfigKeyVals);
+      if (best_batch != current_batch) configsUpdate(current_cost, best_cost, 0.003, "GRAPH_BATCH", best_batch, newConfigKeyVals, suggestedConfigKeyVals);
       args->flags["GRAPHS"] = to_string(best_graphs);
+      args->flags["GRAPH_BATCH"] = to_string(best_batch);
+    }
+
+    // Find best PDL setting (programmatic dependent launch, sm_90 and up), after GRAPHS: it changes how the kernels of a graph start
+    if (!minimal && getNvidiaComputeCapability(shared.context->deviceId()) >= 900) {
+      FFTConfig fft{*defaultShape, variant, CARRY_AUTO};
+      u64 exponent = primes.prevPrime(fft.maxExp());
+      u32 best_pdl = 0;
+      u32 const current_pdl = args->value("PDL", 0);
+      double best_cost = -1.0;
+      double current_cost = -1.0;
+      for (u32 pdl : {0, 1}) {
+        args->flags["PDL"] = to_string(pdl);
+        double cost = timeOption(exponent, fft, quick);
+        log("Time for %12s using PDL=%u is %6.1f\n", fft.spec().c_str(), pdl, cost);
+        if (pdl == current_pdl) current_cost = cost;
+        if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_pdl = pdl; }
+      }
+      log("Best PDL is %u.  Default PDL is 0.\n", best_pdl);
+      configsUpdate(current_cost, best_cost, 0.003, "PDL", best_pdl, newConfigKeyVals, suggestedConfigKeyVals);
+      args->flags["PDL"] = to_string(best_pdl);
     }
 
 #endif
 
-    // Find best TAIL_KERNELS setting.  After MULTI_Q and GRAPHS: 11 and 13 add queues (one per tail queue, see Gpu::replay_one), whose cost
-    // depends on the queues already in use and on whether graphs hide the extra kernel launches.  On a Radeon VII (ROCm) every extra
-    // queue costs dearly; on nVidia 13 matched 2 for a PFA NTT.
-    if (true) {
+    // Find best TAIL_KERNELS setting.  After GRAPHS: 11 and 13 add queues (one per tail queue, see Gpu::replay_one), whose cost depends on
+    // the queues already in use (MULTI_Q, here config.txt's:  retuneEntry tunes it per tune.txt line) and on whether graphs hide the extra
+    // kernel launches.  On a Radeon VII (ROCm) every extra queue costs dearly; on nVidia 13 matched 2 for a PFA NTT.
+    if (minimal) { untimed("TAIL_KERNELS", 2); }
+    if (!minimal) {
       FFTConfig const fft{*defaultShape, variant, CARRY_AUTO};
       u64 const exponent = primes.prevPrime(fft.maxExp());
       u32 best_tail_kernels = 0;
@@ -2542,12 +1852,12 @@ void Tune::tune() {
       double current_cost = -1.0;
       for (u32 const tail_kernels : {0, 1, 11, 2, 3, 13}) {
         args->flags["TAIL_KERNELS"] = to_string(tail_kernels);
-        double const cost = timeConfig(exponent, shared, fft, {}, quick);
-        if (args->verbose) log("Time for %12s using TAIL_KERNELS=%u is %6.1f\n", fft.spec().c_str(), tail_kernels, cost);
+        double const cost = timeOption(exponent, fft, quick);
+        log("Time for %12s using TAIL_KERNELS=%u is %6.1f\n", fft.spec().c_str(), tail_kernels, cost);
         if (tail_kernels == current_tail_kernels) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_tail_kernels = tail_kernels; }
       }
-      if (best_tail_kernels % 2)
+      if (best_tail_kernels % 2 || workers > 1)
         log("Best TAIL_KERNELS is %u.  Default TAIL_KERNELS is 2.\n", best_tail_kernels);
       else
         log("Best TAIL_KERNELS is %u (but best may be %u when running two workers on one GPU).  Default TAIL_KERNELS is 2.\n", best_tail_kernels, best_tail_kernels + 1);
@@ -2555,58 +1865,16 @@ void Tune::tune() {
       args->flags["TAIL_KERNELS"] = to_string(best_tail_kernels);
     }
 
-    // Find best BIGLIT setting
-    if (false && time_FFTs) {        // Deprecated
-      FFTConfig const fft{*defaultShape, variant, CARRY_AUTO};
-      u64 const exponent = primes.prevPrime(fft.maxExp());
-      u32 best_biglit = 0;
-      u32 const current_biglit = args->value("BIGLIT", 1);
-      double best_cost = -1.0;
-      double current_cost = -1.0;
-      for (u32 const biglit : {0, 1}) {
-        args->flags["BIGLIT"] = to_string(biglit);
-        double const cost = timeConfig(exponent, shared, fft, {}, quick);
-        if (args->verbose) log("Time for %12s using BIGLIT=%u is %6.1f\n", fft.spec().c_str(), biglit, cost);
-        if (biglit == current_biglit) current_cost = cost;
-        if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_biglit = biglit; }
-      }
-      log("Best BIGLIT is %u.  Default BIGLIT is 1.  The BIGLIT=0 option will probably be deprecated.\n", best_biglit);
-      configsUpdate(current_cost, best_cost, 0.003, "BIGLIT", best_biglit, newConfigKeyVals, suggestedConfigKeyVals);
-      args->flags["BIGLIT"] = to_string(best_biglit);
-    }
-
-    // These are enabled by an ordinary -tune, including on a fresh machine.
-    // Persist explicit off values too, so a rerun replaces old machine settings.
-    // Earlier searches also keep tentative sub-threshold winners in args, but
-    // only suggest them in comments. Time the configuration a restart will use.
-    args->flags = originalFlags;
-    for (auto const& [key, value] : newConfigKeyVals) args->flags[key] = to_string(value);
-    FFTConfig const executionFFT{*defaultShape, variant, CARRY_AUTO};
-    auto const selectedExecution = tuneExecution(executionFFT, quick);
-    auto const execution = saveShapeExecution(*args, executionFFT, selectedExecution, false);
-    for (auto const& [key, value] : execution) {
-      std::erase_if(newConfigKeyVals, [&](auto const& kv) { return kv.first == key; });
-      std::erase_if(suggestedConfigKeyVals, [&](auto const& kv) { return kv.first == key; });
-      newConfigKeyVals.emplace_back(key, stoi(value));
-      args->flags[key] = value;
-    }
-
-    // The combination that goes to config.txt was never timed (see confirmNewSettings)
-    {
-      FFTConfig const fft{*defaultShape, variant, CARRY_AUTO};
-      if (confirmNewSettings(primes.prevPrime(fft.maxExp()), shared, fft, quick, originalFlags, originalPerFft,
-                             newConfigKeyVals, suggestedConfigKeyVals)) {
-        saveShapeExecution(*args, executionFFT, selectedExecution);
-      }
-    }
-
     // Output new settings to config.txt
-    File config = File::openAppend("config.txt");
+    CycleFile configFile{"config.txt"};   // replaces the settings saved so far (savePartialConfig) when done
+    File& config = *configFile;
+    if (!configBeforeOptions->empty()) { config.write(*configBeforeOptions); }
+    configBeforeOptions.reset();
     if (!newConfigKeyVals.empty()) {
       config.write("\n# New settings based on a -tune run.");
       for (u32 i = 0; i < newConfigKeyVals.size(); ++i) {
         config.write(i == 0 ? "\n   -use " : ",");
-        config.printf("%s=%d", newConfigKeyVals[i].first.c_str(), newConfigKeyVals[i].second);
+        config.printf("%s=%u", newConfigKeyVals[i].first.c_str(), newConfigKeyVals[i].second);
       }
       config.write("\n");
     }
@@ -2615,15 +1883,19 @@ void Tune::tune() {
       config.write("\n# It is suggested that each setting be timed over a longer duration to see if the setting really is faster.");
       for (u32 i = 0; i < suggestedConfigKeyVals.size(); ++i) {
         config.write(i == 0 ? "\n#  -use " : ",");
-        config.printf("%s=%d", suggestedConfigKeyVals[i].first.c_str(), suggestedConfigKeyVals[i].second);
+        config.printf("%s=%u", suggestedConfigKeyVals[i].first.c_str(), suggestedConfigKeyVals[i].second);
       }
       config.write("\n");
     }
+    writeUntimed(config, "\n   -use ");
     if (args->logStep < 100000) {
       config.write("\n# Less frequent save file creation improves throughput.");
       config.write("\n  -log 1000000\n");
     }
-    if (args->workers < 2) {
+    if (workers > 1) {
+      config.printf("\n# The settings above were timed with %d workers running concurrently.  AutoPrimeNet will need to create more worktodo files (use --num-workers %d).", workers, workers);
+      config.printf("\n#  -workers %d\n", workers);
+    } else if (args->workers < 2) {
       config.write("\n# Running two workers sometimes gives better throughput.  AutoPrimeNet will need to create a second worktodo file (use --num-workers 2).");
       config.write("\n#  -workers 2\n");
 // Recent change (October 2026) to tailSquare's reverseLine may make TAIL_KERNELS=3 obsolete
@@ -2658,12 +1930,28 @@ skip_some_WH_variants = 2;   // should default be 1??
   set<string> oldSpecs;
   for (const TuneEntry& e : results) { oldSpecs.insert(e.fft.spec()); }
   set<string> addedSpecs;                       // the entries this run added (the register limits are tuned for these)
-  vector<TuneEntry> candidates;                // finite screenings, before cost/capacity pruning
 
   RegLimits const sm = regLimits(shared.context->deviceId());
 
   // Time FFT shapes smallest-to-largest exponent handled
   std::ranges::stable_sort(shapes, [](const FFTShape& a, const FFTShape& b) { return a.maxExp() < b.maxExp(); });
+
+  // A Minimal tune times only one of a shape and its mirror (width and height swapped):  the one with the smaller width, which was the
+  // faster in every pair on an RTX 5080 and a Radeon VII
+  set<string> shapeSpecs;
+  for (const FFTShape& shape : shapes) { shapeSpecs.insert(shape.spec()); }
+  auto const minimalSkips = [&](const FFTShape& shape) {
+    return minimal && shapes.size() > 1
+        && (shape.fft_type == FFT3261      // FP32+M61:  never the fastest on an RTX 5080
+            || (shape.width > shape.height && shapeSpecs.contains(mirrorSpec(shape))));
+  };
+
+  if (!level.empty()) {
+    u32 const n = fftPhaseTimings({.fp64 = time_FFTs, .ntt = time_NTTs, .fp6431 = time_FFT6431 != 0, .fp32 = time_FP32 != 0,
+                                   .k1k256 = time_1K_256 != 0, .m61 = time_M61 != 0, .pfa = time_PFA != 0, .minimal = minimal,
+                                   .variant0 = VARIANT0, .minExp = min_exponent, .maxExp = max_exponent});
+    logRemaining(n, noRegs ? 0 : n / 3, robust && (time_FFTs || time_FFT6431), isAmdGpu(shared.context->deviceId()));
+  }
 
   // Loop through all possible FFT shapes
   for (const FFTShape& shape : shapes) {
@@ -2673,6 +1961,7 @@ skip_some_WH_variants = 2;   // should default be 1??
     if (shape.fft_type == FFT6431 && !time_FFT6431) continue;
     if (shape.fft_type != FFT64 && shape.fft_type != FFT6431 && !time_NTTs) continue;
     if ((shape.fft_type == FFT3261 || shape.fft_type == FFT323161 || shape.fft_type == FFT3231 || shape.fft_type == FFT32) && !time_FP32) continue;
+    if (minimalSkips(shape)) continue;
 
     // Skip the optional groups that are not wanted (a single -fft shape is always timed).  A shape in a group set to 0 is
     // skipped.  If any group is set to 2, only shapes in a group set to 2 are timed.
@@ -2680,7 +1969,6 @@ skip_some_WH_variants = 2;   // should default be 1??
       FFTConfig const anyVariant{shape, 202, CARRY_AUTO};
       bool skip = false, inOnlyGroup = false;
       for (auto [inGroup, setting] : {pair{(shape.width == 256 && shape.height == 1024) || (shape.width == 1024 && shape.height == 256), time_1K_256},
-                                      pair{shape.width == 4096 && !shape.isFavoredShape(), time_4K},
                                       pair{shape.fft_type == FFT61, time_M61},
                                       pair{shape.fft_type == FFT6431, time_FFT6431},
                                       pair{shape.fft_type == FFT3261 || shape.fft_type == FFT323161 || shape.fft_type == FFT3231 || shape.fft_type == FFT32, time_FP32},
@@ -2702,23 +1990,22 @@ skip_some_WH_variants = 2;   // should default be 1??
     for (u32 variant = 0; variant <= LAST_VARIANT; variant = next_variant (variant)) {
 
       // Only FP64 code supports variants.  Middle variant 1 (more accurate, slower) is timed after this sweep, only for the variants
-      // that earned an entry.  Middle variant 2 (as accurate as 1, fewer FP64 ops, more table reads) only by -tune variants.
+      // that earned an entry.
       if (variant != 202 && !FFTConfig{shape, variant, CARRY_AUTO}.FFT_FP64) continue;
-      if (variant_M(variant) == 1 || variant_M(variant) == 2) continue;
-      if (variant_M(variant) == 3) continue;            // PFA FFT64 has no bpw entries of its own yet:  only with an explicit -fft
+      if (variant_M(variant) == 1) continue;
 
       // Only AMD GPUs profitably support variant zero (BCAST) and only if width <= 1024.  CLANG doesn't support builtins.  Have NO_ASM bypass variant zero.
       // nVidia now supports variant zero, but is slower on TitanV
       if (variant_W(variant) == 0) {
         if (!VARIANT0) continue;
-        if (!shape.hasVariant0W(shared.args->radix8At256(shape.spec(), false))) continue;
+        if (!shape.hasVariant0W(shared.args->radix8At256(false))) continue;
       }
 
       // Only AMD GPUs profitably support variant zero (BCAST) and only if height <= 1024.
       // nVidia now supports variant zero, but is slower on TitanV
       if (variant_H(variant) == 0) {
         if (!VARIANT0) continue;
-        if (!shape.hasVariant0H(shared.args->radix8At256(shape.spec(), true))) continue;
+        if (!shape.hasVariant0H(shared.args->radix8At256(true))) continue;
       }
 
       // Reject shapes that won't be used to test exponents in the user's desired range.
@@ -2726,15 +2013,14 @@ skip_some_WH_variants = 2;   // should default be 1??
       {
         FFTConfig const fft{shape, variant, CARRY_AUTO};
         if (fft.maxExp() < min_exponent) continue;
-        if (fft.maxExp() > 1.3*max_exponent) continue;
-        if (shape.fft_type == FFT64 && fft.maxExp() > 1.2*max_exponent) continue;
+        if (fft.maxExp() > 1.2*max_exponent) continue;
       }
 
       // If only one shape was specified on the command line, time it.  This lets the user time any shape, including non-favored ones.
       if (shapes.size() > 1) {
 
-        // Skip less-favored shapes (the 4k group asks for those of width 4K)
-        if (!shape.isFavoredShape() && !(time_4K && shape.width == 4096)) continue;
+        // Skip less-favored shapes
+        if (!shape.isFavoredShape()) continue;
 
         // Skip some combinations that are unlikely to be fruitful
         if (shape.width == 256 && shape.height == 2048 && skip_2K_256) continue;
@@ -2753,7 +2039,7 @@ skip_some_WH_variants = 2;   // should default be 1??
             double cost, min_cost = -1.0;
             for (u32 w = 0; w < N_VARIANT_W; w++) {
               if (w == 0 && !VARIANT0) continue;
-              if (w == 0 && !test.hasVariant0W(shared.args->radix8At256(test.spec(), false))) continue;
+              if (w == 0 && !test.hasVariant0W(shared.args->radix8At256(false))) continue;
               FFTConfig const fft{test, variant_WMH (w, 0, 1), CARRY_32};
               cost = timeConfig(primes.prevPrime(fft.maxExp()), shared, fft, {}, adjusted_quick);
               log("Fast width search %6.1f %12s\n", cost, fft.spec().c_str());
@@ -2775,7 +2061,7 @@ skip_some_WH_variants = 2;   // should default be 1??
             double cost, min_cost = -1.0;
             for (u32 h = 0; h < N_VARIANT_H; h++) {
               if (h == 0 && !VARIANT0) continue;
-              if (h == 0 && !test.hasVariant0H(shared.args->radix8At256(test.spec(), true))) continue;
+              if (h == 0 && !test.hasVariant0H(shared.args->radix8At256(true))) continue;
               FFTConfig const fft{test, variant_WMH (1, 0, h), CARRY_32};
               cost = timeConfig(primes.prevPrime(fft.maxExp()), shared, fft, {}, quick);
               log("Fast height search %6.1f %12s\n", cost, fft.spec().c_str());
@@ -2804,17 +2090,16 @@ skip_some_WH_variants = 2;   // should default be 1??
       for (auto carry : carryToTest) {
         FFTConfig const fft{shape, variant, carry};
 
-        // Skip middle = 1, CARRY_32 if maximum exponent would be the same as middle = 0, CARRY_32.  Middle 2 is not about accuracy.
-        if (variant_M(variant) == 1 && carry == CARRY_32 && fft.maxExp() <= FFTConfig{shape, variant - 10, CARRY_32}.maxExp()) continue;
+        // Skip middle = 1, CARRY_32 if maximum exponent would be the same as middle = 0, CARRY_32
+        if (variant_M(variant) > 0 && carry == CARRY_32 && fft.maxExp() <= FFTConfig{shape, variant - 10, CARRY_32}.maxExp()) continue;
 
         double const cost = timeConfig(exponent, shared, fft, {}, quick);
         TuneEntry entry{cost, fft, {}};
-        if (fine_pct == 0 && std::isfinite(cost)) candidates.push_back(entry);
         // -tune fine: an FFT that earns a tune.txt entry, or comes within fine_pct of one, gets its best register limits.  Then it
         // has to earn the entry with them.
         if (fine_pct > 0 && std::isfinite(cost) && TuneEntry{cost * (1 - fine_pct / 100), fft, {}}.willUpdate(results)) {
           log("~ %6.1f %12s %9" PRIu64 " is within %g%% of a tune.txt entry: tuning its register limits\n", cost, fft.spec().c_str(), fft.maxExp(), fine_pct);
-          entry = regTuneEntry(entry, quick, sm);
+          entry = retuneEntry(entry, quick, sm);
         }
         bool const isUseful = std::isfinite(entry.cost) && entry.update(results);
         log("%c %6.1f %12s %9" PRIu64 "\n", isUseful ? '*' : ' ', entry.cost, fft.spec().c_str(), fft.maxExp());
@@ -2826,7 +2111,7 @@ skip_some_WH_variants = 2;   // should default be 1??
     }
   }
 
-  // FFTs up to 30% above max_exponent were timed to find the cheapest that handles max_exponent.  Of the new entries above
+  // FFTs up to 20% above max_exponent were timed to find the cheapest that handles max_exponent.  Of the new entries above
   // max_exponent only that one is kept.  (The entries tune.txt had before are kept, they may come from tuning a higher range.)
   auto pruneAbove = [&]() {
     if (!args->fftSpec.empty()) { return; }
@@ -2863,7 +2148,6 @@ skip_some_WH_variants = 2;   // should default be 1??
       u32 adjusted_quick = (exponent < 50000000) ? quick - 1 : (exponent < 170000000) ? quick : (exponent < 350000000) ? quick + 1 : quick + 2;
       adjusted_quick = std::clamp<u32>(adjusted_quick, 1, 10);
       double const cost = timeConfig(exponent, shared, fft, {}, adjusted_quick);
-      if (fine_pct == 0 && std::isfinite(cost)) candidates.push_back(TuneEntry{cost, fft, {}});
       bool const isUseful = std::isfinite(cost) && TuneEntry{cost, fft, {}}.update(results);
       log("%c %6.1f %12s %9" PRIu64 "\n", isUseful ? '*' : ' ', cost, fft.spec().c_str(), fft.maxExp());
       if (isUseful) {
@@ -2874,14 +2158,26 @@ skip_some_WH_variants = 2;   // should default be 1??
   }
   pruneAbove();      // a middle variant 1 may now be the cheapest above max_exponent
 
-  // Normal -tune refines every finite screened candidate, including ones absent from tune.txt.
-  // A faster larger shape must not discard a smaller shape before its own registers/layouts are tuned.
-  // An explicit -tune fine retains its documented near-frontier heuristic.
-  if (fine_pct == 0) {
-    refineCandidates(candidates, quick, true, tune_config);
-    results = TuneEntry::readTuneFile(*args);
-    pruneAbove();
+  // The FFTs were timed with the compiler's default registers.  Now find the best register limits for the entries this run
+  // added.  The other entries keep theirs (-tune regs retunes them).  -tune fine has already done this for every FFT that earned an entry.
+  // The Minimal and Adequate levels leave them for a later -tune regs.
+  if (fine_pct == 0 && !noRegs) { regTune(quick, args->fftSpec.empty() ? vector<FFTShape>{} : shapes, &addedSpecs); }
+
+  // Robust:  the more accurate variants of the FP64 FFTs, as -tune variants
+  bool const fp64Entries = std::ranges::any_of(results, [](const TuneEntry& e) { return e.fft.FFT_FP64; });
+  if (robust && fp64Entries) { variantTune(quick, VARIANT0, args->fftSpec.empty() ? vector<FFTShape>{} : shapes, min_exponent, max_exponent); }
+
+  if (!level.empty()) {
+    string const range = range_given ? ",exp="s + expText(min_exponent) + '-' + expText(max_exponent) : "";
+    if (minimal) {
+      log("This was a Minimal tune.  For a Robust one, the recommended tune, run prpll -setup again and choose Robust.\n");
+    } else if (level == "adequate") {
+      log("This was an Adequate tune.  To upgrade it to a Robust tune, the recommended tune, run:\n");
+      log("  prpll -tune regs%s\n", range.c_str());
+      if (fp64Entries) { log("  prpll -tune variants%s\n", range.c_str()); }
+    }
   }
+  log("Tuning finished in %s\n", minutesText(tuneTimer.at() / 60).c_str());
 }
 
 void Tune::variantTune(int quick, bool variant0, const vector<FFTShape>& onlyShapes, u64 minExp, u64 maxExp) {
@@ -2904,10 +2200,8 @@ void Tune::variantTune(int quick, bool variant0, const vector<FFTShape>& onlySha
   for (size_t i = 0; i < shapes.size(); ++i) {
     FFTShape const& shape = shapes[i];
     for (u32 variant = 0; variant <= LAST_VARIANT; variant = next_variant(variant)) {
-      if (variant_W(variant) == 0 && (!variant0 || !shape.hasVariant0W(shared.args->radix8At256(shape.spec(), false)))) { continue; }
-      if (variant_H(variant) == 0 && (!variant0 || !shape.hasVariant0H(shared.args->radix8At256(shape.spec(), true)))) { continue; }
-      if (variant_M(variant) == 2 && !shape.hasVariant2M()) { continue; }
-      if (variant_M(variant) == 3) { continue; }        // only with an explicit -fft, see above
+      if (variant_W(variant) == 0 && (!variant0 || !shape.hasVariant0W(shared.args->radix8At256(false)))) { continue; }
+      if (variant_H(variant) == 0 && (!variant0 || !shape.hasVariant0H(shared.args->radix8At256(true)))) { continue; }
       vector carries{CARRY_AUTO};
       if (shape.fft_type == FFT64) {
         carries = {CARRY_32};
@@ -2918,8 +2212,8 @@ void Tune::variantTune(int quick, bool variant0, const vector<FFTShape>& onlySha
         if (specs.contains(fft.spec())) { continue; }
         // Unlike -tune, nothing above maxExp: tune.txt already has the entry that handles maxExp
         if (fft.maxExp() < minExp || fft.maxExp() > maxExp) { continue; }
-        // Skip middle = 1, CARRY_32 if maximum exponent would be the same as middle = 0, CARRY_32.  Middle 2 is not about accuracy.
-        if (variant_M(variant) == 1 && carry == CARRY_32 && fft.maxExp() <= FFTConfig{shape, variant - 10, CARRY_32}.maxExp()) { continue; }
+        // Skip middle = 1, CARRY_32 if maximum exponent would be the same as middle = 0, CARRY_32
+        if (variant_M(variant) > 0 && carry == CARRY_32 && fft.maxExp() <= FFTConfig{shape, variant - 10, CARRY_32}.maxExp()) { continue; }
         candidates[i].push_back(fft);
       }
     }
@@ -2955,30 +2249,54 @@ bool Tune::canTuneRegs() {
   return true;
 #else
   cl_device_id const id = shared.context->deviceId();
-  return isAmdGpu(id) && amdHasKernelInfo(id);
+  return isAmdGpu(id) && amdHasKernelInfo(id) && amdHonorsRegisterLimits(shared.context->get(), id);
 #endif
 }
 
 void Tune::regTune(int quick, const vector<FFTShape>& onlyShapes, const set<string>* onlySpecs, u64 minExp, u64 maxExp) {
-  if (!canTuneRegs()) {
-    // Only -tune regs says so: after -tune, on such a device, there is nothing to do
-    if (!onlySpecs) { log("-tune regs: register limits are only tuned in the CUDA build and on AMD GPUs whose runtime reports VGPRs\n"); }
-    return;
+  // Where the register limits can't be tuned, the settings timed with the default registers still are (retuneEntry:  INPLACE,
+  // NTT_WEIGHT_TABLE, TILE64/TILE32, MULTI_Q);  the register limits and what is tuned together with them (TAIL_KERNELS, WMUL) are not
+  bool const canRegs = canTuneRegs();
+  if (!canRegs) {
+    // Only -tune regs says so
+    if (!onlySpecs) { log("-tune regs: register limits are only tuned in the CUDA build and on AMD GPUs whose runtime reports VGPRs and whose compiler "
+                            "applies amdgpu_waves_per_eu\n"); }
+    for (const char* k : {"REGS", "TAIL_KERNELS", "WMUL"}) { retune.erase(k); }
+    if (retune.empty()) { return; }
   }
   vector<TuneEntry> const entries = TuneEntry::readTuneFile(*shared.args);
   if (entries.empty()) {
     log("-tune regs: tune.txt has no entries to tune\n");
     return;
   }
-  RegLimits const sm = regLimits(shared.context->deviceId());
-  log("\n");
+  RegLimits const sm = canRegs ? regLimits(shared.context->deviceId()) : RegLimits{};
+  // Leave out what this build and GPU never tune:  L2PERSIST is CUDA only and needs persisting L2, and WMUL (its odd-blocks WMUL=1)
+  // is tuned only in the CUDA build
 #ifdef CUDA_BACKEND
-  log("Tuning register usage of %stune.txt entries.  Per SM: %d registers, %d threads, %d blocks, %d bytes shared memory.\n",
-      onlySpecs ? "new " : "", sm.regsPerSM, sm.maxThreadsPerSM, sm.maxBlocksPerSM, sm.sharedPerSM);
+  if (sm.maxPersistingL2 <= 0) { retune.erase("L2PERSIST"); }
 #else
-  log("Tuning register usage of %stune.txt entries.  Per SIMD: %d VGPRs (allocated by %d), %d waves; %d bytes LDS per CU.\n",
-      onlySpecs ? "new " : "", sm.vgprs, sm.granule, sm.maxWaves, sm.ldsPerCU);
+  retune.erase("L2PERSIST");
+  retune.erase("WMUL");
 #endif
+  if (retune.empty()) {
+    log("-tune regs: none of the selected settings are tuned on this GPU\n");
+    return;
+  }
+  log("\n");
+  if (!canRegs) {
+    log("Tuning the settings of %stune.txt entries (not their register limits).\n", onlySpecs ? "new " : "");
+  } else {
+#ifdef CUDA_BACKEND
+    log("Tuning register usage of %stune.txt entries.  Per SM: %d registers, %d threads, %d blocks, %d bytes shared memory.\n",
+        onlySpecs ? "new " : "", sm.regsPerSM, sm.maxThreadsPerSM, sm.maxBlocksPerSM, sm.sharedPerSM);
+#else
+    log("Tuning register usage of %stune.txt entries.  Per SIMD: %d VGPRs (allocated by %d), %d waves; %d bytes LDS per CU.\n",
+        onlySpecs ? "new " : "", sm.vgprs, sm.granule, sm.maxWaves, sm.ldsPerCU);
+#endif
+  }
+  string keys;
+  for (const string& k : retune) { keys += (keys.empty() ? "" : ", ") + k; }
+  log("Retuning %s\n", keys.c_str());
 
   vector<TuneEntry> done;
   for (u32 i = 0; i < entries.size(); ++i) {
@@ -2988,7 +2306,7 @@ void Tune::regTune(int quick, const vector<FFTShape>& onlyShapes, const set<stri
     bool const selected = (onlyShapes.empty() || std::ranges::any_of(onlyShapes, [&](const FFTShape& s) { return s.spec() == e.fft.shape.spec(); }))
                           && (!onlySpecs || onlySpecs->contains(e.fft.spec()))
                           && e.fft.maxExp() >= minExp && lowestExp <= maxExp;
-    done.push_back(selected ? regTuneEntry(e, quick, sm) : e);
+    done.push_back(selected ? retuneEntry(e, quick, sm) : e);
 
     // Rewrite tune.txt after each entry: the entries done so far, and the rest as they were
     vector<TuneEntry> results;
@@ -3123,44 +2441,6 @@ struct KernelSearch {
     return 0;
   }
 
-  // Full-iteration refinement also tries explicit caps at neighboring
-  // occupancy boundaries. A cap and launch bounds can generate different code;
-  // neither needs to win its isolated-kernel timing to be eligible here.
-  [[nodiscard]] vector<int> iterationCandidates() const {
-    set<int> values{-1}; // Explicit compiler default, including when config.txt has REG keys.
-    for (int blocks = occ.k0 - 2; blocks <= occ.k0 + 2; ++blocks) {
-      if (!occ.canTry(blocks)) continue;
-      values.insert(blocks);
-      int const cap = occ.regsFor(blocks);
-      if (!amd() && cap > Gpu::REG_MAX_OCCUPANCY) values.insert(cap);
-    }
-    if (!amd() && occ.k0 > 0) {
-      // Equal occupancy does not imply equal compiled instruction scheduling.
-      // Also sample eight-register increments near the native allocation, up
-      // to 50% more registers. Do not infer speed from occupancy alone.
-      int const center = occ.regsFor(occ.k0);
-      int const high = std::min(occ.maxRegs, center + center / 2);
-      for (int cap = std::max(24, center - 16); cap <= high; cap += 8)
-        if (cap > Gpu::REG_MAX_OCCUPANCY) values.insert(cap);
-    }
-    for (const auto& [value, cost] : us) if (std::isfinite(cost)) values.insert(value);
-    return {values.begin(), values.end()};
-  }
-
-  // CUDA register caps need not be occupancy boundaries. Probe the seven
-  // neighboring counts on either side of the coarse winner, including counts
-  // between the eight-register allocation steps. Occupancy values 1..20 must
-  // first be translated to a cap; they are not register counts.
-  [[nodiscard]] vector<int> fineIterationCandidates(int selected) const {
-    if (amd() || occ.k0 <= 0 || occ.maxRegs < 24) return {};
-    int const center = selected > Gpu::REG_MAX_OCCUPANCY ? selected
-                     : selected > 0 ? occ.regsFor(selected) : base.res.regs;
-    vector<int> values;
-    for (int cap = std::max(24, center - 7); cap <= std::min(occ.maxRegs, center + 7); ++cap)
-      values.push_back(cap);
-    return values;
-  }
-
   // What will be tried, for the log.  Empty if nothing.
   [[nodiscard]] string plan() const {
     int const k0 = occ.k0;
@@ -3194,6 +2474,234 @@ string regValueName(int v, bool amd) {
 
 } // namespace
 
+// The settings selected by retune, in the order they depend on each other.  First those that change the kernels whose register limits
+// are tuned: INPLACE (the tiles apply to its in-place transforms), NTT_WEIGHT_TABLE, TILE64 and TILE32 (the in-place middle kernels'
+// threads per block), and LDSSWIZ_W/H (regs=long, and only where the device's local-memory limit drops LDSPAD), each timed with the compiler's default
+// registers.  Then MULTI_Q with (CUDA) L2PERSIST, also with the default
+// registers if they are tuned next.  Then the register limits with WMUL and TAIL_KERNELS (regTuneEntry), also when one of the first
+// changed: the line's limits were tuned for the old kernels.  A setting not selected keeps its value on the line.  A setting is written to the line only where it differs from
+// what the FFT gets without it (config.txt or the default), so that a later change of the default reaches the line.
+TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) {
+  Args* args = shared.args;
+  int const requestedExponent = args->value("TUNE_EXP", 0);
+  if (requestedExponent > 0 && (u64)requestedExponent > e.fft.maxExp()) { return e; }
+  u64 const exponent = primes.prevPrime(e.fft.maxExp());      // timeConfig measures at TUNE_EXP, if given
+  string const spec = e.fft.spec();
+  TuneEntry out = e;
+
+  auto lineValue = [&](const string& key) -> optional<int> {
+    for (const KeyVal& kv : out.uses) { if (kv.first == key) { return atoi(kv.second.c_str()); } }
+    return {};
+  };
+  auto setOnLine = [&](const string& key, int value, int without) {
+    std::erase_if(out.uses, [&](const KeyVal& kv) { return kv.first == key; });
+    if (value != without) { out.uses.emplace_back(key, to_string(value)); }
+  };
+  // The line's settings other than key
+  auto usesBut = [&](const string& key) {
+    vector<KeyVal> uses;
+    for (const KeyVal& kv : out.uses) { if (kv.first != key) { uses.push_back(kv); } }
+    return uses;
+  };
+
+  // A new value of a setting that changes the kernels must win again with register limits (kernelsChanged below)
+  bool kernelsChanged = false;
+  auto search = [&](const string& key, int builtIn, const vector<int>& values, const char* retuneKey = nullptr) {
+    if (!retune.contains(retuneKey ? retuneKey : key)) { return; }
+    int const without = args->value(key, builtIn);
+    int const current = lineValue(key).value_or(without);
+    vector<KeyVal> const uses = usesBut(key);
+    double bestCost = numeric_limits<double>::infinity();
+    int best = current;
+    string times;
+    for (int v : values) {
+      double const cost = timeConfig(exponent, shared, e.fft, {{"NOREG", "1"}, {key, to_string(v)}}, quick, nullptr, uses);
+      char buf[48];
+      snprintf(buf, sizeof(buf), "%s%d: %.1f", times.empty() ? "" : ", ", v, cost);
+      times += buf;
+      if (cost < bestCost) { bestCost = cost; best = v; }
+    }
+    log("%-18s %s %s us/iter (default registers): %s=%d%s\n", spec.c_str(), key.c_str(), times.c_str(), key.c_str(), best,
+        best != current ? ", changed" : "");
+    if (best != current) { kernelsChanged = true; }
+    setOnLine(key, best, without);
+  };
+
+  log("\n");
+  TuneEntry const original = e;
+  int const defaultInPlace = isNvidiaGpu(shared.context->deviceId()) ? 1 : 0;     // as clDefines
+  search("INPLACE", defaultInPlace, inplaceOnly ? vector{1, 2, 3} : vector{0, 1, 2, 3});
+  bool const inPlace = lineValue("INPLACE").value_or(args->value("INPLACE", defaultInPlace)) != 0;
+  if (!inPlace) { std::erase_if(out.uses, [](const KeyVal& kv) { return kv.first == "TILE64" || kv.first == "TILE32"; }); }
+  if (e.fft.NTT_GF31 || e.fft.NTT_GF61) { search("NTT_WEIGHT_TABLE", 0, {0, 1, 2}); }
+  if (inPlace && (e.fft.FFT_FP64 || e.fft.NTT_GF61)) { search("TILE64", isAmdGpu(shared.context->deviceId()) ? 16 : 8, {8, 16}); }     // the defaults as base.cl
+  if (inPlace && (e.fft.FFT_FP32 || e.fft.NTT_GF31)) { search("TILE32", 16, {8, 16}); }
+  if (retune.contains("LDSSWIZ")) {
+    Gpu::LdsSwizzleEligible const swiz = Gpu::ldsSwizzleEligible(*args, shared.context->deviceId(), e.fft, out.uses);
+    if (swiz.w) { search("LDSSWIZ_W", 0, {0, 1}, "LDSSWIZ"); }
+    if (swiz.h) { search("LDSSWIZ_H", 0, {0, 1}, "LDSSWIZ"); }
+  }
+
+  bool const regs = retune.contains("REGS") || retune.contains("WMUL") || retune.contains("TAIL_KERNELS");
+
+  // MULTI_Q (FFTs with more than one number type) and, in the CUDA build on a GPU with persisting L2, L2PERSIST (0 or 1, the main data
+  // buffer).  Both are about what stays in the L2 cache, and they interact (RTX 5080, type 1 512:7:512: MULTI_Q=1 was only faster with
+  // L2PERSIST=1), so all their combinations are timed, before the register limits, which depend on MULTI_Q (it changes the kernel that
+  // runs before each one and what that leaves in the L2).  FP32+M31+M61 (three number types) where MULTI_Q=1 won is timed once more
+  // with MULTI_Q=2 (a queue for each number type, see the Gpu constructor) and the winner's L2PERSIST:  2 adds to what 1 does, so it
+  // is not tried where 0 won (RTX 5080, 4:512:6:512: MULTI_Q=1 224.6 us/iter, 2 220.9, both with L2PERSIST=1).  The winner of an FFT
+  // whose data (FFT size times 4 to 16 bytes) is well under (at most half) or well over (at least twice) the L2 is remembered for the
+  // rest of the tune and used untimed for the FFTs on the same side (one number type apart from more), except that an FFT at twice the
+  // remembered ratio over the L2 or more is timed again (a TITAN V, far over its L2, wants MULTI_Q=1; a 5080 at 1.5 times its L2
+  // wants 0).  The FFTs with two and three number types share what is remembered (both split their data evenly by bytes over two
+  // queues with MULTI_Q=1:  one type each, or FP32 and GF31 against GF61), with a 2 kept as 1, and whether 2 beat 1 is remembered
+  // for FP32+M31+M61 on its own (thirdQueueChoices):  one that uses a remembered 1 before that is known times 1 and 2.
+  {
+    u32 types = 0, bytesPerWord = 0;
+    if (e.fft.FFT_FP64) { ++types; bytesPerWord += 8; }
+    if (e.fft.FFT_FP32) { ++types; bytesPerWord += 4; }
+    if (e.fft.NTT_GF61) { ++types; bytesPerWord += 8; }
+    if (e.fft.NTT_GF31) { ++types; bytesPerWord += 4; }
+    bool const multiPart = types > 1;
+    vector<int> const mqValues = multiPart && retune.contains("MULTI_Q") ? vector{0, 1} : vector<int>{};
+    vector<int> l2Values;
+#ifdef CUDA_BACKEND
+    if (retune.contains("L2PERSIST") && sm.maxPersistingL2 > 0) { l2Values = {0, 1}; }
+#endif
+    if (!mqValues.empty() || !l2Values.empty()) {
+      int const mqWithout = args->value("MULTI_Q", 0), l2Without = args->value("L2PERSIST", 0);
+      int const mqCurrent = lineValue("MULTI_Q").value_or(mqWithout), l2Current = lineValue("L2PERSIST").value_or(l2Without);
+      u64 const l2Size = getL2CacheSize(shared.context->deviceId());
+      double const ratio = l2Size ? double(e.fft.size()) * bytesPerWord / l2Size : 0;
+      bool const under = l2Size && ratio <= 0.5, over = l2Size && ratio >= 2;
+      auto const known = l2Choices.find({multiPart, over});
+      // The line's other settings
+      vector<KeyVal> uses;
+      for (const KeyVal& kv : out.uses) { if (kv.first != "MULTI_Q" && kv.first != "L2PERSIST") { uses.push_back(kv); } }
+      int mq = mqCurrent, l2 = l2Current;
+      // The keys timed, for the log
+      bool const bothKeys = !mqValues.empty() && !l2Values.empty();
+      auto const names = [&] { return bothKeys ? string("MULTI_Q/L2PERSIST") : mqValues.empty() ? string("L2PERSIST") : string("MULTI_Q"); };
+      auto const chosen = [&] {
+        return (mqValues.empty() ? string() : "MULTI_Q=" + to_string(mq)) + (bothKeys ? " " : "")
+               + (l2Values.empty() ? string() : "L2PERSIST=" + to_string(l2));
+      };
+      if ((under || over) && known != l2Choices.end() && (under || ratio < 2 * known->second.ratio)) {
+        if (!mqValues.empty()) { mq = known->second.multiQ; }
+        if (!l2Values.empty()) { l2 = known->second.l2persist; }
+        bool timed = false;
+        // FP32+M31+M61 where 1 is remembered:  2 if it beat 1 for one on the same side, else 1 and 2 are timed
+        if (types == 3 && !mqValues.empty() && mq == 1) {
+          auto const third = thirdQueueChoices.find(over);
+          if (third != thirdQueueChoices.end() && (under || ratio < 2 * third->second.ratio)) {
+            if (third->second.wins) { mq = 2; }
+          } else {
+            double bestCost = numeric_limits<double>::infinity();
+            string times;
+            for (int m : {1, 2}) {
+              vector<KeyVal> with{{"MULTI_Q", to_string(m)}, {"L2PERSIST", to_string(l2)}};
+              if (regs) { with.emplace_back("NOREG", "1"); }
+              double const cost = timeConfig(exponent, shared, e.fft, with, quick, nullptr, uses);
+              char buf[48];
+              snprintf(buf, sizeof(buf), "%s%d: %.1f", times.empty() ? "" : ", ", m, cost);
+              times += buf;
+              if (cost < bestCost) { bestCost = cost; mq = m; }
+            }
+            log("%-18s MULTI_Q %s us/iter%s: MULTI_Q=%d\n", spec.c_str(), times.c_str(), regs ? " (default registers)" : "", mq);
+            if (std::isfinite(bestCost)) {
+              thirdQueueChoices[over] = {mq == 2, ratio};
+              if (!regs) { out.cost = bestCost; }
+              timed = true;
+            }
+          }
+        }
+        log("%-18s data %.2f times the L2: %s, as the FFT %s the L2 at %.2f\n", spec.c_str(), ratio, chosen().c_str(),
+            under ? "under" : "over", known->second.ratio);
+        // The line's cost was for its old settings:  without a register tune to follow, time the new ones
+        if (!regs && !timed) {
+          double const cost = timeConfig(exponent, shared, e.fft, {{"MULTI_Q", to_string(mq)}, {"L2PERSIST", to_string(l2)}}, quick, nullptr,
+                                         uses);
+          if (std::isfinite(cost)) { out.cost = cost; }
+        }
+      } else {
+        vector<int> const mqs = mqValues.empty() ? vector{mqCurrent} : mqValues, l2s = l2Values.empty() ? vector{l2Current} : l2Values;
+        double bestCost = numeric_limits<double>::infinity();
+        string times;
+        for (int m : mqs) {
+          for (int p : l2s) {
+            // Default registers when they are tuned next, else the line's
+            vector<KeyVal> with{{"MULTI_Q", to_string(m)}, {"L2PERSIST", to_string(p)}};
+            if (regs) { with.emplace_back("NOREG", "1"); }
+            double const cost = timeConfig(exponent, shared, e.fft, with, quick, nullptr, uses);
+            char buf[64];
+            if (bothKeys) {
+              snprintf(buf, sizeof(buf), "%s%d/%d: %.1f", times.empty() ? "" : ", ", m, p, cost);
+            } else {
+              snprintf(buf, sizeof(buf), "%s%d: %.1f", times.empty() ? "" : ", ", mqValues.empty() ? p : m, cost);
+            }
+            times += buf;
+            if (cost < bestCost) { bestCost = cost; mq = m; l2 = p; }
+          }
+        }
+        // FP32+M31+M61 where MULTI_Q=1 won:  MULTI_Q=2, with the winner's L2PERSIST
+        if (types == 3 && !mqValues.empty() && mq == 1) {
+          vector<KeyVal> with{{"MULTI_Q", "2"}, {"L2PERSIST", to_string(l2)}};
+          if (regs) { with.emplace_back("NOREG", "1"); }
+          double const cost = timeConfig(exponent, shared, e.fft, with, quick, nullptr, uses);
+          char buf[64];
+          if (bothKeys) {
+            snprintf(buf, sizeof(buf), ", 2/%d: %.1f", l2, cost);
+          } else {
+            snprintf(buf, sizeof(buf), ", 2: %.1f", cost);
+          }
+          times += buf;
+          bool const wins = cost < bestCost;
+          if (wins) { bestCost = cost; mq = 2; }
+          if ((under || over) && std::isfinite(cost)) { thirdQueueChoices[over] = {wins, ratio}; }
+        }
+        char size[48];
+        snprintf(size, sizeof(size), l2Size ? "data %.2f times the L2" : "L2 size unknown", ratio);
+        log("%-18s %s; %s %s us/iter%s: %s\n", spec.c_str(), size, names().c_str(), times.c_str(), regs ? " (default registers)" : "",
+            chosen().c_str());
+        if (std::isfinite(bestCost)) {
+          if (under || over) { l2Choices[{multiPart, over}] = {std::min(mq, 1), l2, ratio}; }
+          if (!regs) { out.cost = bestCost; }
+        }
+      }
+      if (!mqValues.empty()) { setOnLine("MULTI_Q", mq, mqWithout); }
+      if (!l2Values.empty()) { setOnLine("L2PERSIST", l2, l2Without); }
+    }
+  }
+
+  if (kernelsChanged) {
+    // The new kernels won with the compiler's default registers, which flatters a setting that saves registers (on a TITAN V
+    // NTT_WEIGHT_TABLE=1 was 7% faster so, but no faster once the limits were tuned).  So the new kernels with their own register
+    // limits have to beat the old ones with theirs: the line's, or retuned if the register limits are selected.
+    // Where the register limits can't be tuned (see regTune), both sides are timed with the default registers
+    bool const canRegs = canTuneRegs();
+    TuneEntry changed = out;
+    if (canRegs) {
+      changed = regTuneEntry(out, quick, sm);
+    } else {
+      changed.cost = timeConfig(exponent, shared, e.fft, {}, quick, nullptr, out.uses);
+    }
+    TuneEntry kept = original;
+    if (regs && canRegs) {
+      kept = regTuneEntry(original, quick, sm);
+    } else {
+      kept.cost = timeConfig(exponent, shared, e.fft, {}, quick, nullptr, original.uses);
+    }
+    bool const change = std::isfinite(changed.cost) && !(kept.cost <= changed.cost);
+    log("%-18s %.1f us/iter with the new settings, %.1f with the old: %s\n", spec.c_str(), changed.cost, kept.cost,
+        change ? "changed" : "kept");
+    out = change ? changed : kept;
+  } else if (regs) {
+    out = regTuneEntry(out, quick, sm);
+  }
+
+  return out;
+}
+
 TuneEntry Tune::regTuneEntry(const TuneEntry& e, int quick, const RegLimits& sm, bool tailOnly, const map<string, int>* fwdOcc, int fwdDir) {
   Args* args = shared.args;
   int const requestedExponent = args->value("TUNE_EXP", 0);
@@ -3213,7 +2721,7 @@ TuneEntry Tune::regTuneEntry(const TuneEntry& e, int quick, const RegLimits& sm,
   map<string, string> fixed;
   for (const KeyVal& kv : e.uses) {
     if (!Args::isRegisterKey(kv.first)) {
-      if (amd || tailOnly || kv.first != "WMUL") { uses.push_back(kv); }
+      if (amd || tailOnly || kv.first != "WMUL" || !retune.contains("WMUL")) { uses.push_back(kv); }
     } else if (tailOnly && !kv.first.starts_with("REGTS")) {
       fixed[kv.first] = kv.second;
     }
@@ -3306,7 +2814,7 @@ TuneEntry Tune::regTuneEntry(const TuneEntry& e, int quick, const RegLimits& sm,
         searches[i].us[trying[i]] = t.usPerCall;
         char got[32];
         snprintf(got, sizeof(got), "%3d regs%s:", t.res.regs, t.res.localBytes ? " (spills)" : "");
-        if (args->verbose) log("%-18s Trying %s -> got %-19s %6.1f us\n", t.kernelName.c_str(), regValueName(trying[i], amd).c_str(), got, t.usPerCall);
+        log("%-18s Trying %s -> got %-19s %6.1f us\n", t.kernelName.c_str(), regValueName(trying[i], amd).c_str(), got, t.usPerCall);
       }
     }
   }
@@ -3331,7 +2839,7 @@ TuneEntry Tune::regTuneEntry(const TuneEntry& e, int quick, const RegLimits& sm,
   int wmul1Blocks = 0;
   double wmul1Us = 0;
   size_t const cf = std::ranges::find_if(searches, [](const KernelSearch& k) { return k.base.key.starts_with("REGCF"); }) - searches.begin();
-  if (!amd && !tailOnly && wmul == 2 && cf < searches.size()) {
+  if (!amd && !tailOnly && retune.contains("WMUL") && wmul == 2 && cf < searches.size()) {
     const KernelSearch& k = searches[cf];
     int const lbcf = k.bestBlocks();
     wmul1Blocks = 2 * lbcf + 1;
@@ -3357,7 +2865,7 @@ TuneEntry Tune::regTuneEntry(const TuneEntry& e, int quick, const RegLimits& sm,
         wmul1Wins = wmul1Us < bestUs[cf];
         char got[32];
         snprintf(got, sizeof(got), "%3d regs%s:", t.res.regs, t.res.localBytes ? " (spills)" : "");
-        if (args->verbose) log("%-18s Trying %s -> got %-19s %6.1f us, WMUL=1\n", t.kernelName.c_str(), regValueName(wmul1Blocks, amd).c_str(), got, t.usPerCall);
+        log("%-18s Trying %s -> got %-19s %6.1f us, WMUL=1\n", t.kernelName.c_str(), regValueName(wmul1Blocks, amd).c_str(), got, t.usPerCall);
       }
       wmul1Results[key] = wmul1Wins;
     }
@@ -3470,162 +2978,6 @@ TuneEntry Tune::regTuneEntry(const TuneEntry& e, int quick, const RegLimits& sm,
       settings.empty() ? " default registers" : settings.c_str());
   if (tailOnly) { return out; }
 
-  // The isolated-kernel winner can miss a useful register setting when
-  // transform components execute concurrently. Refine middle, tail and carry
-  // kernels against complete, unprofiled iterations.
-  // Candidates are derived from the device limits and compiled resources,
-  // rather than a preset for a particular GPU model.
-  auto refineIterationRegisters = [&](TuneEntry input) {
-#ifdef CUDA_BACKEND
-    if (!overlap) return input;
-    Args executionArgs{*args};
-    executionArgs.profile = false;
-    GpuCommon executionShared = shared;
-    executionShared.args = &executionArgs;
-    map<string, string> current{{"NOREG", "0"}};
-    for (const string& key : allKeys) current[key] = "-1";
-    for (const auto& [key, value] : input.uses)
-      if (Args::isRegisterKey(key)) current[key] = value;
-    int const screenQuick = std::min(quick, 3);
-    bool const reuse = args->value("TUNE_REUSE", 1) != 0;
-    TuneTimingCache timings;
-    Timer timingClock;
-    auto measure = [&](const map<string, string>& values, int q, bool fresh = false) {
-      if (Signal::stopRequested()) throw "stop requested";
-      return timings.time(values, q, fresh, reuse,
-        [&] { return timingClock.at(); }, [&] {
-          vector<KeyVal> conf(values.begin(), values.end());
-          double cost = timeConfig(exponent, executionShared, e.fft, conf, q, nullptr, input.uses);
-          if (args->verbose) log("Register iteration tune %s: %.3f us/iter (%s)\n", spec.c_str(), cost, toString(conf).c_str());
-          return cost;
-        });
-    };
-    // TAIL_KERNELS and WMUL may have changed above. Probe their actual kernel
-    // resources before deriving caps; the original per-kernel search's thread
-    // count and shared-memory allocation can now be stale.
-    vector<KernelSearch> resourceSearches;
-    try {
-      Args resourceArgs{executionArgs};
-      resourceArgs.profile = true;
-      GpuCommon resourceShared = executionShared;
-      resourceShared.args = &resourceArgs;
-      auto gpu = Gpu::make(exponent, resourceShared, e.fft, {{"NOREG", "1"}}, false, input.uses);
-      if (!std::isfinite(gpu->timePRP(7))) {
-        log("Register resource probe did not verify; keeping previous settings\n");
-        return input;
-      }
-      for (auto const& t : gpu->regTunables()) {
-        if (!(t.key.starts_with("REGMI") || t.key.starts_with("REGMO") ||
-              t.key.starts_with("REGTS") || t.key.starts_with("REGCF"))) continue;
-        auto const occ = occupancy(t.res, sm);
-        if (!occ.k0) continue;
-        resourceSearches.push_back({t, occ, 0, {}});
-        current.try_emplace(t.key, "-1");
-      }
-    } catch (const std::exception& ex) {
-      log("Register resource probe failed: %s\n", ex.what());
-      return input;
-    } catch (const string& ex) {
-      log("Register resource probe failed: %s\n", ex.c_str());
-      return input;
-    }
-    vector<const KernelSearch*> kernels;
-    for (auto const& k : resourceSearches) kernels.push_back(&k);
-    if (kernels.empty()) return input;
-    // Re-entering this search after an execution-profile change must not
-    // discard useful inherited limits merely because isolated kernel timing
-    // picked another starting point. Compare those limits under this input's
-    // actual arithmetic, WMUL and tail-kernel settings before refining them.
-    auto inherited = current;
-    for (const auto& [key, value] : e.uses) {
-      if (key != "NOREG" && Args::isRegisterKey(key) && inherited.contains(key))
-        inherited[key] = value;
-    }
-    if (inherited != current) {
-      double const a1 = measure(current, 1, true), b1 = measure(inherited, 1, true);
-      double const b2 = measure(inherited, 1, true), a2 = measure(current, 1, true);
-      double const a = (a1 + a2) / 2, b = (b1 + b2) / 2;
-      bool const keep = std::isfinite(b) &&
-          (!std::isfinite(a) || (b1 < a1 && b2 < a2 && b < a * 0.999));
-      log("Register seed confirmation: isolated %.3f, inherited %.3f us/iter; %s\n",
-          a, b, keep ? "starting from inherited limits" : "starting from isolated limits");
-      if (keep) current = std::move(inherited);
-    }
-    auto const initial = current;
-    for (int pass = 0; pass < 2; ++pass) {
-      bool passChanged = false;
-      if (pass) std::reverse(kernels.begin(), kernels.end());
-      for (const KernelSearch* k : kernels) {
-        // Middle kernels retain both coordinate passes. Tail/carry get one
-        // coarse pass and the fine pass below to bound tuning time.
-        if (pass && !(k->base.key.starts_with("REGMI") || k->base.key.starts_with("REGMO"))) continue;
-        log("Register iteration tune: pass %d, %s, native occupancy %d\n",
-            pass + 1, k->base.key.c_str(), k->occ.k0);
-        unsigned const m0 = timings.measured, r0 = timings.reused;
-        auto best = current;
-        double bestCost = measure(current, screenQuick);
-        auto candidates = k->iterationCandidates();
-        if (pass) std::reverse(candidates.begin(), candidates.end());
-        for (int value : candidates) {
-          auto trial = current;
-          trial[k->base.key] = to_string(value);
-          if (trial == current) continue;
-          double const cost = measure(trial, screenQuick);
-          if (std::isfinite(cost) && cost < bestCost * 0.999) {
-            best = std::move(trial);
-            bestCost = cost;
-          }
-        }
-        passChanged |= best != current;
-        current = std::move(best);
-        log("Register group: %s=%s, %.3f us/iter; %u measured, %u reused\n",
-            k->base.key.c_str(), current.at(k->base.key).c_str(), bestCost, timings.measured-m0, timings.reused-r0);
-      }
-      if (reuse && !passChanged) {
-        log("Register pass unchanged; skipping the repeated coarse pass (fine neighbors remain).\n");
-        break;
-      }
-    }
-    for (const KernelSearch* k : kernels) {
-      log("Register fine tune: %s, starting value %s\n", k->base.key.c_str(), current.at(k->base.key).c_str());
-      unsigned const m0 = timings.measured, r0 = timings.reused;
-      auto best = current;
-      double bestCost = measure(current, screenQuick);
-      for (int value : k->fineIterationCandidates(stoi(current.at(k->base.key)))) {
-        auto trial = current;
-        trial[k->base.key] = to_string(value);
-        if (trial == current) continue;
-        double const cost = measure(trial, screenQuick);
-        if (std::isfinite(cost) && cost < bestCost * 0.999) {
-          best = std::move(trial);
-          bestCost = cost;
-        }
-      }
-      current = std::move(best);
-      log("Register fine group: %s=%s, %.3f us/iter; %u measured, %u reused\n",
-          k->base.key.c_str(), current.at(k->base.key).c_str(), bestCost, timings.measured-m0, timings.reused-r0);
-    }
-    // A second, reversed comparison rejects a screen winner caused by drift.
-    // Every sample contains complete Gerbicz checks, with batching enabled.
-    double const a1 = measure(initial, 1, true), b1 = measure(current, 1, true);
-    double const b2 = measure(current, 1, true), a2 = measure(initial, 1, true);
-    double const a = (a1 + a2) / 2, b = (b1 + b2) / 2;
-    bool const keep = std::isfinite(b) && (!std::isfinite(a) || b < a * 0.999);
-    log("Register iteration confirmation: start %.3f, candidate %.3f us/iter; %s\n",
-        a, b, keep ? "keeping candidate" : "keeping starting registers");
-    if (!std::isfinite(keep ? b : a)) return input;
-    if (!keep) current = initial;
-    std::erase_if(input.uses, [](const KeyVal& kv) {
-      return Args::isRegisterKey(kv.first) || kv.first == "NOREG";
-    });
-    input.uses.insert(input.uses.end(), current.begin(), current.end());
-    input.cost = keep ? b : a;
-    log("Register search total: %u measured, %u reused.\n", timings.measured, timings.reused);
-    if (args->verbose) log("Selected iteration registers: %s\n", toString(vector<KeyVal>(current.begin(), current.end())).c_str());
-#endif
-    return input;
-  };
-
   // The other TAIL_KERNELS choices of the same width (0, 1, 11 or 2, 3, 13).  Two kernels (1, 3) leave tailSquare without its special
   // case, so it may get by with fewer registers and more occupancy; one kernel saves a launch.  11 and 13 are 1 and 3 with the second kernel
   // in a queue of their own: the same kernels, so one register search (with 1 or 3) serves both, and each is then timed once.  The search
@@ -3633,7 +2985,7 @@ TuneEntry Tune::regTuneEntry(const TuneEntry& e, int quick, const RegLimits& sm,
   // rest of the tune, for this FFT type, a choice is no longer tried once it has lost to the entry's choice by more than 5% twice, or four
   // times, without ever winning (on a Radeon VII 11 and 13 cost 60-70%), or once it has lost to its sibling (3 vs 13) twice without ever
   // beating it.
-  if (tkOption == 0) { return refineIterationRegisters(out); }
+  if (!retune.contains("TAIL_KERNELS")) { return out; }
   int const tk0 = [&] { for (const KeyVal& kv : out.uses) { if (kv.first == "TAIL_KERNELS") { return atoi(kv.second.c_str()); } } return args->value("TAIL_KERNELS", 2); }();
   int const one = tk0 % 10 < 2 ? 0 : 2;                 // the one-kernel choice of this width
   auto recOf = [&](int tk) -> TailAltRecord& { return tailAltResults[to_string(int(e.fft.shape.fft_type)) + ':' + to_string(tk)]; };
@@ -3669,9 +3021,7 @@ TuneEntry Tune::regTuneEntry(const TuneEntry& e, int quick, const RegLimits& sm,
   };
   auto siblings = [&](int winner, int loser) { ++recOf(winner).beatSibling; ++recOf(loser).lostToSibling; };
 
-  if (tkOption > 0) {
-    if (tkOption != tk0) { consider(timeAs(out, tkOption), tkOption); }
-  } else if (tk0 == one) {
+  if (tk0 == one) {
     // One kernel now: two kernels, at the tail kernels' occupancy and one or two more.  The register search runs without the extra queue
     // (1 or 3): with it, the profiled times of the overlapping tail kernels are inflated.  Its result is the timing of 1 or 3; 11 or 13
     // is then timed once with the same register limits.
@@ -3695,5 +3045,224 @@ TuneEntry Tune::regTuneEntry(const TuneEntry& e, int quick, const RegLimits& sm,
     }
     if (!skipped(one)) { consider(regTuneEntry(withTk(out, one, true), quick, sm, true, &tailOcc, -1), one); }
   }
-  return refineIterationRegisters(best);
+  return best;
 }
+
+// ---- -setup, and a first run ----
+
+#include <ctime>
+#include <filesystem>
+#include <iostream>
+#ifdef _WIN32
+#include <io.h>
+#define PRPLL_ISATTY(fd) _isatty(fd)
+#else
+#include <unistd.h>
+#define PRPLL_ISATTY(fd) isatty(fd)
+#endif
+
+namespace setup {
+
+namespace {
+
+constexpr const char* AUTOPRIMENET_TEXT =
+   "Use AutoPrimeNet to get work and report results.  Download AutoPrimeNet from https://download.mersenne.ca/AutoPrimeNet/ and then on Windows run \"autoprimenet.exe --setup\", otherwise on Linux run \"python3 autoprimenet.py --setup\".";
+
+bool haveTerminal() { return PRPLL_ISATTY(0) && PRPLL_ISATTY(1); }
+
+// One answer, trimmed and lower case.  End of input is a quit.
+optional<string> answer(const char* prompt) {
+  printf("%s", prompt);
+  fflush(stdout);
+  string line;
+  if (!std::getline(std::cin, line)) { printf("\n"); return {}; }
+  size_t const b = line.find_first_not_of(" \t\r"), e = line.find_last_not_of(" \t\r");
+  line = b == string::npos ? "" : line.substr(b, e - b + 1);
+  for (char& c : line) { c = char(tolower((unsigned char) c)); }
+  return line;
+}
+
+// A menu choice from 1 to n, the default for an empty answer.  0:  quit.
+u32 choose(u32 n, u32 dflt) {
+  while (true) {
+    auto const a = answer(("Choice [" + to_string(dflt) + "]: ").c_str());
+    if (!a || *a == "q" || *a == "quit") { return 0; }
+    if (a->empty()) { return dflt; }
+    if (a->size() == 1 && (*a)[0] >= '1' && u32((*a)[0] - '0') <= n) { return u32((*a)[0] - '0'); }
+    printf("Please answer 1 to %u, or q to quit.\n", n);
+  }
+}
+
+// The GPU's name as -h shows it:  the board name where there is one (AMD's device name is the chip, e.g. gfx906)
+string gpuName(cl_device_id id) {
+  string const board = getBoardName(id);
+  return board.empty() ? getDeviceName(id) : board;
+}
+
+bool isGpuKey(const string& key) { return key == "-device" || key == "-d" || key == "-uid" || key == "-pci"; }
+
+// The GPU selection (-device, -uid, -pci) of an argument line
+vector<KeyVal> gpuSelection(const string& line) {
+  vector<KeyVal> ret;
+  for (const KeyVal& kv : Args::splitArgLine(line)) { if (isGpuKey(kv.first)) { ret.push_back(kv); } }
+  return ret;
+}
+
+// The GPU selection of config.txt
+vector<KeyVal> configGpuSelection() {
+  vector<KeyVal> ret;
+  if (File f = File::openRead("config.txt")) {
+    for (const string& line : split(f.readAll(), '\n')) {
+      if (line.empty() || line[0] == '#') { continue; }
+      for (const KeyVal& kv : gpuSelection(line)) { ret.push_back(kv); }
+    }
+  }
+  return ret;
+}
+
+} // namespace
+
+bool wanted(bool setupGiven, const string& mainLine) {
+  if (setupGiven) {
+    if (!haveTerminal()) {
+      log("-setup asks what to tune for, so it needs a terminal.  Without one, use -tune (see prpll -h).\n");
+      throw "-setup needs a terminal";
+    }
+    return true;
+  }
+  // A first run:  no arguments other than a GPU selection and -dir
+  auto const args = Args::splitArgLine(mainLine);
+  bool const onlyGpu = std::ranges::all_of(args, [](const KeyVal& kv) { return isGpuKey(kv.first) || kv.first == "-dir"; });
+  return onlyGpu && haveTerminal() && !std::filesystem::exists("config.txt") && !std::filesystem::exists("tune.txt");
+}
+
+optional<Choice> ask(bool setupGiven, const string& mainLine, int device) {
+  Choice choice;
+  if (setupGiven) {
+    printf("\nPRPLL setup:  tune PRPLL for this GPU again.\n\n"
+           "Once tuning starts, the current config.txt and tune.txt are kept under\n"
+           "dated names and new ones are written.  The GPU selection (-device, -uid\n"
+           "or -pci) is kept; copy any other settings you want from the old file.\n\n");
+  } else {
+    printf("\nWelcome to PRPLL.\n\n"
+           "This folder has no config.txt and no tune.txt yet.  PRPLL runs fastest once\n"
+           "it has timed its settings and FFTs on this GPU, and it saves what it finds\n"
+           "in config.txt and tune.txt.  This takes a while, but only needs doing once\n"
+           "(prpll -setup does it again, e.g. after a new GPU driver or PRPLL version).\n\n");
+  }
+
+  // The GPU:  as the command line or config.txt selects it, else the user's choice when there is more than one.  The new config.txt
+  // selects it, so that later runs use the GPU that was tuned.
+  // The GPU, which the new config.txt selects so that later runs use the GPU that was tuned.  -setup keeps the selection of the command
+  // line, else of config.txt, as it is.  A first run writes -d:  of the command line's selection, else of the user's choice when there is
+  // more than one GPU, else -d 0.
+  vector<KeyVal> const given = gpuSelection(mainLine);
+  if (setupGiven && !given.empty()) {
+    choice.gpu = given;
+    choice.gpuFrom = "the command line";
+  } else if (setupGiven) {
+    choice.gpu = configGpuSelection();
+    choice.gpuFrom = "config.txt";
+  } else if (!given.empty()) {
+    choice.gpu = {{"-d", to_string(device)}};
+    choice.gpuFrom = "the command line";
+  }
+  vector<cl_device_id> const devices = getAllDeviceIDs();
+  if (choice.gpu.empty() && devices.size() > 1) {
+    printf("Which GPU should be set up?  (Each GPU needs a folder of its own: run\n"
+           "prpll -setup in another folder, or with -dir <folder>, for the others.)\n");
+    for (u32 i = 0; i < devices.size() && i < 9; ++i) {
+      string const bdf = getBdfFromDevice(devices[i]);
+      float const ram = getGpuRamGB(devices[i]);
+      printf("  %u. %-32s%s%s\n", i + 1, gpuName(devices[i]).c_str(), bdf.empty() ? "" : ("  PCI " + bdf).c_str(),
+             ram > 0 ? ("  " + to_string(lround(ram)) + " GB").c_str() : "");
+    }
+    printf("  q. Quit\n");
+    u32 const n = choose(std::min<u32>(devices.size(), 9), 1);
+    if (!n) { return {}; }
+    device = int(n - 1);
+    choice.gpu = {{"-d", to_string(device)}};
+    choice.gpuFrom = "the choice above";
+    printf("\n");
+  } else if (choice.gpu.empty()) {
+    choice.gpu = {{"-d", to_string(device)}};
+    choice.gpuFrom = "the only GPU";
+  }
+  cl_device_id const id = getDevice(device);
+  printf("GPU:  %s\n\n", gpuName(id).c_str());
+
+  printf("What will this GPU test?\n"
+         "  1. First-time PRP tests     136M to 200M\n"
+         "  2. Double checks             84M to 112M\n"
+         "  3. 100M-digit tests         332M to 345M\n"
+         "  4. My own exponent range\n"
+         "  q. Quit\n");
+  u64 minExp = 0, maxExp = 0;
+  switch (choose(4, 1)) {
+    case 0: return {};
+    case 1: minExp = 136'000'000; maxExp = 200'000'000; break;
+    case 2: minExp = 84'000'000; maxExp = 112'000'000; break;
+    case 3: minExp = 332'000'000; maxExp = 345'000'000; break;
+    case 4:
+      while (true) {
+        auto const a = answer("Exponent range, e.g. 120M-140M: ");
+        if (!a || *a == "q" || *a == "quit") { return {}; }
+        size_t const dash = a->find('-');
+        auto const lo = dash == string::npos ? std::nullopt : Args::parseExponent(a->substr(0, dash));
+        auto const hi = dash == string::npos ? std::nullopt : Args::parseExponent(a->substr(dash + 1));
+        if (lo && hi && *lo >= 1'000'000 && *lo < *hi) { minExp = *lo; maxExp = *hi; break; }
+        printf("Please give two exponents, the smaller first and at least 1M,\n"
+               "e.g. 120M-140M or 120000000-140000000.\n");
+      }
+      break;
+  }
+
+  printf("\nHow thorough should the tuning be?  The times are rough: most of each\n"
+         "timing is compiling GPU code, so a slow CPU takes longer.\n");
+  const char* const levels[] = {"minimal", "adequate", "robust"};
+  const char* const names[] = {"Minimal", "Adequate [Easily upgraded to Robust]", "Robust [Recommended]"};
+  for (u32 i = 0; i < 3; ++i) {
+    printf("  %u. %-38s about %s\n", i + 1, names[i], minutesText(Tune::estimateMinutes(levels[i], minExp, maxExp, id)).c_str());
+  }
+  printf("  q. Quit\n");
+  u32 const level = choose(3, 3);
+  if (!level) { return {}; }
+  printf("\nTuning starts now.  It writes its progress to gpuowl-0.log too.\n"
+         "Ctrl+C stops it; prpll -setup starts over.\n\n");
+  // quick=4:  each timing is mostly compiling, so timing 5000 iterations rather than -tune's 1200 costs little and is more accurate
+  choice.tune = "level="s + levels[level - 1] + ",exp=" + expText(minExp) + '-' + expText(maxExp) + ",quick=4,workers=1";
+  return choice;
+}
+
+vector<string> renameOldFiles(const Choice& choice) {
+  vector<string> said;
+  char stamp[32];
+  time_t const now = time(nullptr);
+  strftime(stamp, sizeof stamp, "%Y%m%d-%H%M", localtime(&now));
+  string gpuFrom = choice.gpuFrom;
+  for (string const name : {"config.txt", "tune.txt"}) {
+    if (!std::filesystem::exists(name)) { continue; }
+    string const stem = name.substr(0, name.size() - 4);
+    string to = stem + '-' + stamp + ".txt";
+    for (u32 i = 2; std::filesystem::exists(to); ++i) { to = stem + '-' + stamp + '-' + to_string(i) + ".txt"; }
+    if (name == "config.txt" && gpuFrom == "config.txt") { gpuFrom = to; }
+    std::filesystem::rename(name, to);
+    said.push_back("Renamed " + name + " to " + to);
+  }
+  if (!choice.gpu.empty()) {
+    File f = File::openWrite("config.txt");
+    f.printf("# The GPU this folder is set up for (from %s)\n", gpuFrom.c_str());
+    for (const auto& [k, v] : choice.gpu) { f.printf("%s %s\n", k.c_str(), v.c_str()); }
+    said.push_back("The new config.txt selects the GPU (from " + gpuFrom + ")");
+  }
+  return said;
+}
+
+void printClosing() {
+  log("\n");
+  log("PRPLL is set up for this GPU.  Next, give it work:\n");
+  log("  %s\n", AUTOPRIMENET_TEXT);
+  log("  Or add lines such as PRP=<exponent> to worktodo-0.txt (prpll -h shows the formats), then run prpll.\n");
+}
+
+} // namespace setup

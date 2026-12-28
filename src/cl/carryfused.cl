@@ -1,4 +1,5 @@
 // Copyright (C) Mihai Preda
+#if WAVEFRONT_R2
 
 // Wave64 GPUs (gfx9): unroll the GF31 twiddle loops of fft_WIDTH too (see tabMul).  On gfx906 that is 3-4 % fewer VALU cycles in the
 // FFT3161 / FFT323161 carryFused, at the same or better occupancy.  RDNA keeps them rolled: there the unrolled carryFused was slower.
@@ -19,15 +20,22 @@
   #define FASTFP_SCALE 61
  #endif
 #endif
+#else
+
+#include "base.cl"
+#include "fftwidth.cl"
+#endif
 #include "carryutil.cl"
 #include "weight.cl"
 
 #define INCLUDE_FILE "middle.cl"
 #include "expand.cl"
+#if WAVEFRONT_R2
 
 #if CARRY_SPLIT > 1
 // carryFused launched in CARRY_SPLIT parts (see Gpu::carryFused): the workgroups of a part are numbered from its global offset
 #define get_group_id(d) (get_group_id(d) + (u32) get_global_offset(d) / (G_W * WMUL))
+#endif
 #endif
 
 // Accept a priority scale of 0 to 3
@@ -55,10 +63,14 @@ void spin() {
 // without them for years, so they stay off there.  Elsewhere (Intel, whose L1 caches are not coherent with each other) they are on.
 // On an Intel Arc A770 the fences alone were not enough (see CS_ATOMIC below); they stay on there to order CS_ATOMIC's relaxed atomics.
 #if !defined(CS_FENCE)
+#if WAVEFRONT_R2
 #if defined(CS_RING) && CS_RING
 // CS_RING (see below) reuses shuttle slots within one launch, so a reader's L0/L1 cache can hold a slot's line from the previous
 // round: the device-scope acquire is what drops it (on AMD buffer_gl0_inv/buffer_wbinvl1).
 #define CS_FENCE 1
+#else
+#define CS_FENCE (!AMDGPU && !NVIDIAGPU)
+#endif
 #else
 #define CS_FENCE (!AMDGPU && !NVIDIAGPU)
 #endif
@@ -77,12 +89,26 @@ void spin() {
 // nothing on the 5080 or a TITAN V.  One-sided fences need sm_90+ and PTX ISA 8.6 (CUDA 12.8).  Every driver and NVRTC that can target
 // sm_120 provides that.  For sm_90/sm_100 (Hopper, datacenter Blackwell; untimed) only the CUDA build can check its NVRTC version:  an
 // older driver's OpenCL compiler may emit an older PTX ISA.
+#if WAVEFRONT_R2
 #if HAS_PTX >= 1200 || (CUDA_BACKEND && HAS_PTX >= 900 && defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
 #define CS_RELEASE_FENCE() __asm volatile("fence.release.gpu;" : : : "memory")
 #define CS_ACQUIRE_FENCE() __asm volatile("fence.acquire.gpu;" : : : "memory")
 #else
 #define CS_RELEASE_FENCE() write_mem_fence(CLK_GLOBAL_MEM_FENCE)
 #define CS_ACQUIRE_FENCE() read_mem_fence(CLK_GLOBAL_MEM_FENCE)
+#endif
+#else
+#if HAS_PTX >= 1200 || (CUDA_BACKEND && HAS_PTX >= 900 && defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ * 100 + __CUDACC_VER_MINOR__ >= 1208)
+#define CS_RELEASE_FENCE() __asm volatile("fence.release.gpu;" : : : "memory")
+#define CS_ACQUIRE_FENCE() __asm volatile("fence.acquire.gpu;" : : : "memory")
+#elif METAL_BACKEND && CS_FENCE
+// On Metal, atomic_work_item_fence already emits a device-scope seq_cst fence; avoid emitting a second one via write/read_mem_fence.
+#define CS_RELEASE_FENCE()
+#define CS_ACQUIRE_FENCE()
+#else
+#define CS_RELEASE_FENCE() write_mem_fence(CLK_GLOBAL_MEM_FENCE)
+#define CS_ACQUIRE_FENCE() read_mem_fence(CLK_GLOBAL_MEM_FENCE)
+#endif
 #endif
 void csReleaseFence(void) {
   CS_RELEASE_FENCE();
@@ -124,7 +150,8 @@ i96 OVERLOAD csAtomicLoad(P(i96) p) {
 #define CSLOAD(mem)       csAtomicLoad(mem)
 #endif
 
-// Increasing WMUL to 2 reduces carryShuttle activity.  This led to a 1% speedup on Titan V.  Testing on other GPUs is needed.
+// WMUL (lines per workgroup) defaults to 2, see base.cl
+#if WAVEFRONT_R2
 #ifndef WMUL
 #define WMUL 2
 #endif
@@ -133,6 +160,7 @@ i96 OVERLOAD csAtomicLoad(P(i96) p) {
 // The host normalizes WMUL; reject inconsistent direct kernel configurations too.
 #if PFA && (PFA_BH % WMUL)
 #error WMUL must divide PFA_BH so every rotated carry starts a workgroup
+#endif
 #endif
 
 // AMD (GCN) pays per load instruction: each lane's carries go 16 bytes at a time (global_load_dwordx4), with neighboring lanes adjacent.
@@ -173,6 +201,7 @@ void OVERLOAD csLoad(P(i64) cs, u32 pos, i96 *c) {
 // So group 0 raises a flag once it has read its lines, and the last group waits for that flag (and clears it) before writing.  The flag
 // uses the first ready[] slot past those of the carry hand-off.
 #define LINES_READ_FLAG (BIG_HEIGHT / WMUL * READY_PER_LINE)
+#if WAVEFRONT_R2
 
 // CS_RING=R (a power of 2, default 0 = off): the carry shuttle and its ready flags are a ring of R groups' slots, group gr using slot
 // gr % R, instead of one slot per group.  Every group writes fresh shuttle addresses otherwise, 8-17 MB per iteration, and each line is
@@ -240,6 +269,7 @@ void csFreeSlot(P(u32) ready, u32 gr, u32 me, bool rotated) {
   }
 #endif
 }
+#endif
 
 void signalLinesRead(P(u32) ready) {
   if (!INPLACE) return;
@@ -361,7 +391,7 @@ void OVERLOAD shufl_carries_up(local void *lds2, i96 *carry, u32 me, u32 lowMe) 
 
 // The "carryFused" is equivalent to the sequence: fftW, carryA, carryB, fftPremul.
 // It uses "stairway forwarding" (forwarding carry data from one workgroup to the next)
-KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carryShuttle, P(u32) ready, Trig smallTrig,
+KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, P(i64) carryShuttle, P(u32) ready, Trig smallTrig,
                               ConstBigTab CONST_THREAD_WEIGHTS, BigTab THREAD_WEIGHTS, P(uint) bufROE) {
   local T2 lds[LDS_BYTES(WMUL) / sizeof(T2)];
   LDSinit(lds, WMUL);
@@ -383,8 +413,16 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
 
   setPriority(3);
 
-  // Computed before waiting on the previous kernel: none of this depends on the FFT data that
-  // fftMiddleOutFP64 is still writing, so with PDL enabled it overlaps that kernel's tail.
+  dependentLaunchWait();   // Previous kernel was fftMiddleOutFP64
+
+  readCarryFusedLines(in, u, gr, me, line, lowMe);
+
+// Try this weird FFT_width call that adds a "hidden zero" when unrolling.  This prevents the compiler from finding
+// common sub-expressions to re-use in the second fft_WIDTH call.  Re-using this data requires dozens of VGPRs
+// which causes a terrible reduction in occupancy.
+  u32 zerohack = ZEROHACK_W * (u32) get_group_id(0) / 131072;
+  fft_WIDTH1(lds + zerohack, u, smallTrig + zerohack, WMUL, lowMe);
+
   Word2 wu[NW];
 #if !NVIDIAGPU || CUDA_BACKEND
   T2 weights = fancyMul(TFLOAD(&THREAD_WEIGHTS[lowMe]), TSLOAD(&THREAD_WEIGHTS[G_W + line]));
@@ -407,27 +445,27 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
   const u32 frac_bits_bigstep = fracBits(G_W * H * 2);
   u32 starting_frac_bits = frac_bits;
 
-  dependentLaunchWait();   // Previous kernel was fftMiddleOutFP64
-
-  readCarryFusedLine(in, u, line, lowMe);
-
-// Try this weird FFT_width call that adds a "hidden zero" when unrolling.  This prevents the compiler from finding
-// common sub-expressions to re-use in the second fft_WIDTH call.  Re-using this data requires dozens of VGPRs
-// which causes a terrible reduction in occupancy.
-  u32 zerohack = ZEROHACK_W * (u32) get_group_id(0) / 131072;
-  fft_WIDTH1(lds + zerohack, u, smallTrig + zerohack, WMUL, lowMe);
-
   // Apply the inverse weights and carry propagate pairs to generate the output carries
 
+#if PFA
+  // Pair 0's weights from the PFA tables, the other pairs' by a compile-time step from it, see pfaFWeightStep and pfaFracBitsStep32
+  u32 const pfaR0 = pfaRow0(lowMe, line);
+  u32 const pfaF0 = pfaFrac32(lowMe, line, pfaR0), pfaF0Wrap = pfaFrac32Wrap(pfaF0);
+  T2 pfaW0, pfaW1;
+  pfaWeightsI(lowMe, 0, line, THREAD_WEIGHTS, &pfaW0, &pfaW1);
+  T invBase = pfaW0.x;
+#else
   T invBase = optionalDouble(weights.x);
+#endif
   #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
   for (u32 i = 0; i < NW; ++i) {
-    T invWeight1 = i == 0 ? invBase : optionalDouble(fancyMul(invBase, iweightStep(i)));
-    T invWeight2 = optionalDouble(fancyMul(invWeight1, IWEIGHT_STEP));
 #if PFA
-    { T2 pw0, pw1; pfaWeightsI(lowMe, i, line, THREAD_WEIGHTS, &pw0, &pw1); invWeight1 = pw0.x; invWeight2 = pw1.x; }
-    frac_bits = pfaFracBitsI(lowMe, i, line);
+    T invWeight1 = i == 0 ? invBase : optionalDouble(fancyMul(invBase, pfaIWeightStep(i)));
+    frac_bits = pfaFracBitsStep32(pfaF0, pfaF0Wrap, pfaR0, i);
+#else
+    T invWeight1 = i == 0 ? invBase : optionalDouble(fancyMul(invBase, iweightStep(i)));
 #endif
+    T invWeight2 = optionalDouble(fancyMul(invWeight1, IWEIGHT_STEP));
 
     // Generate big-word/little-word flags
     bool biglit0 = frac_bits <= FRAC_BPW_HI;
@@ -455,16 +493,15 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
 #else
   if (gr < H / WMUL && me >= (WMUL-1) * G_W) {
 #endif
-    csWaitSlotFree(ready, gr, lowMe);
-    for (i32 i = 0; i < NW; ++i) { CSSTORE(&carryShuttlePtr[CS_SLOT(gr) * WIDTH + CarryShuttleAccess(lowMe, i)], carry[i]); }
+    for (i32 i = 0; i < NW; ++i) { CSSTORE(&carryShuttlePtr[gr * WIDTH + CarryShuttleAccess(lowMe, i)], carry[i]); }
 
     // Tell next group that its carries are ready
     csReleaseFence();
 #if !OLD_FENCE
     sync();   // Make sure all lanes have completed the CSSTORE
     if (lowMe % READY_LANES == 0) {
-      u32 pos = CS_SLOT(gr) * READY_PER_LINE + lowMe / READY_LANES;
-      atomic_store((global atomic_uint *) &ready[pos], CS_FULL(gr));
+      u32 pos = gr * READY_PER_LINE + lowMe / READY_LANES;
+      atomic_store((global atomic_uint *) &ready[pos], 1);
     }
 #endif
   }
@@ -476,9 +513,9 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
   if (gr < H / WMUL) {
     bar(G_W);
 #if WMUL == 1
-    if (lowMe == 0) { atomic_store((global atomic_uint *) &ready[CS_SLOT(gr)], CS_FULL(gr)); }
+    if (lowMe == 0) { atomic_store((global atomic_uint *) &ready[gr], 1); }
 #else
-    if (me >= (WMUL-1) * G_W && lowMe == 0) { atomic_store((global atomic_uint *) &ready[CS_SLOT(gr)], CS_FULL(gr)); }
+    if (me >= (WMUL-1) * G_W && lowMe == 0) { atomic_store((global atomic_uint *) &ready[gr], 1); }
 #endif
   }
 #endif
@@ -497,20 +534,25 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
   setPriority(0);
 
 #if ROE
-  updateStats((local u32 *) lds, G_W * WMUL, H / WMUL, bufROE, posROE, roundMax);
+  updateStats((local u32 *) lds, G_W * WMUL, H / WMUL, bufROE, roundMax);
 #elif STATS & (1 << MUL3)
-  updateStats((local u32 *) lds, G_W * WMUL, H / WMUL, bufROE, posROE, carryMax);
+  updateStats((local u32 *) lds, G_W * WMUL, H / WMUL, bufROE, carryMax);
 #endif
 
   // Calculate inverse weights
+#if PFA
+  T base = pfaW0.y;
+#else
   T base = optionalHalve(weights.y);
+#endif
   #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
   for (u32 i = 0; i < NW; ++i) {
-    T weight1 = i == 0 ? base : optionalHalve(fancyMul(base, fweightStep(i)));
-    T weight2 = optionalHalve(fancyMul(weight1, WEIGHT_STEP));
 #if PFA
-    { T2 pw0, pw1; pfaWeightsI(lowMe, i, line, THREAD_WEIGHTS, &pw0, &pw1); weight1 = pw0.y; weight2 = pw1.y; }
+    T weight1 = i == 0 ? base : optionalHalve(fancyMul(base, pfaFWeightStep(i)));
+#else
+    T weight1 = i == 0 ? base : optionalHalve(fancyMul(base, fweightStep(i)));
 #endif
+    T weight2 = optionalHalve(fancyMul(weight1, WEIGHT_STEP));
     u[i] = U2(weight1, weight2);
   }
 
@@ -520,23 +562,23 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
   // Wait until our carries are ready.  The barrier below must be reached by every work-item of the
   // workgroup, so the spin-wait and the barrier sit outside the "me < G_W" guard.
 #if OLD_FENCE
-  if (me == 0) { do { spin(); } while(CS_NOT_FULL(atomic_load_explicit((global atomic_uint *) &ready[CS_SLOT(gr - 1)], memory_order_relaxed, memory_scope_device), gr - 1)); }
+  if (me == 0) { do { spin(); } while(!atomic_load_explicit((global atomic_uint *) &ready[gr - 1], memory_order_relaxed, memory_scope_device)); }
   bar();
 #endif
   if (me < G_W) {
 #if OLD_FENCE
     csAcquireFence();
     // Clear carry ready flag for next iteration
-    if (!CS_RING && me == 0) ready[gr - 1] = 0;     // CS_RING: freed after the carries are loaded
+    if (me == 0) ready[gr - 1] = 0;
 #else
-    u32 pos = CS_SLOT(gr - 1) * READY_PER_LINE + me / READY_LANES;
+    u32 pos = (gr - 1) * READY_PER_LINE + me / READY_LANES;
     if (me % READY_LANES == 0) {
-      do { spin(); } while(CS_NOT_FULL(atomic_load_explicit((global atomic_uint *) &ready[pos], memory_order_relaxed, memory_scope_device), gr - 1));
+      do { spin(); } while(atomic_load_explicit((global atomic_uint *) &ready[pos], memory_order_relaxed, memory_scope_device) == 0);
     }
     sync();
     csAcquireFence();
     // Clear carry ready flag for next iteration
-    if (!CS_RING && me % READY_LANES == 0) ready[(gr - 1) * READY_PER_LINE + me / READY_LANES] = 0;     // CS_RING: freed after the carries are loaded
+    if (me % READY_LANES == 0) ready[(gr - 1) * READY_PER_LINE + me / READY_LANES] = 0;
 #endif
     setPriority(1);
   }
@@ -555,13 +597,13 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
     if (!rotatedCarries) {
       #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
       for (i32 i = 0; i < NW; ++i) {
-        carry[i] = CSLOAD(&carryShuttlePtr[CS_SLOT(gr - 1) * WIDTH + CarryShuttleAccess(me, i)]);
+        carry[i] = CSLOAD(&carryShuttlePtr[(gr - 1) * WIDTH + CarryShuttleAccess(me, i)]);
       }
     } else {
 
       #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
       for (i32 i = 0; i < NW; ++i) {
-        carry[i] = CSLOAD(&carryShuttlePtr[CS_SLOT(gr - 1) * WIDTH + CarryShuttleAccess((me + G_W - 1) % G_W, i) /* ((me!=0) + NW - 1 + i) % NW*/]);
+        carry[i] = CSLOAD(&carryShuttlePtr[(gr - 1) * WIDTH + CarryShuttleAccess((me + G_W - 1) % G_W, i) /* ((me!=0) + NW - 1 + i) % NW*/]);
       }
 
       if (me == 0) {
@@ -571,13 +613,12 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
       }
     }
   }
-  csFreeSlot(ready, gr, me, gr >= H / WMUL);
 
   // Apply each 32 or 64 bit carry to the 2 words.  Then apply the weights -- or if FUSE_WEIGHT_BUTTERFLY apply weights only for the "low" i indices.
   #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
   for (i32 i = 0; i < NW; ++i) {
 #if PFA
-    frac_bits = pfaFracBitsI(lowMe, i, line);
+    frac_bits = pfaFracBitsStep32(pfaF0, pfaF0Wrap, pfaR0, i);
 #endif
     bool biglit0 = frac_bits <= FRAC_BPW_HI;
     wu[i] = carryFinal(wu[i], carry[i], biglit0);
@@ -600,7 +641,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
   // fft_WIDTH2 itself knows (via its callnum) to skip the first radix butterfly when FUSE_WEIGHT_BUTTERFLY is set.
   fft_WIDTH2(lds, u, smallTrig, WMUL, lowMe);
   if (gr == H / WMUL) { waitLinesRead(ready); }
-  writeCarryFusedLine(u, out, line, lowMe);
+  writeCarryFusedLines(u, out, gr, me, line, lowMe);
 }
 
 
@@ -612,7 +653,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
 
 // The "carryFused" is equivalent to the sequence: fftW, carryA, carryB, fftPremul.
 // It uses "stairway forwarding" (forwarding carry data from one workgroup to the next)
-KERNEL_CAP(G_W * WMUL) carryFused(P(F2) out, CP(F2) in, u32 posROE, P(i64) carryShuttle, P(u32) ready, TrigFP32 smallTrig,
+KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(F2) out, CPA_CF(F2) in, P(i64) carryShuttle, P(u32) ready, TrigFP32 smallTrig,
                               ConstBigTabFP32 CONST_THREAD_WEIGHTS, BigTabFP32 THREAD_WEIGHTS, P(uint) bufROE) {
   local F2 lds[LDS_BYTES(WMUL) / sizeof(F2)];
   LDSinit(lds, WMUL);
@@ -636,7 +677,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(F2) out, CP(F2) in, u32 posROE, P(i64) carry
 
   dependentLaunchWait();   // Previous kernel was fftMiddleOutFP32
 
-  readCarryFusedLine(in, u, line, lowMe);
+  readCarryFusedLines(in, u, gr, me, line, lowMe);
 
 // Try this weird FFT_width call that adds a "hidden zero" when unrolling.  This prevents the compiler from finding
 // common sub-expressions to re-use in the second fft_WIDTH call.  Re-using this data requires dozens of VGPRs
@@ -710,16 +751,15 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(F2) out, CP(F2) in, u32 posROE, P(i64) carry
 #else
   if (gr < H / WMUL && me >= (WMUL-1) * G_W) {
 #endif
-    csWaitSlotFree(ready, gr, lowMe);
-    for (i32 i = 0; i < NW; ++i) { CSSTORE(&carryShuttlePtr[CS_SLOT(gr) * WIDTH + CarryShuttleAccess(lowMe, i)], carry[i]); }
+    for (i32 i = 0; i < NW; ++i) { CSSTORE(&carryShuttlePtr[gr * WIDTH + CarryShuttleAccess(lowMe, i)], carry[i]); }
 
     // Tell next group that its carries are ready
     csReleaseFence();
 #if !OLD_FENCE
     sync();   // Make sure all lanes have completed the CSSTORE
     if (lowMe % READY_LANES == 0) { 
-      u32 pos = CS_SLOT(gr) * READY_PER_LINE + lowMe / READY_LANES;
-      atomic_store((global atomic_uint *) &ready[pos], CS_FULL(gr));
+      u32 pos = gr * READY_PER_LINE + lowMe / READY_LANES;
+      atomic_store((global atomic_uint *) &ready[pos], 1);
     }
 #endif
   }
@@ -731,9 +771,9 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(F2) out, CP(F2) in, u32 posROE, P(i64) carry
   if (gr < H / WMUL) {
     bar(G_W);
 #if WMUL == 1
-    if (lowMe == 0) { atomic_store((global atomic_uint *) &ready[CS_SLOT(gr)], CS_FULL(gr)); }
+    if (lowMe == 0) { atomic_store((global atomic_uint *) &ready[gr], 1); }
 #else
-    if (me >= (WMUL-1) * G_W && lowMe == 0) { atomic_store((global atomic_uint *) &ready[CS_SLOT(gr)], CS_FULL(gr)); }
+    if (me >= (WMUL-1) * G_W && lowMe == 0) { atomic_store((global atomic_uint *) &ready[gr], 1); }
 #endif
   }
 #endif
@@ -745,9 +785,9 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(F2) out, CP(F2) in, u32 posROE, P(i64) carry
   setPriority(0);
 
 #if ROE
-  updateStats((local u32 *) lds, G_W * WMUL, H / WMUL, bufROE, posROE, roundMax);
+  updateStats((local u32 *) lds, G_W * WMUL, H / WMUL, bufROE, roundMax);
 #elif STATS & (1 << MUL3)
-  updateStats((local u32 *) lds, G_W * WMUL, H / WMUL, bufROE, posROE, carryMax);
+  updateStats((local u32 *) lds, G_W * WMUL, H / WMUL, bufROE, carryMax);
 #endif
 
   // Shuffle carries up
@@ -756,23 +796,23 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(F2) out, CP(F2) in, u32 posROE, P(i64) carry
   // Wait until our carries are ready.  The barrier below must be reached by every work-item of the
   // workgroup, so the spin-wait and the barrier sit outside the "me < G_W" guard.
 #if OLD_FENCE
-  if (me == 0) { do { spin(); } while(CS_NOT_FULL(atomic_load_explicit((global atomic_uint *) &ready[CS_SLOT(gr - 1)], memory_order_relaxed, memory_scope_device), gr - 1)); }
+  if (me == 0) { do { spin(); } while(!atomic_load_explicit((global atomic_uint *) &ready[gr - 1], memory_order_relaxed, memory_scope_device)); }
   bar();
 #endif
   if (me < G_W) {
 #if OLD_FENCE
     csAcquireFence();
     // Clear carry ready flag for next iteration
-    if (!CS_RING && me == 0) ready[gr - 1] = 0;     // CS_RING: freed after the carries are loaded
+    if (me == 0) ready[gr - 1] = 0;
 #else
-    u32 pos = CS_SLOT(gr - 1) * READY_PER_LINE + me / READY_LANES;
+    u32 pos = (gr - 1) * READY_PER_LINE + me / READY_LANES;
     if (me % READY_LANES == 0) {
-      do { spin(); } while(CS_NOT_FULL(atomic_load_explicit((global atomic_uint *) &ready[pos], memory_order_relaxed, memory_scope_device), gr - 1));
+      do { spin(); } while(atomic_load_explicit((global atomic_uint *) &ready[pos], memory_order_relaxed, memory_scope_device) == 0);
     }
     sync();
     csAcquireFence();
     // Clear carry ready flag for next iteration
-    if (!CS_RING && me % READY_LANES == 0) ready[(gr - 1) * READY_PER_LINE + me / READY_LANES] = 0;     // CS_RING: freed after the carries are loaded
+    if (me % READY_LANES == 0) ready[(gr - 1) * READY_PER_LINE + me / READY_LANES] = 0;
 #endif
     setPriority(1);
   }
@@ -791,13 +831,13 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(F2) out, CP(F2) in, u32 posROE, P(i64) carry
     if (gr < H / WMUL) {
       #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
       for (i32 i = 0; i < NW; ++i) {
-        carry[i] = CSLOAD(&carryShuttlePtr[CS_SLOT(gr - 1) * WIDTH + CarryShuttleAccess(me, i)]);
+        carry[i] = CSLOAD(&carryShuttlePtr[(gr - 1) * WIDTH + CarryShuttleAccess(me, i)]);
       }
     } else {
 
       #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
       for (i32 i = 0; i < NW; ++i) {
-        carry[i] = CSLOAD(&carryShuttlePtr[CS_SLOT(gr - 1) * WIDTH + CarryShuttleAccess((me + G_W - 1) % G_W, i) /* ((me!=0) + NW - 1 + i) % NW*/]);
+        carry[i] = CSLOAD(&carryShuttlePtr[(gr - 1) * WIDTH + CarryShuttleAccess((me + G_W - 1) % G_W, i) /* ((me!=0) + NW - 1 + i) % NW*/]);
       }
 
       if (me == 0) {
@@ -807,7 +847,6 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(F2) out, CP(F2) in, u32 posROE, P(i64) carry
       }
     }
   }
-  csFreeSlot(ready, gr, me, gr >= H / WMUL);
 
   // Apply each 32 or 64 bit carry to the 2 words
   F base = weights.y, baseHalf = base * 0.5f;              // Pre-halved: fancyMul(a/2, b) is exactly fancyMul(a, b) / 2
@@ -840,7 +879,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(F2) out, CP(F2) in, u32 posROE, P(i64) carry
 
   fft_WIDTH2(lds, u, smallTrig, WMUL, lowMe);
   if (gr == H / WMUL) { waitLinesRead(ready); }
-  writeCarryFusedLine(u, out, line, lowMe);
+  writeCarryFusedLines(u, out, gr, me, line, lowMe);
 }
 
 
@@ -852,7 +891,8 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(F2) out, CP(F2) in, u32 posROE, P(i64) carry
 
 // The "carryFused" is equivalent to the sequence: fftW, carryA, carryB, fftPremul.
 // It uses "stairway forwarding" (forwarding carry data from one workgroup to the next)
-KERNEL_CAP(G_W * WMUL) carryFused(P(GF31) out, CP(GF31) in, u32 posROE, P(i64) carryShuttle, P(u32) ready, TrigGF31 smallTrig, P(uint) bufROE) {
+KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(GF31) out, CPA_CF(GF31) in, P(i64) carryShuttle, P(u32) ready, TrigGF31 smallTrig, P(uint) bufROE,
+                                  NttWtTab nttWeights) {
   local GF31 lds[LDS_BYTES(WMUL) / sizeof(GF31)];
   LDSinit(lds, WMUL);
 
@@ -875,7 +915,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(GF31) out, CP(GF31) in, u32 posROE, P(i64) c
 
   dependentLaunchWait();   // Previous kernel was fftMiddleOutGF31
 
-  readCarryFusedLine(in, u, line, lowMe);
+  readCarryFusedLines(in, u, gr, me, line, lowMe);
 
 // Try this weird FFT_width call that adds a "hidden zero" when unrolling.  This prevents the compiler from finding
 // common sub-expressions to re-use in the second fft_WIDTH call.  Re-using this data requires dozens of VGPRs
@@ -908,24 +948,22 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(GF31) out, CP(GF31) in, u32 posROE, P(i64) c
 #define combo_counter   combo.b
 
   const u64 combo_step = make_u64(bigword_weight_shift_minus1, FRAC_BPW_HI);
-  const u64 combo_bigstep = (comboFracBits(G_W * H * 2 - 1) + make_u64((G_W * H * 2 - 1) * bigword_weight_shift_minus1, 0)) % (31ULL << 32);
-  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1, 0xFFFFFFFF);
+  const u64 combo_bigstep = (comboFracBits(G_W * H * 2 - 1) + make_u64((G_W * H * 2 - 1) * bigword_weight_shift_minus1, 0)) % ((u64) 31 << 32);
+  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1 + NTT_INV_SHIFT(31), 0xFFFFFFFF);
   weight_shift = weight_shift % 31;
-  u64 starting_combo_counter = combo_counter;     // Save starting counter before adding log2_NWORDS+1 for applying weights after carry propagation
-
-  // We also adjust shift amount for the fact that NTT returns results multiplied by 2*NWORDS.
-  const u32 log2_NWORDS = (WIDTH == 256 ? 8 : WIDTH == 512 ? 9 : WIDTH == 1024 ? 10 : WIDTH == 2048 ? 11 : 12) +
-                          LOG2_MIDDLE_NTT +
-                          (SMALL_HEIGHT == 256 ? 8 : SMALL_HEIGHT == 512 ? 9 : SMALL_HEIGHT == 1024 ? 10 : SMALL_HEIGHT == 2048 ? 11 : 12) + 1;
-  weight_shift = weight_shift + log2_NWORDS + 1;
-  if (weight_shift > 31) weight_shift -= 31;
+  // The first loop's shifts are k + NTT_INV_SHIFT, the second's k + NTT_FWD_SHIFT (see weight.cl)
 
   // Apply the inverse weights and carry propagate pairs to generate the output carries
 
+  // With NTT_WEIGHT_TABLE the weight shifts and big-word flags come from the table (see weight.cl) and the counters go unused
+  u32 ntwIdx = line * WIDTH + lowMe;
+  u32 ntwKept[NW];
   #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
   for (u32 i = 0; i < NW; ++i) {
+    u32 ntwE = 0;
+    if (NTT_WEIGHT_TABLE) { ntwE = ntwKept[i] = ntwLoad1(nttWeights, ntwIdx, i); }
 #if PFA
-    combo_counter = pfaComboI(lowMe, i, line, 31, bigword_weight_shift_minus1, log2_NWORDS + 1);
+    combo_counter = pfaComboI(lowMe, i, line, 31, bigword_weight_shift_minus1, NTT_INV_SHIFT(31));
 #endif
     // Generate the second weight shift
     u32 weight_shift0 = weight_shift;
@@ -936,6 +974,10 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(GF31) out, CP(GF31) in, u32 posROE, P(i64) c
     // Generate big-word/little-word flags
     bool biglit0 = frac_bits <= FRAC_BPW_HI;
     bool biglit1 = frac_bits >= -FRAC_BPW_HI;   // Same as frac_bits + FRAC_BPW_HI <= FRAC_BPW_HI;
+    if (NTT_WEIGHT_TABLE) {
+      weight_shift0 = ntwShr31(ntwE, 0); weight_shift1 = ntwShr31(ntwE, 1);
+      biglit0 = ntwE & NTW_BIG0; biglit1 = ntwE & NTW_BIG1;
+    }
 
     // Apply the inverse weights, optionally compute roundoff error, and convert to integer.  Also apply MUL3 here.
     // Then propagate carries through two words (the first carry does not have to be accurately calculated because it will
@@ -949,7 +991,11 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(GF31) out, CP(GF31) in, u32 posROE, P(i64) c
     combo_counter += combo_bigstep;
     if (weight_shift > 31) weight_shift -= 31;
   }
-  combo_counter = starting_combo_counter;     // Restore starting counter for applying weights after carry propagation
+  // Restart the counter for the second loop.  Recomputed rather than saved before the first:  4:512:8:512 carryFused on an RTX 5080
+  // 121 us vs 129, and with NTT_WEIGHT_TABLE both loops start from the same counter, which the compiler then keeps live across the
+  // FFT with all of the first loop's shifts and flags (253 us)
+  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1 + NTT_FWD_SHIFT(31), 0xFFFFFFFF);
+  weight_shift = weight_shift % 31;
 
   // Write out our carries for the last line in this group. Only groups 0 to H/WMUL-1 need to write carries out.
   // Group H/WMUL is a duplicate of group 0 (producing the same results) so we don't care about that group writing out,
@@ -960,16 +1006,15 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(GF31) out, CP(GF31) in, u32 posROE, P(i64) c
 #else
   if (gr < H / WMUL && me >= (WMUL-1) * G_W) {
 #endif
-    csWaitSlotFree(ready, gr, lowMe);
-    for (i32 i = 0; i < NW; ++i) { CSSTORE(&carryShuttlePtr[CS_SLOT(gr) * WIDTH + CarryShuttleAccess(lowMe, i)], carry[i]); }
+    for (i32 i = 0; i < NW; ++i) { CSSTORE(&carryShuttlePtr[gr * WIDTH + CarryShuttleAccess(lowMe, i)], carry[i]); }
 
     // Tell next group that its carries are ready
     csReleaseFence();
 #if !OLD_FENCE
     sync();   // Make sure all lanes have completed the CSSTORE
     if (lowMe % READY_LANES == 0) {
-      u32 pos = CS_SLOT(gr) * READY_PER_LINE + lowMe / READY_LANES;
-      atomic_store((global atomic_uint *) &ready[pos], CS_FULL(gr));
+      u32 pos = gr * READY_PER_LINE + lowMe / READY_LANES;
+      atomic_store((global atomic_uint *) &ready[pos], 1);
     }
 #endif
   }
@@ -981,9 +1026,9 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(GF31) out, CP(GF31) in, u32 posROE, P(i64) c
   if (gr < H / WMUL) {
     bar(G_W);
 #if WMUL == 1
-    if (lowMe == 0) { atomic_store((global atomic_uint *) &ready[CS_SLOT(gr)], CS_FULL(gr)); }
+    if (lowMe == 0) { atomic_store((global atomic_uint *) &ready[gr], 1); }
 #else
-    if (me >= (WMUL-1) * G_W && lowMe == 0) { atomic_store((global atomic_uint *) &ready[CS_SLOT(gr)], CS_FULL(gr)); }
+    if (me >= (WMUL-1) * G_W && lowMe == 0) { atomic_store((global atomic_uint *) &ready[gr], 1); }
 #endif
   }
 #endif
@@ -1003,9 +1048,9 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(GF31) out, CP(GF31) in, u32 posROE, P(i64) c
 
 #if ROE
   float fltRoundMax = (float) roundMax / (float) M31;      // For speed, roundoff was computed as 32-bit integer.  Convert to float.
-  updateStats((local u32 *) lds, G_W * WMUL, H / WMUL, bufROE, posROE, fltRoundMax);
+  updateStats((local u32 *) lds, G_W * WMUL, H / WMUL, bufROE, fltRoundMax);
 #elif STATS & (1 << MUL3)
-  updateStats((local u32 *) lds, G_W * WMUL, H / WMUL, bufROE, posROE, carryMax);
+  updateStats((local u32 *) lds, G_W * WMUL, H / WMUL, bufROE, carryMax);
 #endif
 
   // Shuffle carries up
@@ -1014,23 +1059,23 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(GF31) out, CP(GF31) in, u32 posROE, P(i64) c
   // Wait until our carries are ready.  The barrier below must be reached by every work-item of the
   // workgroup, so the spin-wait and the barrier sit outside the "me < G_W" guard.
 #if OLD_FENCE
-  if (me == 0) { do { spin(); } while(CS_NOT_FULL(atomic_load_explicit((global atomic_uint *) &ready[CS_SLOT(gr - 1)], memory_order_relaxed, memory_scope_device), gr - 1)); }
+  if (me == 0) { do { spin(); } while(!atomic_load_explicit((global atomic_uint *) &ready[gr - 1], memory_order_relaxed, memory_scope_device)); }
   bar();
 #endif
   if (me < G_W) {
 #if OLD_FENCE
     csAcquireFence();
     // Clear carry ready flag for next iteration
-    if (!CS_RING && me == 0) ready[gr - 1] = 0;     // CS_RING: freed after the carries are loaded
+    if (me == 0) ready[gr - 1] = 0;
 #else
-    u32 pos = CS_SLOT(gr - 1) * READY_PER_LINE + me / READY_LANES;
+    u32 pos = (gr - 1) * READY_PER_LINE + me / READY_LANES;
     if (me % READY_LANES == 0) {
-      do { spin(); } while(CS_NOT_FULL(atomic_load_explicit((global atomic_uint *) &ready[pos], memory_order_relaxed, memory_scope_device), gr - 1));
+      do { spin(); } while(atomic_load_explicit((global atomic_uint *) &ready[pos], memory_order_relaxed, memory_scope_device) == 0);
     }
     sync();
     csAcquireFence();
     // Clear carry ready flag for next iteration
-    if (!CS_RING && me % READY_LANES == 0) ready[(gr - 1) * READY_PER_LINE + me / READY_LANES] = 0;     // CS_RING: freed after the carries are loaded
+    if (me % READY_LANES == 0) ready[(gr - 1) * READY_PER_LINE + me / READY_LANES] = 0;
 #endif
     setPriority(1);
   }
@@ -1048,13 +1093,13 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(GF31) out, CP(GF31) in, u32 posROE, P(i64) c
     if (!rotatedCarries) {
       #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
       for (i32 i = 0; i < NW; ++i) {
-        carry[i] = CSLOAD(&carryShuttlePtr[CS_SLOT(gr - 1) * WIDTH + CarryShuttleAccess(me, i)]);
+        carry[i] = CSLOAD(&carryShuttlePtr[(gr - 1) * WIDTH + CarryShuttleAccess(me, i)]);
       }
     } else {
 
       #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
       for (i32 i = 0; i < NW; ++i) {
-        carry[i] = CSLOAD(&carryShuttlePtr[CS_SLOT(gr - 1) * WIDTH + CarryShuttleAccess((me + G_W - 1) % G_W, i) /* ((me!=0) + NW - 1 + i) % NW*/]);
+        carry[i] = CSLOAD(&carryShuttlePtr[(gr - 1) * WIDTH + CarryShuttleAccess((me + G_W - 1) % G_W, i) /* ((me!=0) + NW - 1 + i) % NW*/]);
       }
 
       if (me == 0) {
@@ -1064,13 +1109,15 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(GF31) out, CP(GF31) in, u32 posROE, P(i64) c
       }
     }
   }
-  csFreeSlot(ready, gr, me, rotatedCarries);
 
   // Apply each 32 or 64 bit carry to the 2 words.  Apply weights.
+  if (NTT_WEIGHT_TABLE == 2) { OPAQUE(ntwIdx); }
   #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
   for (i32 i = 0; i < NW; ++i) {
+    u32 ntwE = 0;
+    if (NTT_WEIGHT_TABLE) { ntwE = ntwLoad2(nttWeights, ntwIdx, i, ntwKept[i]); }
 #if PFA
-    combo_counter = pfaComboI(lowMe, i, line, 31, bigword_weight_shift_minus1, 0);
+    combo_counter = pfaComboI(lowMe, i, line, 31, bigword_weight_shift_minus1, NTT_FWD_SHIFT(31));
 #endif
     // Generate the second weight shift
     u32 weight_shift0 = weight_shift;
@@ -1079,6 +1126,10 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(GF31) out, CP(GF31) in, u32 posROE, P(i64) c
     u32 weight_shift1 = weight_shift;
     // Generate big-word/little-word flag, propagate final carry
     bool biglit0 = frac_bits <= FRAC_BPW_HI;
+    if (NTT_WEIGHT_TABLE) {
+      weight_shift0 = ntwShr31(ntwE, 0); weight_shift1 = ntwShr31(ntwE, 1);
+      biglit0 = ntwE & NTW_BIG0;
+    }
     wu[i] = carryFinal(wu[i], carry[i], biglit0);
     u[i] = U2(shl(make_Z31(wu[i].x), weight_shift0), shl(make_Z31(wu[i].y), weight_shift1));
     // Generate weight shifts and frac_bits for next pair
@@ -1090,7 +1141,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(GF31) out, CP(GF31) in, u32 posROE, P(i64) c
 
   fft_WIDTH2(lds, u, smallTrig, WMUL, lowMe);
   if (gr == H / WMUL) { waitLinesRead(ready); }
-  writeCarryFusedLine(u, out, line, lowMe);
+  writeCarryFusedLines(u, out, gr, me, line, lowMe);
 }
 
 
@@ -1102,7 +1153,8 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(GF31) out, CP(GF31) in, u32 posROE, P(i64) c
 
 // The "carryFused" is equivalent to the sequence: fftW, carryA, carryB, fftPremul.
 // It uses "stairway forwarding" (forwarding carry data from one workgroup to the next)
-KERNEL_CAP(G_W * WMUL) carryFused(P(GF61) out, CP(GF61) in, u32 posROE, P(i64) carryShuttle, P(u32) ready, TrigGF61 smallTrig, P(uint) bufROE) {
+KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(GF61) out, CPA_CF(GF61) in, P(i64) carryShuttle, P(u32) ready, TrigGF61 smallTrig, P(uint) bufROE,
+                                  NttWtTab nttWeights) {
   local GF61 lds[LDS_BYTES(WMUL) / sizeof(GF61)];
   LDSinit(lds, WMUL);
 
@@ -1125,7 +1177,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(GF61) out, CP(GF61) in, u32 posROE, P(i64) c
 
   dependentLaunchWait();   // Previous kernel was fftMiddleOutGF61
 
-  readCarryFusedLine(in, u, line, lowMe);
+  readCarryFusedLines(in, u, gr, me, line, lowMe);
 
 // Try this weird FFT_width call that adds a "hidden zero" when unrolling.  This prevents the compiler from finding
 // common sub-expressions to re-use in the second fft_WIDTH call.  Re-using this data requires dozens of VGPRs
@@ -1148,7 +1200,8 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(GF61) out, CP(GF61) in, u32 posROE, P(i64) c
   // Let s be the shift amount for word 1.  The shift amount for word x is ceil(x * (s - 1) + num_big_words_less_than_x) % 61.
   const u32 log2_root_two = LOG2_ROOT_TWO61;
   const u32 bigword_weight_shift = (NWORDS - EXP % NWORDS) * log2_root_two % 61;
-  const u32 bigword_weight_shift_minus1 = (bigword_weight_shift + 60) % 61;
+  u32 bigword_weight_shift_minus1 = (bigword_weight_shift + 60) % 61;
+  HIDE_ZERO(bigword_weight_shift_minus1);
 
   // Derive the big vs. little flags from the fractional number of bits in each word.
   // Create a 64-bit counter that tracks both weight shifts and frac_bits (adding 0xFFFFFFFF to effect the ceil operation required for weight shift).
@@ -1158,24 +1211,22 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(GF61) out, CP(GF61) in, u32 posROE, P(i64) c
 #define combo_counter   combo.b
 
   const u64 combo_step = make_u64(bigword_weight_shift_minus1, FRAC_BPW_HI);
-  const u64 combo_bigstep = (comboFracBits(G_W * H * 2 - 1) + make_u64((G_W * H * 2 - 1) * bigword_weight_shift_minus1, 0)) % (61ULL << 32);
-  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1, 0xFFFFFFFF);
+  const u64 combo_bigstep = (comboFracBits(G_W * H * 2 - 1) + make_u64((G_W * H * 2 - 1) * bigword_weight_shift_minus1, 0)) % ((u64) 61 << 32);
+  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1 + NTT_INV_SHIFT(61), 0xFFFFFFFF);
   weight_shift = weight_shift % 61;
-  u64 starting_combo_counter = combo_counter;     // Save starting counter before adding log2_NWORDS+1 for applying weights after carry propagation
-
-  // We also adjust shift amount for the fact that NTT returns results multiplied by 2*NWORDS.
-  const u32 log2_NWORDS = (WIDTH == 256 ? 8 : WIDTH == 512 ? 9 : WIDTH == 1024 ? 10 : WIDTH == 2048 ? 11 : 12) +
-                          LOG2_MIDDLE_NTT +
-                          (SMALL_HEIGHT == 256 ? 8 : SMALL_HEIGHT == 512 ? 9 : SMALL_HEIGHT == 1024 ? 10 : SMALL_HEIGHT == 2048 ? 11 : 12) + 1;
-  weight_shift = weight_shift + log2_NWORDS + 1;
-  if (weight_shift > 61) weight_shift -= 61;
+  // The first loop's shifts are k + NTT_INV_SHIFT, the second's k + NTT_FWD_SHIFT (see weight.cl)
 
   // Apply the inverse weights and carry propagate pairs to generate the output carries
 
+  // With NTT_WEIGHT_TABLE the weight shifts and big-word flags come from the table (see weight.cl) and the counters go unused
+  u32 ntwIdx = line * WIDTH + lowMe;
+  u32 ntwKept[NW];
   #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
   for (u32 i = 0; i < NW; ++i) {
+    u32 ntwE = 0;
+    if (NTT_WEIGHT_TABLE) { ntwE = ntwKept[i] = ntwLoad1(nttWeights, ntwIdx, i); }
 #if PFA
-    combo_counter = pfaComboI(lowMe, i, line, 61, bigword_weight_shift_minus1, log2_NWORDS + 1);
+    combo_counter = pfaComboI(lowMe, i, line, 61, bigword_weight_shift_minus1, NTT_INV_SHIFT(61));
 #endif
     // Generate the second weight shift
     u32 weight_shift0 = weight_shift;
@@ -1186,6 +1237,10 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(GF61) out, CP(GF61) in, u32 posROE, P(i64) c
     // Generate big-word/little-word flags
     bool biglit0 = frac_bits <= FRAC_BPW_HI;
     bool biglit1 = frac_bits >= -FRAC_BPW_HI;   // Same as frac_bits + FRAC_BPW_HI <= FRAC_BPW_HI;
+    if (NTT_WEIGHT_TABLE) {
+      weight_shift0 = ntwShr61(ntwE, 0); weight_shift1 = ntwShr61(ntwE, 1);
+      biglit0 = ntwE & NTW_BIG0; biglit1 = ntwE & NTW_BIG1;
+    }
 
     // Apply the inverse weights, optionally compute roundoff error, and convert to integer.  Also apply MUL3 here.
     // Then propagate carries through two words (the first carry does not have to be accurately calculated because it will
@@ -1199,7 +1254,11 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(GF61) out, CP(GF61) in, u32 posROE, P(i64) c
     combo_counter += combo_bigstep;
     if (weight_shift > 61) weight_shift -= 61;
   }
-  combo_counter = starting_combo_counter;     // Restore starting counter for applying weights after carry propagation
+  // Restart the counter for the second loop.  Recomputed rather than saved before the first:  4:512:8:512 carryFused on an RTX 5080
+  // 121 us vs 129, and with NTT_WEIGHT_TABLE both loops start from the same counter, which the compiler then keeps live across the
+  // FFT with all of the first loop's shifts and flags (253 us)
+  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1 + NTT_FWD_SHIFT(61), 0xFFFFFFFF);
+  weight_shift = weight_shift % 61;
 
   // Write out our carries for the last line in this group. Only groups 0 to H/WMUL-1 need to write carries out.
   // Group H/WMUL is a duplicate of group 0 (producing the same results) so we don't care about that group writing out,
@@ -1210,16 +1269,15 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(GF61) out, CP(GF61) in, u32 posROE, P(i64) c
 #else
   if (gr < H / WMUL && me >= (WMUL-1) * G_W) {
 #endif
-    csWaitSlotFree(ready, gr, lowMe);
-    for (i32 i = 0; i < NW; ++i) { CSSTORE(&carryShuttlePtr[CS_SLOT(gr) * WIDTH + CarryShuttleAccess(lowMe, i)], carry[i]); }
+    for (i32 i = 0; i < NW; ++i) { CSSTORE(&carryShuttlePtr[gr * WIDTH + CarryShuttleAccess(lowMe, i)], carry[i]); }
 
     // Tell next group that its carries are ready
     csReleaseFence();
 #if !OLD_FENCE
     sync();   // Make sure all lanes have completed the CSSTORE
     if (lowMe % READY_LANES == 0) {
-      u32 pos = CS_SLOT(gr) * READY_PER_LINE + lowMe / READY_LANES;
-      atomic_store((global atomic_uint *) &ready[pos], CS_FULL(gr));
+      u32 pos = gr * READY_PER_LINE + lowMe / READY_LANES;
+      atomic_store((global atomic_uint *) &ready[pos], 1);
     }
 #endif
   }
@@ -1231,9 +1289,9 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(GF61) out, CP(GF61) in, u32 posROE, P(i64) c
   if (gr < H / WMUL) {
     bar(G_W);
 #if WMUL == 1
-    if (lowMe == 0) { atomic_store((global atomic_uint *) &ready[CS_SLOT(gr)], CS_FULL(gr)); }
+    if (lowMe == 0) { atomic_store((global atomic_uint *) &ready[gr], 1); }
 #else
-    if (me >= (WMUL-1) * G_W && lowMe == 0) { atomic_store((global atomic_uint *) &ready[CS_SLOT(gr)], CS_FULL(gr)); }
+    if (me >= (WMUL-1) * G_W && lowMe == 0) { atomic_store((global atomic_uint *) &ready[gr], 1); }
 #endif
   }
 #endif
@@ -1253,9 +1311,9 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(GF61) out, CP(GF61) in, u32 posROE, P(i64) c
 
 #if ROE
   float fltRoundMax = (float) roundMax / (float) (M61 >> 32);      // For speed, roundoff was computed as 32-bit integer.  Convert to float.
-  updateStats((local u32 *) lds, G_W * WMUL, H / WMUL, bufROE, posROE, fltRoundMax);
+  updateStats((local u32 *) lds, G_W * WMUL, H / WMUL, bufROE, fltRoundMax);
 #elif STATS & (1 << MUL3)
-  updateStats((local u32 *) lds, G_W * WMUL, H / WMUL, bufROE, posROE, carryMax);
+  updateStats((local u32 *) lds, G_W * WMUL, H / WMUL, bufROE, carryMax);
 #endif
 
   // Shuffle carries up
@@ -1264,23 +1322,23 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(GF61) out, CP(GF61) in, u32 posROE, P(i64) c
   // Wait until our carries are ready.  The barrier below must be reached by every work-item of the
   // workgroup, so the spin-wait and the barrier sit outside the "me < G_W" guard.
 #if OLD_FENCE
-  if (me == 0) { do { spin(); } while(CS_NOT_FULL(atomic_load_explicit((global atomic_uint *) &ready[CS_SLOT(gr - 1)], memory_order_relaxed, memory_scope_device), gr - 1)); }
+  if (me == 0) { do { spin(); } while(!atomic_load_explicit((global atomic_uint *) &ready[gr - 1], memory_order_relaxed, memory_scope_device)); }
   bar();
 #endif
   if (me < G_W) {
 #if OLD_FENCE
     csAcquireFence();
     // Clear carry ready flag for next iteration
-    if (!CS_RING && me == 0) ready[gr - 1] = 0;     // CS_RING: freed after the carries are loaded
+    if (me == 0) ready[gr - 1] = 0;
 #else
-    u32 pos = CS_SLOT(gr - 1) * READY_PER_LINE + me / READY_LANES;
+    u32 pos = (gr - 1) * READY_PER_LINE + me / READY_LANES;
     if (me % READY_LANES == 0) {
-      do { spin(); } while(CS_NOT_FULL(atomic_load_explicit((global atomic_uint *) &ready[pos], memory_order_relaxed, memory_scope_device), gr - 1));
+      do { spin(); } while(atomic_load_explicit((global atomic_uint *) &ready[pos], memory_order_relaxed, memory_scope_device) == 0);
     }
     sync();
     csAcquireFence();
     // Clear carry ready flag for next iteration
-    if (!CS_RING && me % READY_LANES == 0) ready[(gr - 1) * READY_PER_LINE + me / READY_LANES] = 0;     // CS_RING: freed after the carries are loaded
+    if (me % READY_LANES == 0) ready[(gr - 1) * READY_PER_LINE + me / READY_LANES] = 0;
 #endif
     setPriority(1);
   }
@@ -1299,13 +1357,13 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(GF61) out, CP(GF61) in, u32 posROE, P(i64) c
     if (!rotatedCarries) {
       #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
       for (i32 i = 0; i < NW; ++i) {
-        carry[i] = CSLOAD(&carryShuttlePtr[CS_SLOT(gr - 1) * WIDTH + CarryShuttleAccess(me, i)]);
+        carry[i] = CSLOAD(&carryShuttlePtr[(gr - 1) * WIDTH + CarryShuttleAccess(me, i)]);
       }
     } else {
 
       #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
       for (i32 i = 0; i < NW; ++i) {
-        carry[i] = CSLOAD(&carryShuttlePtr[CS_SLOT(gr - 1) * WIDTH + CarryShuttleAccess((me + G_W - 1) % G_W, i) /* ((me!=0) + NW - 1 + i) % NW*/]);
+        carry[i] = CSLOAD(&carryShuttlePtr[(gr - 1) * WIDTH + CarryShuttleAccess((me + G_W - 1) % G_W, i) /* ((me!=0) + NW - 1 + i) % NW*/]);
       }
 
       if (me == 0) {
@@ -1315,13 +1373,15 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(GF61) out, CP(GF61) in, u32 posROE, P(i64) c
       }
     }
   }
-  csFreeSlot(ready, gr, me, rotatedCarries);
 
   // Apply each 32 or 64 bit carry to the 2 words.  Apply weights.
+  if (NTT_WEIGHT_TABLE == 2) { OPAQUE(ntwIdx); }
   #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
   for (i32 i = 0; i < NW; ++i) {
+    u32 ntwE = 0;
+    if (NTT_WEIGHT_TABLE) { ntwE = ntwLoad2(nttWeights, ntwIdx, i, ntwKept[i]); }
 #if PFA
-    combo_counter = pfaComboI(lowMe, i, line, 61, bigword_weight_shift_minus1, 0);
+    combo_counter = pfaComboI(lowMe, i, line, 61, bigword_weight_shift_minus1, NTT_FWD_SHIFT(61));
 #endif
     // Generate the second weight shift
     u32 weight_shift0 = weight_shift;
@@ -1330,6 +1390,10 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(GF61) out, CP(GF61) in, u32 posROE, P(i64) c
     u32 weight_shift1 = weight_shift;
     // Generate big-word/little-word flag, propagate final carry
     bool biglit0 = frac_bits <= FRAC_BPW_HI;
+    if (NTT_WEIGHT_TABLE) {
+      weight_shift0 = ntwShr61(ntwE, 0); weight_shift1 = ntwShr61(ntwE, 1);
+      biglit0 = ntwE & NTW_BIG0;
+    }
     wu[i] = carryFinal(wu[i], carry[i], biglit0);
     u[i] = U2(shl(make_Z61(wu[i].x), weight_shift0), shl(make_Z61(wu[i].y), weight_shift1));
     // Generate weight shifts and frac_bits for next pair
@@ -1341,7 +1405,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(GF61) out, CP(GF61) in, u32 posROE, P(i64) c
 
   fft_WIDTH2(lds, u, smallTrig, WMUL, lowMe);
   if (gr == H / WMUL) { waitLinesRead(ready); }
-  writeCarryFusedLine(u, out, line, lowMe);
+  writeCarryFusedLines(u, out, gr, me, line, lowMe);
 }
 
 
@@ -1353,7 +1417,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(GF61) out, CP(GF61) in, u32 posROE, P(i64) c
 
 // The "carryFused" is equivalent to the sequence: fftW, carryA, carryB, fftPremul.
 // It uses "stairway forwarding" (forwarding carry data from one workgroup to the next)
-KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carryShuttle, P(u32) ready, Trig smallTrig,
+KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, P(i64) carryShuttle, P(u32) ready, Trig smallTrig,
                               ConstBigTab CONST_THREAD_WEIGHTS, BigTab THREAD_WEIGHTS, P(uint) bufROE) {
   local T2 lds[LDS_BYTES(WMUL) / sizeof(T2)];
   local GF31 *lds31 = (local GF31 *) lds;
@@ -1386,15 +1450,12 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
 // which causes a terrible reduction in occupancy.
   u32 zerohack = ZEROHACK_W * (u32) get_group_id(0) / 131072;
 
-  // Every programmatic graph predecessor may still be writing.
-  // Wait before reading the first component, not just the last one.
-  dependentLaunchWait();
+  dependentLaunchWait();   // Previous kernel was fftMiddleOutGF31
 
-  readCarryFusedLine(in, u, line, lowMe);
+  readCarryFusedLines(in, u, gr, me, line, lowMe);
   fft_WIDTH1(lds + zerohack, u, smallTrig + zerohack, WMUL, lowMe);
 
-
-  readCarryFusedLine(in31, u31, line, lowMe);
+  readCarryFusedLines(in31, u31, gr, me, line, lowMe);
   fft_WIDTH1(lds31 + zerohack, u31, smallTrig31 + zerohack, WMUL, lowMe);
 
   Word2 wu[NW];
@@ -1429,25 +1490,24 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
 #define combo_counter   combo.b
 
   const u64 combo_step = make_u64(bigword_weight_shift_minus1, FRAC_BPW_HI);
-  const u64 combo_bigstep = (comboFracBits(G_W * H * 2 - 1) + make_u64((G_W * H * 2 - 1) * bigword_weight_shift_minus1, 0)) % (31ULL << 32);
-  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1, 0xFFFFFFFF);
+  const u64 combo_bigstep = (comboFracBits(G_W * H * 2 - 1) + make_u64((G_W * H * 2 - 1) * bigword_weight_shift_minus1, 0)) % ((u64) 31 << 32);
+  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1 + NTT_INV_SHIFT(31), 0xFFFFFFFF);
   weight_shift = weight_shift % 31;
-  u64 starting_combo_counter = combo_counter;     // Save starting counter before adding log2_NWORDS+1 for applying weights after carry propagation
-
-  // We also adjust shift amount for the fact that NTT returns results multiplied by 2*NWORDS.
-  const u32 log2_NWORDS = (WIDTH == 256 ? 8 : WIDTH == 512 ? 9 : WIDTH == 1024 ? 10 : WIDTH == 2048 ? 11 : 12) +
-                          LOG2_MIDDLE_NTT +
-                          (SMALL_HEIGHT == 256 ? 8 : SMALL_HEIGHT == 512 ? 9 : SMALL_HEIGHT == 1024 ? 10 : SMALL_HEIGHT == 2048 ? 11 : 12) + 1;
-  weight_shift = weight_shift + log2_NWORDS + 1;
-  if (weight_shift > 31) weight_shift -= 31;
+  // The first loop's shifts are k + NTT_INV_SHIFT, the second's k + NTT_FWD_SHIFT (see weight.cl)
 
   // Apply the inverse weights and carry propagate pairs to generate the output carries
 
   T invBase = optionalDouble(weights.x);
+  // With NTT_WEIGHT_TABLE the weight shifts and big-word flags come from the table (see weight.cl) and the counters go unused
+  NttWtTab nttWeights = (NttWtTab) (THREAD_WEIGHTS + (PFA ? WIDTH : G_W) + BIG_HEIGHT);   // after the FP weights
+  u32 ntwIdx = line * WIDTH + lowMe;
+  u32 ntwKept[NW];
   #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
   for (u32 i = 0; i < NW; ++i) {
+    u32 ntwE = 0;
+    if (NTT_WEIGHT_TABLE) { ntwE = ntwKept[i] = ntwLoad1(nttWeights, ntwIdx, i); }
 #if PFA
-    combo_counter = pfaComboI(lowMe, i, line, 31, bigword_weight_shift_minus1, log2_NWORDS + 1);
+    combo_counter = pfaComboI(lowMe, i, line, 31, bigword_weight_shift_minus1, NTT_INV_SHIFT(31));
 #endif
     // Generate the FP64 weights and second GF31 weight shift
     T invWeight1 = i == 0 ? invBase : optionalDouble(fancyMul(invBase, iweightStep(i)));
@@ -1463,6 +1523,10 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
     // Generate big-word/little-word flags
     bool biglit0 = frac_bits <= FRAC_BPW_HI;
     bool biglit1 = frac_bits >= -FRAC_BPW_HI;   // Same as frac_bits + FRAC_BPW_HI <= FRAC_BPW_HI;
+    if (NTT_WEIGHT_TABLE) {
+      weight_shift0 = ntwShr31(ntwE, 0); weight_shift1 = ntwShr31(ntwE, 1);
+      biglit0 = ntwE & NTW_BIG0; biglit1 = ntwE & NTW_BIG1;
+    }
 
     // Apply the inverse weights, optionally compute roundoff error, and convert to integer.  Also apply MUL3 here.
     // Then propagate carries through two words (the first carry does not have to be accurately calculated because it will
@@ -1476,7 +1540,11 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
     combo_counter += combo_bigstep;
     if (weight_shift > 31) weight_shift -= 31;
   }
-  combo_counter = starting_combo_counter;     // Restore starting counter for applying weights after carry propagation
+  // Restart the counter for the second loop.  Recomputed rather than saved before the first:  4:512:8:512 carryFused on an RTX 5080
+  // 121 us vs 129, and with NTT_WEIGHT_TABLE both loops start from the same counter, which the compiler then keeps live across the
+  // FFT with all of the first loop's shifts and flags (253 us)
+  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1 + NTT_FWD_SHIFT(31), 0xFFFFFFFF);
+  weight_shift = weight_shift % 31;
 
   // Write out our carries for the last line in this group. Only groups 0 to H/WMUL-1 need to write carries out.
   // Group H/WMUL is a duplicate of group 0 (producing the same results) so we don't care about that group writing out,
@@ -1487,16 +1555,15 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
 #else
   if (gr < H / WMUL && me >= (WMUL-1) * G_W) {
 #endif
-    csWaitSlotFree(ready, gr, lowMe);
-    for (i32 i = 0; i < NW; ++i) { CSSTORE(&carryShuttlePtr[CS_SLOT(gr) * WIDTH + CarryShuttleAccess(lowMe, i)], carry[i]); }
+    for (i32 i = 0; i < NW; ++i) { CSSTORE(&carryShuttlePtr[gr * WIDTH + CarryShuttleAccess(lowMe, i)], carry[i]); }
 
     // Tell next group that its carries are ready
     csReleaseFence();
 #if !OLD_FENCE
     sync();   // Make sure all lanes have completed the CSSTORE
     if (lowMe % READY_LANES == 0) {
-      u32 pos = CS_SLOT(gr) * READY_PER_LINE + lowMe / READY_LANES;
-      atomic_store((global atomic_uint *) &ready[pos], CS_FULL(gr));
+      u32 pos = gr * READY_PER_LINE + lowMe / READY_LANES;
+      atomic_store((global atomic_uint *) &ready[pos], 1);
     }
 #endif
   }
@@ -1508,9 +1575,9 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
   if (gr < H / WMUL) {
     bar(G_W);
 #if WMUL == 1
-    if (lowMe == 0) { atomic_store((global atomic_uint *) &ready[CS_SLOT(gr)], CS_FULL(gr)); }
+    if (lowMe == 0) { atomic_store((global atomic_uint *) &ready[gr], 1); }
 #else
-    if (me >= (WMUL-1) * G_W && lowMe == 0) { atomic_store((global atomic_uint *) &ready[CS_SLOT(gr)], CS_FULL(gr)); }
+    if (me >= (WMUL-1) * G_W && lowMe == 0) { atomic_store((global atomic_uint *) &ready[gr], 1); }
 #endif
   }
 #endif
@@ -1529,9 +1596,9 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
   setPriority(0);
 
 #if ROE
-  updateStats((local u32 *) lds, G_W * WMUL, H / WMUL, bufROE, posROE, roundMax);
+  updateStats((local u32 *) lds, G_W * WMUL, H / WMUL, bufROE, roundMax);
 #elif STATS & (1 << MUL3)
-  updateStats((local u32 *) lds, G_W * WMUL, H / WMUL, bufROE, posROE, carryMax);
+  updateStats((local u32 *) lds, G_W * WMUL, H / WMUL, bufROE, carryMax);
 #endif
 
   // Calculate inverse weights
@@ -1552,23 +1619,23 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
   // Wait until our carries are ready.  The barrier below must be reached by every work-item of the
   // workgroup, so the spin-wait and the barrier sit outside the "me < G_W" guard.
 #if OLD_FENCE
-  if (me == 0) { do { spin(); } while(CS_NOT_FULL(atomic_load_explicit((global atomic_uint *) &ready[CS_SLOT(gr - 1)], memory_order_relaxed, memory_scope_device), gr - 1)); }
+  if (me == 0) { do { spin(); } while(!atomic_load_explicit((global atomic_uint *) &ready[gr - 1], memory_order_relaxed, memory_scope_device)); }
   bar();
 #endif
   if (me < G_W) {
 #if OLD_FENCE
     csAcquireFence();
     // Clear carry ready flag for next iteration
-    if (!CS_RING && me == 0) ready[gr - 1] = 0;     // CS_RING: freed after the carries are loaded
+    if (me == 0) ready[gr - 1] = 0;
 #else
-    u32 pos = CS_SLOT(gr - 1) * READY_PER_LINE + me / READY_LANES;
+    u32 pos = (gr - 1) * READY_PER_LINE + me / READY_LANES;
     if (me % READY_LANES == 0) {
-      do { spin(); } while(CS_NOT_FULL(atomic_load_explicit((global atomic_uint *) &ready[pos], memory_order_relaxed, memory_scope_device), gr - 1));
+      do { spin(); } while(atomic_load_explicit((global atomic_uint *) &ready[pos], memory_order_relaxed, memory_scope_device) == 0);
     }
     sync();
     csAcquireFence();
     // Clear carry ready flag for next iteration
-    if (!CS_RING && me % READY_LANES == 0) ready[(gr - 1) * READY_PER_LINE + me / READY_LANES] = 0;     // CS_RING: freed after the carries are loaded
+    if (me % READY_LANES == 0) ready[(gr - 1) * READY_PER_LINE + me / READY_LANES] = 0;
 #endif
     setPriority(1);
   }
@@ -1587,13 +1654,13 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
     if (!rotatedCarries) {
       #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
       for (i32 i = 0; i < NW; ++i) {
-        carry[i] = CSLOAD(&carryShuttlePtr[CS_SLOT(gr - 1) * WIDTH + CarryShuttleAccess(me, i)]);
+        carry[i] = CSLOAD(&carryShuttlePtr[(gr - 1) * WIDTH + CarryShuttleAccess(me, i)]);
       }
     } else {
 
       #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
       for (i32 i = 0; i < NW; ++i) {
-        carry[i] = CSLOAD(&carryShuttlePtr[CS_SLOT(gr - 1) * WIDTH + CarryShuttleAccess((me + G_W - 1) % G_W, i) /* ((me!=0) + NW - 1 + i) % NW*/]);
+        carry[i] = CSLOAD(&carryShuttlePtr[(gr - 1) * WIDTH + CarryShuttleAccess((me + G_W - 1) % G_W, i) /* ((me!=0) + NW - 1 + i) % NW*/]);
       }
 
       if (me == 0) {
@@ -1603,13 +1670,15 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
       }
     }
   }
-  csFreeSlot(ready, gr, me, rotatedCarries);
 
   // Apply each 32 or 64 bit carry to the 2 words.  Apply weights.
+  if (NTT_WEIGHT_TABLE == 2) { OPAQUE(ntwIdx); }
   #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
   for (i32 i = 0; i < NW; ++i) {
+    u32 ntwE = 0;
+    if (NTT_WEIGHT_TABLE) { ntwE = ntwLoad2(nttWeights, ntwIdx, i, ntwKept[i]); }
 #if PFA
-    combo_counter = pfaComboI(lowMe, i, line, 31, bigword_weight_shift_minus1, 0);
+    combo_counter = pfaComboI(lowMe, i, line, 31, bigword_weight_shift_minus1, NTT_FWD_SHIFT(31));
 #endif
     // Generate the second weight shift
     u32 weight_shift0 = weight_shift;
@@ -1618,6 +1687,10 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
     u32 weight_shift1 = weight_shift;
     // Generate big-word/little-word flag, propagate final carry
     bool biglit0 = frac_bits <= FRAC_BPW_HI;
+    if (NTT_WEIGHT_TABLE) {
+      weight_shift0 = ntwShr31(ntwE, 0); weight_shift1 = ntwShr31(ntwE, 1);
+      biglit0 = ntwE & NTW_BIG0;
+    }
     wu[i] = carryFinal(wu[i], carry[i], biglit0);
     if (!FUSE_WEIGHT_BUTTERFLY || i < NW/2) u[i] = U2(u[i].x * wu[i].x, u[i].y * wu[i].y);    // else applied in the first butterfly below
     u31[i] = U2(shl(make_Z31(wu[i].x), weight_shift0), shl(make_Z31(wu[i].y), weight_shift1));
@@ -1638,12 +1711,12 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
 
   fft_WIDTH2(lds, u, smallTrig, WMUL, lowMe);
   if (gr == H / WMUL) { waitLinesRead(ready); }
-  writeCarryFusedLine(u, out, line, lowMe);
+  writeCarryFusedLines(u, out, gr, me, line, lowMe);
 
   dependentLaunch();   // Next kernel will be fftMiddleInFP32
 
   fft_WIDTH2(lds31, u31, smallTrig31, WMUL, lowMe);
-  writeCarryFusedLine(u31, out31, line, lowMe);
+  writeCarryFusedLines(u31, out31, gr, me, line, lowMe);
 }
 
 
@@ -1655,7 +1728,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
 
 // The "carryFused" is equivalent to the sequence: fftW, carryA, carryB, fftPremul.
 // It uses "stairway forwarding" (forwarding carry data from one workgroup to the next)
-KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carryShuttle, P(u32) ready, Trig smallTrig,
+KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, P(i64) carryShuttle, P(u32) ready, Trig smallTrig,
                               ConstBigTabFP32 CONST_THREAD_WEIGHTS, BigTabFP32 THREAD_WEIGHTS, P(uint) bufROE) {
   local F2 ldsF2[LDS_BYTES(WMUL) / sizeof(F2)];
   local GF31 *lds31 = (local GF31 *) ldsF2;
@@ -1691,15 +1764,12 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
 // which causes a terrible reduction in occupancy.
   u32 zerohack = ZEROHACK_W * (u32) get_group_id(0) / 131072;
 
-  // Every programmatic graph predecessor may still be writing.
-  // Wait before reading the first component, not just the last one.
-  dependentLaunchWait();
+  dependentLaunchWait();   // Previous kernel was fftMiddleOutGF31
 
-  readCarryFusedLine(inF2, uF2, line, lowMe);
+  readCarryFusedLines(inF2, uF2, gr, me, line, lowMe);
   fft_WIDTH1(ldsF2 + zerohack, uF2, smallTrigF2 + zerohack, WMUL, lowMe);
 
-
-  readCarryFusedLine(in31, u31, line, lowMe);
+  readCarryFusedLines(in31, u31, gr, me, line, lowMe);
   fft_WIDTH1(lds31 + zerohack, u31, smallTrig31 + zerohack, WMUL, lowMe);
 
   Word2 wu[NW];
@@ -1745,31 +1815,33 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
 #define combo_counter   combo.b
 
   const u64 combo_step = make_u64(bigword_weight_shift_minus1, FRAC_BPW_HI);
-  const u64 combo_bigstep = (comboFracBits(G_W * H * 2 - 1) + make_u64((G_W * H * 2 - 1) * bigword_weight_shift_minus1, 0)) % (31ULL << 32);
-  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1, 0xFFFFFFFF);
+  const u64 combo_bigstep = (comboFracBits(G_W * H * 2 - 1) + make_u64((G_W * H * 2 - 1) * bigword_weight_shift_minus1, 0)) % ((u64) 31 << 32);
+  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1 + NTT_INV_SHIFT(31), 0xFFFFFFFF);
   weight_shift = weight_shift % 31;
-  u64 starting_combo_counter = combo_counter;     // Save starting counter before adding log2_NWORDS+1 for applying weights after carry propagation
-
-  // We also adjust shift amount for the fact that NTT returns results multiplied by 2*NWORDS.
-  const u32 log2_NWORDS = (WIDTH == 256 ? 8 : WIDTH == 512 ? 9 : WIDTH == 1024 ? 10 : WIDTH == 2048 ? 11 : 12) +
-                          LOG2_MIDDLE_NTT +
-                          (SMALL_HEIGHT == 256 ? 8 : SMALL_HEIGHT == 512 ? 9 : SMALL_HEIGHT == 1024 ? 10 : SMALL_HEIGHT == 2048 ? 11 : 12) + 1;
-  weight_shift = weight_shift + log2_NWORDS + 1;
-  if (weight_shift > 31) weight_shift -= 31;
+  // The first loop's shifts are k + NTT_INV_SHIFT, the second's k + NTT_FWD_SHIFT (see weight.cl)
 
   // Apply the inverse weights and carry propagate pairs to generate the output carries
 
   F invBase = weights.x, invBase2 = invBase + invBase;     // Pre-doubled: fancyMul(2a, b) is exactly 2 * fancyMul(a, b)
+  // With NTT_WEIGHT_TABLE the weight shifts and big-word flags come from the table (see weight.cl) and the counters go unused
+  NttWtTab nttWeights = (NttWtTab) (THREAD_WEIGHTS + (PFA ? WIDTH : G_W) + BIG_HEIGHT);   // after the FP weights
+  u32 ntwIdx = line * WIDTH + lowMe;
+  u32 ntwKept[NW];
   #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
   for (u32 i = 0; i < NW; ++i) {
+    u32 ntwE = 0;
+    if (NTT_WEIGHT_TABLE) { ntwE = ntwKept[i] = ntwLoad1(nttWeights, ntwIdx, i); }
 #if PFA
-    combo_counter = pfaComboI(lowMe, i, line, 31, bigword_weight_shift_minus1, log2_NWORDS + 1);
+    combo_counter = pfaComboI(lowMe, i, line, 31, bigword_weight_shift_minus1, NTT_INV_SHIFT(31));
 #endif
     // Generate the FP32 weights and second GF31 weight shift
-    F invWeight1 = i == 0 ? invBase : fancyMul(frac_bits > base_frac_bits ? invBase2 : invBase, iweightStep(i));
-    F invWeight2 = optionalDouble(fancyMul(invWeight1, IWEIGHT_STEP), frac_bits + FRAC_BPW_HI > FRAC_BPW_HI);
+    bool wrap = NTT_WEIGHT_TABLE ? (ntwE & NTW_WRAP) != 0 : frac_bits > base_frac_bits;
+    bool wrap1 = NTT_WEIGHT_TABLE ? (ntwE & NTW_WRAP1) != 0 : frac_bits + FRAC_BPW_HI > FRAC_BPW_HI;
+    F invWeight1 = i == 0 ? invBase : fancyMul(wrap ? invBase2 : invBase, iweightStep(i));
+    F invWeight2 = optionalDouble(fancyMul(invWeight1, IWEIGHT_STEP), wrap1);
 #if PFA
-    { F2 pw0, pw1; pfaWeightsI(lowMe, i, line, THREAD_WEIGHTS, &pw0, &pw1); invWeight1 = pw0.x; invWeight2 = pw1.x; }
+    { F2 pw0, pw1; if (NTT_WEIGHT_TABLE) { pfaWeightsIW(lowMe, i, line, THREAD_WEIGHTS, wrap, wrap1, &pw0, &pw1); }
+      else { pfaWeightsI(lowMe, i, line, THREAD_WEIGHTS, &pw0, &pw1); } invWeight1 = pw0.x; invWeight2 = pw1.x; }
 #endif
     u32 weight_shift0 = weight_shift;
     combo_counter += combo_step;
@@ -1779,6 +1851,10 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
     // Generate big-word/little-word flags
     bool biglit0 = frac_bits <= FRAC_BPW_HI;
     bool biglit1 = frac_bits >= -FRAC_BPW_HI;   // Same as frac_bits + FRAC_BPW_HI <= FRAC_BPW_HI;
+    if (NTT_WEIGHT_TABLE) {
+      weight_shift0 = ntwShr31(ntwE, 0); weight_shift1 = ntwShr31(ntwE, 1);
+      biglit0 = ntwE & NTW_BIG0; biglit1 = ntwE & NTW_BIG1;
+    }
 
     // Apply the inverse weights, optionally compute roundoff error, and convert to integer.  Also apply MUL3 here.
     // Then propagate carries through two words (the first carry does not have to be accurately calculated because it will
@@ -1792,7 +1868,11 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
     combo_counter += combo_bigstep;
     if (weight_shift > 31) weight_shift -= 31;
   }
-  combo_counter = starting_combo_counter;     // Restore starting counter for applying weights after carry propagation
+  // Restart the counter for the second loop.  Recomputed rather than saved before the first:  4:512:8:512 carryFused on an RTX 5080
+  // 121 us vs 129, and with NTT_WEIGHT_TABLE both loops start from the same counter, which the compiler then keeps live across the
+  // FFT with all of the first loop's shifts and flags (253 us)
+  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1 + NTT_FWD_SHIFT(31), 0xFFFFFFFF);
+  weight_shift = weight_shift % 31;
 
   // Write out our carries for the last line in this group. Only groups 0 to H/WMUL-1 need to write carries out.
   // Group H/WMUL is a duplicate of group 0 (producing the same results) so we don't care about that group writing out,
@@ -1803,16 +1883,15 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
 #else
   if (gr < H / WMUL && me >= (WMUL-1) * G_W) {
 #endif
-    csWaitSlotFree(ready, gr, lowMe);
-    for (i32 i = 0; i < NW; ++i) { CSSTORE(&carryShuttlePtr[CS_SLOT(gr) * WIDTH + CarryShuttleAccess(lowMe, i)], carry[i]); }
+    for (i32 i = 0; i < NW; ++i) { CSSTORE(&carryShuttlePtr[gr * WIDTH + CarryShuttleAccess(lowMe, i)], carry[i]); }
 
     // Tell next group that its carries are ready
     csReleaseFence();
 #if !OLD_FENCE
     sync();   // Make sure all lanes have completed the CSSTORE
     if (lowMe % READY_LANES == 0) {
-      u32 pos = CS_SLOT(gr) * READY_PER_LINE + lowMe / READY_LANES;
-      atomic_store((global atomic_uint *) &ready[pos], CS_FULL(gr));
+      u32 pos = gr * READY_PER_LINE + lowMe / READY_LANES;
+      atomic_store((global atomic_uint *) &ready[pos], 1);
     }
 #endif
   }
@@ -1824,9 +1903,9 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
   if (gr < H / WMUL) {
     bar(G_W);
 #if WMUL == 1
-    if (lowMe == 0) { atomic_store((global atomic_uint *) &ready[CS_SLOT(gr)], CS_FULL(gr)); }
+    if (lowMe == 0) { atomic_store((global atomic_uint *) &ready[gr], 1); }
 #else
-    if (me >= (WMUL-1) * G_W && lowMe == 0) { atomic_store((global atomic_uint *) &ready[CS_SLOT(gr)], CS_FULL(gr)); }
+    if (me >= (WMUL-1) * G_W && lowMe == 0) { atomic_store((global atomic_uint *) &ready[gr], 1); }
 #endif
   }
 #endif
@@ -1845,9 +1924,9 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
   setPriority(0);
 
 #if ROE
-  updateStats((local u32 *) ldsF2, G_W * WMUL, H / WMUL, bufROE, posROE, roundMax);
+  updateStats((local u32 *) ldsF2, G_W * WMUL, H / WMUL, bufROE, roundMax);
 #elif STATS & (1 << MUL3)
-  updateStats((local u32 *) ldsF2, G_W * WMUL, H / WMUL, bufROE, posROE, carryMax);
+  updateStats((local u32 *) ldsF2, G_W * WMUL, H / WMUL, bufROE, carryMax);
 #endif
 
   // Shuffle carries up
@@ -1856,23 +1935,23 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
   // Wait until our carries are ready.  The barrier below must be reached by every work-item of the
   // workgroup, so the spin-wait and the barrier sit outside the "me < G_W" guard.
 #if OLD_FENCE
-  if (me == 0) { do { spin(); } while(CS_NOT_FULL(atomic_load_explicit((global atomic_uint *) &ready[CS_SLOT(gr - 1)], memory_order_relaxed, memory_scope_device), gr - 1)); }
+  if (me == 0) { do { spin(); } while(!atomic_load_explicit((global atomic_uint *) &ready[gr - 1], memory_order_relaxed, memory_scope_device)); }
   bar();
 #endif
   if (me < G_W) {
 #if OLD_FENCE
     csAcquireFence();
     // Clear carry ready flag for next iteration
-    if (!CS_RING && me == 0) ready[gr - 1] = 0;     // CS_RING: freed after the carries are loaded
+    if (me == 0) ready[gr - 1] = 0;
 #else
-    u32 pos = CS_SLOT(gr - 1) * READY_PER_LINE + me / READY_LANES;
+    u32 pos = (gr - 1) * READY_PER_LINE + me / READY_LANES;
     if (me % READY_LANES == 0) {
-      do { spin(); } while(CS_NOT_FULL(atomic_load_explicit((global atomic_uint *) &ready[pos], memory_order_relaxed, memory_scope_device), gr - 1));
+      do { spin(); } while(atomic_load_explicit((global atomic_uint *) &ready[pos], memory_order_relaxed, memory_scope_device) == 0);
     }
     sync();
     csAcquireFence();
     // Clear carry ready flag for next iteration
-    if (!CS_RING && me % READY_LANES == 0) ready[(gr - 1) * READY_PER_LINE + me / READY_LANES] = 0;     // CS_RING: freed after the carries are loaded
+    if (me % READY_LANES == 0) ready[(gr - 1) * READY_PER_LINE + me / READY_LANES] = 0;
 #endif
     setPriority(1);
   }
@@ -1891,13 +1970,13 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
     if (!rotatedCarries) {
       #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
       for (i32 i = 0; i < NW; ++i) {
-        carry[i] = CSLOAD(&carryShuttlePtr[CS_SLOT(gr - 1) * WIDTH + CarryShuttleAccess(me, i)]);
+        carry[i] = CSLOAD(&carryShuttlePtr[(gr - 1) * WIDTH + CarryShuttleAccess(me, i)]);
       }
     } else {
 
       #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
       for (i32 i = 0; i < NW; ++i) {
-        carry[i] = CSLOAD(&carryShuttlePtr[CS_SLOT(gr - 1) * WIDTH + CarryShuttleAccess((me + G_W - 1) % G_W, i) /* ((me!=0) + NW - 1 + i) % NW*/]);
+        carry[i] = CSLOAD(&carryShuttlePtr[(gr - 1) * WIDTH + CarryShuttleAccess((me + G_W - 1) % G_W, i) /* ((me!=0) + NW - 1 + i) % NW*/]);
       }
 
       if (me == 0) {
@@ -1907,19 +1986,24 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
       }
     }
   }
-  csFreeSlot(ready, gr, me, rotatedCarries);
 
   // Apply each 32 or 64 bit carry to the 2 words.  Apply weights.
   F base = weights.y, baseHalf = base * 0.5f;              // Pre-halved: fancyMul(a/2, b) is exactly fancyMul(a, b) / 2
+  if (NTT_WEIGHT_TABLE == 2) { OPAQUE(ntwIdx); }
   #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
   for (i32 i = 0; i < NW; ++i) {
+    u32 ntwE = 0;
+    if (NTT_WEIGHT_TABLE) { ntwE = ntwLoad2(nttWeights, ntwIdx, i, ntwKept[i]); }
 #if PFA
-    combo_counter = pfaComboI(lowMe, i, line, 31, bigword_weight_shift_minus1, 0);
+    combo_counter = pfaComboI(lowMe, i, line, 31, bigword_weight_shift_minus1, NTT_FWD_SHIFT(31));
 #endif
-    F weight1 = i == 0 ? base : fancyMul(frac_bits > base_frac_bits ? baseHalf : base, fweightStep(i));
-    F weight2 = optionalHalve(fancyMul(weight1, WEIGHT_STEP), frac_bits + FRAC_BPW_HI > FRAC_BPW_HI);
+    bool wrap = NTT_WEIGHT_TABLE ? (ntwE & NTW_WRAP) != 0 : frac_bits > base_frac_bits;
+    bool wrap1 = NTT_WEIGHT_TABLE ? (ntwE & NTW_WRAP1) != 0 : frac_bits + FRAC_BPW_HI > FRAC_BPW_HI;
+    F weight1 = i == 0 ? base : fancyMul(wrap ? baseHalf : base, fweightStep(i));
+    F weight2 = optionalHalve(fancyMul(weight1, WEIGHT_STEP), wrap1);
 #if PFA
-    { F2 pw0, pw1; pfaWeightsI(lowMe, i, line, THREAD_WEIGHTS, &pw0, &pw1); weight1 = pw0.y; weight2 = pw1.y; }
+    { F2 pw0, pw1; if (NTT_WEIGHT_TABLE) { pfaWeightsIW(lowMe, i, line, THREAD_WEIGHTS, wrap, wrap1, &pw0, &pw1); }
+      else { pfaWeightsI(lowMe, i, line, THREAD_WEIGHTS, &pw0, &pw1); } weight1 = pw0.y; weight2 = pw1.y; }
 #endif
     // Generate the second weight shift
     u32 weight_shift0 = weight_shift;
@@ -1928,6 +2012,10 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
     u32 weight_shift1 = weight_shift;
     // Generate big-word/little-word flag, propagate final carry
     bool biglit0 = frac_bits <= FRAC_BPW_HI;
+    if (NTT_WEIGHT_TABLE) {
+      weight_shift0 = ntwShr31(ntwE, 0); weight_shift1 = ntwShr31(ntwE, 1);
+      biglit0 = ntwE & NTW_BIG0;
+    }
     wu[i] = carryFinal(wu[i], carry[i], biglit0);
     // With FUSE_WEIGHT_BUTTERFLY the "high" half's weights are parked here and applied by FMA in the first butterfly below
     if (!FUSE_WEIGHT_BUTTERFLY || i < NW/2) uF2[i] = U2(weight1 * wu[i].x, weight2 * wu[i].y); else uF2[i] = U2(weight1, weight2);
@@ -1949,12 +2037,12 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
 
   fft_WIDTH2(ldsF2, uF2, smallTrigF2, WMUL, lowMe);
   if (gr == H / WMUL) { waitLinesRead(ready); }
-  writeCarryFusedLine(uF2, outF2, line, lowMe);
+  writeCarryFusedLines(uF2, outF2, gr, me, line, lowMe);
 
   dependentLaunch();   // Next kernel will be fftMiddleInFP32
 
   fft_WIDTH2(lds31, u31, smallTrig31, WMUL, lowMe);
-  writeCarryFusedLine(u31, out31, line, lowMe);
+  writeCarryFusedLines(u31, out31, gr, me, line, lowMe);
 }
 
 
@@ -1966,7 +2054,11 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
 
 // The "carryFused" is equivalent to the sequence: fftW, carryA, carryB, fftPremul.
 // It uses "stairway forwarding" (forwarding carry data from one workgroup to the next)
-KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carryShuttle, P(u32) ready, Trig smallTrig,
+#if WAVEFRONT_R2
+KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, P(i64) carryShuttle, P(u32) ready, Trig smallTrig,
+#else
+KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, P(i64) carryShuttle, P(u32) ready, Trig smallTrig,
+#endif
                               ConstBigTabFP32 CONST_THREAD_WEIGHTS, BigTabFP32 THREAD_WEIGHTS, P(uint) bufROE) {
   local GF61 lds61[LDS_BYTES(WMUL) / sizeof(GF61)];
   local F2 *ldsF2 = (local F2 *) lds61;
@@ -1987,9 +2079,11 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
   u32 line = gr * WMUL + me / G_W;
 #endif
   if (line >= H) line -= H;
+#if WAVEFRONT_R2
 #if PFA_CARRY_SEED
   const F2 encodedSeed = THREAD_WEIGHTS[WIDTH + BIG_HEIGHT + line * G_W + lowMe];
   const uint2 seed = U2(as_uint(encodedSeed.x), as_uint(encodedSeed.y));
+#endif
 #endif
 
   CP(F2) inF2 = (CP(F2)) in;
@@ -2006,6 +2100,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
 // which causes a terrible reduction in occupancy.
   u32 zerohack = ZEROHACK_W * (u32) get_group_id(0) / 131072;
 
+#if WAVEFRONT_R2
   // Every programmatic graph predecessor may still be writing.
   // Wait before reading the first component, not just the last one.
   dependentLaunchWait();
@@ -2029,6 +2124,15 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
   readCarryFusedLine(inF2, uF2, line, lowMe);
   fft_WIDTH1(ldsF2 + zerohack, uF2, smallTrigF2 + zerohack, WMUL, lowMe);
   readCarryFusedLine(in61, u61, line, lowMe);
+  fft_WIDTH1(lds61 + zerohack, u61, smallTrig61 + zerohack, WMUL, lowMe);
+#endif
+#else
+  dependentLaunchWait();   // Previous kernel was fftMiddleOutGF61
+
+  readCarryFusedLines(inF2, uF2, gr, me, line, lowMe);
+  fft_WIDTH1(ldsF2 + zerohack, uF2, smallTrigF2 + zerohack, WMUL, lowMe);
+
+  readCarryFusedLines(in61, u61, gr, me, line, lowMe);
   fft_WIDTH1(lds61 + zerohack, u61, smallTrig61 + zerohack, WMUL, lowMe);
 #endif
 
@@ -2065,7 +2169,12 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
   // Let s be the shift amount for word 1.  The shift amount for word x is ceil(x * (s - 1) + num_big_words_less_than_x) % 61.
   const u32 log2_root_two = LOG2_ROOT_TWO61;
   const u32 bigword_weight_shift = (NWORDS - EXP % NWORDS) * log2_root_two % 61;
+#if WAVEFRONT_R2
   const u32 bigword_weight_shift_minus1 = (bigword_weight_shift + 60) % 61;
+#else
+  u32 bigword_weight_shift_minus1 = (bigword_weight_shift + 60) % 61;
+  HIDE_ZERO(bigword_weight_shift_minus1);
+#endif
 
   // Derive the big vs. little flags from the fractional number of bits in each word.
   // Create a 64-bit counter that tracks both weight shifts and frac_bits (adding 0xFFFFFFFF to effect the ceil operation required for weight shift).
@@ -2075,6 +2184,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
 #define combo_counter   combo.b
 
   const u64 combo_step = make_u64(bigword_weight_shift_minus1, FRAC_BPW_HI);
+#if WAVEFRONT_R2
   const u64 combo_bigstep = (comboFracBits(G_W * H * 2 - 1) + make_u64((G_W * H * 2 - 1) * bigword_weight_shift_minus1, 0)) % (61ULL << 32);
   combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1, 0xFFFFFFFF);
   weight_shift = weight_shift % 61;
@@ -2086,10 +2196,17 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
                           (SMALL_HEIGHT == 256 ? 8 : SMALL_HEIGHT == 512 ? 9 : SMALL_HEIGHT == 1024 ? 10 : SMALL_HEIGHT == 2048 ? 11 : 12) + 1;
   weight_shift = weight_shift + log2_NWORDS + 1;
   if (weight_shift > 61) weight_shift -= 61;
+#else
+  const u64 combo_bigstep = (comboFracBits(G_W * H * 2 - 1) + make_u64((G_W * H * 2 - 1) * bigword_weight_shift_minus1, 0)) % ((u64) 61 << 32);
+  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1 + NTT_INV_SHIFT(61), 0xFFFFFFFF);
+  weight_shift = weight_shift % 61;
+  // The first loop's shifts are k + NTT_INV_SHIFT, the second's k + NTT_FWD_SHIFT (see weight.cl)
+#endif
 
   // Apply the inverse weights and carry propagate pairs to generate the output carries
 
   F invBase = weights.x, invBase2 = invBase + invBase;     // Pre-doubled: fancyMul(2a, b) is exactly 2 * fancyMul(a, b)
+#if WAVEFRONT_R2
 #if HYBRID_WEIGHT_TABLE
   HybridWtTab hpwTable = (HybridWtTab)(THREAD_WEIGHTS + WIDTH + BIG_HEIGHT);
   u32 hpwIdx = line * WIDTH + lowMe;
@@ -2135,6 +2252,42 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
     bool biglit1 = frac_bits >= -FRAC_BPW_HI;   // Same as frac_bits + FRAC_BPW_HI <= FRAC_BPW_HI;
 
 #endif
+#else
+  // With NTT_WEIGHT_TABLE the weight shifts and big-word flags come from the table (see weight.cl) and the counters go unused
+  NttWtTab nttWeights = (NttWtTab) (THREAD_WEIGHTS + (PFA ? WIDTH : G_W) + BIG_HEIGHT);   // after the FP weights
+  u32 ntwIdx = line * WIDTH + lowMe;
+  u32 ntwKept[NW];
+  #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
+  for (u32 i = 0; i < NW; ++i) {
+    u32 ntwE = 0;
+    if (NTT_WEIGHT_TABLE) { ntwE = ntwKept[i] = ntwLoad1(nttWeights, ntwIdx, i); }
+#if PFA
+    combo_counter = pfaComboI(lowMe, i, line, 61, bigword_weight_shift_minus1, NTT_INV_SHIFT(61));
+#endif
+    // Generate the FP32 weights and second GF61 weight shift
+    bool wrap = NTT_WEIGHT_TABLE ? (ntwE & NTW_WRAP) != 0 : frac_bits > base_frac_bits;
+    bool wrap1 = NTT_WEIGHT_TABLE ? (ntwE & NTW_WRAP1) != 0 : frac_bits + FRAC_BPW_HI > FRAC_BPW_HI;
+    F invWeight1 = i == 0 ? invBase : fancyMul(wrap ? invBase2 : invBase, iweightStep(i));
+    F invWeight2 = optionalDouble(fancyMul(invWeight1, IWEIGHT_STEP), wrap1);
+#if PFA
+    { F2 pw0, pw1; if (NTT_WEIGHT_TABLE) { pfaWeightsIW(lowMe, i, line, THREAD_WEIGHTS, wrap, wrap1, &pw0, &pw1); }
+      else { pfaWeightsI(lowMe, i, line, THREAD_WEIGHTS, &pw0, &pw1); } invWeight1 = pw0.x; invWeight2 = pw1.x; }
+#endif
+
+    u32 weight_shift0 = weight_shift;
+    combo_counter += combo_step;
+    if (weight_shift > 61) weight_shift -= 61;
+    u32 weight_shift1 = weight_shift;
+
+    // Generate big-word/little-word flags
+    bool biglit0 = frac_bits <= FRAC_BPW_HI;
+    bool biglit1 = frac_bits >= -FRAC_BPW_HI;   // Same as frac_bits + FRAC_BPW_HI <= FRAC_BPW_HI;
+    if (NTT_WEIGHT_TABLE) {
+      weight_shift0 = ntwShr61(ntwE, 0); weight_shift1 = ntwShr61(ntwE, 1);
+      biglit0 = ntwE & NTW_BIG0; biglit1 = ntwE & NTW_BIG1;
+    }
+
+#endif
     // Apply the inverse weights, optionally compute roundoff error, and convert to integer.  Also apply MUL3 here.
     // Then propagate carries through two words (the first carry does not have to be accurately calculated because it will
     // be accurately calculated by carryFinal later on).  The second carry must be accurate for output to the carry shuttle.
@@ -2147,7 +2300,15 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
     combo_counter += combo_bigstep;
     if (weight_shift > 61) weight_shift -= 61;
   }
+#if WAVEFRONT_R2
   combo_counter = starting_combo_counter;     // Restore starting counter for applying weights after carry propagation
+#else
+  // Restart the counter for the second loop.  Recomputed rather than saved before the first:  4:512:8:512 carryFused on an RTX 5080
+  // 121 us vs 129, and with NTT_WEIGHT_TABLE both loops start from the same counter, which the compiler then keeps live across the
+  // FFT with all of the first loop's shifts and flags (253 us)
+  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1 + NTT_FWD_SHIFT(61), 0xFFFFFFFF);
+  weight_shift = weight_shift % 61;
+#endif
 
   // Write out our carries for the last line in this group. Only groups 0 to H/WMUL-1 need to write carries out.
   // Group H/WMUL is a duplicate of group 0 (producing the same results) so we don't care about that group writing out,
@@ -2158,16 +2319,25 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
 #else
   if (gr < H / WMUL && me >= (WMUL-1) * G_W) {
 #endif
+#if WAVEFRONT_R2
     csWaitSlotFree(ready, gr, lowMe);
     for (i32 i = 0; i < NW; ++i) { CSSTORE(&carryShuttlePtr[CS_SLOT(gr) * WIDTH + CarryShuttleAccess(lowMe, i)], carry[i]); }
+#else
+    for (i32 i = 0; i < NW; ++i) { CSSTORE(&carryShuttlePtr[gr * WIDTH + CarryShuttleAccess(lowMe, i)], carry[i]); }
+#endif
 
     // Tell next group that its carries are ready
     csReleaseFence();
 #if !OLD_FENCE
     sync();   // Make sure all lanes have completed the CSSTORE
     if (lowMe % READY_LANES == 0) {
+#if WAVEFRONT_R2
       u32 pos = CS_SLOT(gr) * READY_PER_LINE + lowMe / READY_LANES;
       atomic_store((global atomic_uint *) &ready[pos], CS_FULL(gr));
+#else
+      u32 pos = gr * READY_PER_LINE + lowMe / READY_LANES;
+      atomic_store((global atomic_uint *) &ready[pos], 1);
+#endif
     }
 #endif
   }
@@ -2179,9 +2349,17 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
   if (gr < H / WMUL) {
     bar(G_W);
 #if WMUL == 1
+#if WAVEFRONT_R2
     if (lowMe == 0) { atomic_store((global atomic_uint *) &ready[CS_SLOT(gr)], CS_FULL(gr)); }
 #else
+    if (lowMe == 0) { atomic_store((global atomic_uint *) &ready[gr], 1); }
+#endif
+#else
+#if WAVEFRONT_R2
     if (me >= (WMUL-1) * G_W && lowMe == 0) { atomic_store((global atomic_uint *) &ready[CS_SLOT(gr)], CS_FULL(gr)); }
+#else
+    if (me >= (WMUL-1) * G_W && lowMe == 0) { atomic_store((global atomic_uint *) &ready[gr], 1); }
+#endif
 #endif
   }
 #endif
@@ -2200,9 +2378,9 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
   setPriority(0);
 
 #if ROE
-  updateStats((local u32 *) lds61, G_W * WMUL, H / WMUL, bufROE, posROE, roundMax);
+  updateStats((local u32 *) lds61, G_W * WMUL, H / WMUL, bufROE, roundMax);
 #elif STATS & (1 << MUL3)
-  updateStats((local u32 *) lds61, G_W * WMUL, H / WMUL, bufROE, posROE, carryMax);
+  updateStats((local u32 *) lds61, G_W * WMUL, H / WMUL, bufROE, carryMax);
 #endif
 
   // Shuffle carries up
@@ -2211,23 +2389,41 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
   // Wait until our carries are ready.  The barrier below must be reached by every work-item of the
   // workgroup, so the spin-wait and the barrier sit outside the "me < G_W" guard.
 #if OLD_FENCE
+#if WAVEFRONT_R2
   if (me == 0) { do { spin(); } while(CS_NOT_FULL(atomic_load_explicit((global atomic_uint *) &ready[CS_SLOT(gr - 1)], memory_order_relaxed, memory_scope_device), gr - 1)); }
+#else
+  if (me == 0) { do { spin(); } while(!atomic_load_explicit((global atomic_uint *) &ready[gr - 1], memory_order_relaxed, memory_scope_device)); }
+#endif
   bar();
 #endif
   if (me < G_W) {
 #if OLD_FENCE
     csAcquireFence();
     // Clear carry ready flag for next iteration
+#if WAVEFRONT_R2
     if (!CS_RING && me == 0) ready[gr - 1] = 0;     // CS_RING: freed after the carries are loaded
 #else
+    if (me == 0) ready[gr - 1] = 0;
+#endif
+#else
+#if WAVEFRONT_R2
     u32 pos = CS_SLOT(gr - 1) * READY_PER_LINE + me / READY_LANES;
     if (me % READY_LANES == 0) {
       do { spin(); } while(CS_NOT_FULL(atomic_load_explicit((global atomic_uint *) &ready[pos], memory_order_relaxed, memory_scope_device), gr - 1));
+#else
+    u32 pos = (gr - 1) * READY_PER_LINE + me / READY_LANES;
+    if (me % READY_LANES == 0) {
+      do { spin(); } while(atomic_load_explicit((global atomic_uint *) &ready[pos], memory_order_relaxed, memory_scope_device) == 0);
+#endif
     }
     sync();
     csAcquireFence();
     // Clear carry ready flag for next iteration
+#if WAVEFRONT_R2
     if (!CS_RING && me % READY_LANES == 0) ready[(gr - 1) * READY_PER_LINE + me / READY_LANES] = 0;     // CS_RING: freed after the carries are loaded
+#else
+    if (me % READY_LANES == 0) ready[(gr - 1) * READY_PER_LINE + me / READY_LANES] = 0;
+#endif
 #endif
     setPriority(1);
   }
@@ -2246,13 +2442,21 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
     if (!rotatedCarries) {
       #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
       for (i32 i = 0; i < NW; ++i) {
+#if WAVEFRONT_R2
         carry[i] = CSLOAD(&carryShuttlePtr[CS_SLOT(gr - 1) * WIDTH + CarryShuttleAccess(me, i)]);
+#else
+        carry[i] = CSLOAD(&carryShuttlePtr[(gr - 1) * WIDTH + CarryShuttleAccess(me, i)]);
+#endif
       }
     } else {
 
       #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
       for (i32 i = 0; i < NW; ++i) {
+#if WAVEFRONT_R2
         carry[i] = CSLOAD(&carryShuttlePtr[CS_SLOT(gr - 1) * WIDTH + CarryShuttleAccess((me + G_W - 1) % G_W, i) /* ((me!=0) + NW - 1 + i) % NW*/]);
+#else
+        carry[i] = CSLOAD(&carryShuttlePtr[(gr - 1) * WIDTH + CarryShuttleAccess((me + G_W - 1) % G_W, i) /* ((me!=0) + NW - 1 + i) % NW*/]);
+#endif
       }
 
       if (me == 0) {
@@ -2262,6 +2466,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
       }
     }
   }
+#if WAVEFRONT_R2
   csFreeSlot(ready, gr, me, rotatedCarries);
 
   // Apply each 32 or 64 bit carry to the 2 words.  Apply weights.
@@ -2306,6 +2511,39 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
     // Generate big-word/little-word flag, propagate final carry
     bool biglit0 = frac_bits <= FRAC_BPW_HI;
 #endif
+#else
+
+  // Apply each 32 or 64 bit carry to the 2 words.  Apply weights.
+  F base = weights.y, baseHalf = base * 0.5f;              // Pre-halved: fancyMul(a/2, b) is exactly fancyMul(a, b) / 2
+  if (NTT_WEIGHT_TABLE == 2) { OPAQUE(ntwIdx); }
+  #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
+  for (i32 i = 0; i < NW; ++i) {
+    u32 ntwE = 0;
+    if (NTT_WEIGHT_TABLE) { ntwE = ntwLoad2(nttWeights, ntwIdx, i, ntwKept[i]); }
+#if PFA
+    combo_counter = pfaComboI(lowMe, i, line, 61, bigword_weight_shift_minus1, NTT_FWD_SHIFT(61));
+#endif
+    // Calculate inverse weights
+    bool wrap = NTT_WEIGHT_TABLE ? (ntwE & NTW_WRAP) != 0 : frac_bits > base_frac_bits;
+    bool wrap1 = NTT_WEIGHT_TABLE ? (ntwE & NTW_WRAP1) != 0 : frac_bits + FRAC_BPW_HI > FRAC_BPW_HI;
+    F weight1 = i == 0 ? base : fancyMul(wrap ? baseHalf : base, fweightStep(i));
+    F weight2 = optionalHalve(fancyMul(weight1, WEIGHT_STEP), wrap1);
+#if PFA
+    { F2 pw0, pw1; if (NTT_WEIGHT_TABLE) { pfaWeightsIW(lowMe, i, line, THREAD_WEIGHTS, wrap, wrap1, &pw0, &pw1); }
+      else { pfaWeightsI(lowMe, i, line, THREAD_WEIGHTS, &pw0, &pw1); } weight1 = pw0.y; weight2 = pw1.y; }
+#endif
+    // Generate the second weight shift
+    u32 weight_shift0 = weight_shift;
+    combo_counter += combo_step;
+    if (weight_shift > 61) weight_shift -= 61;
+    u32 weight_shift1 = weight_shift;
+    // Generate big-word/little-word flag, propagate final carry
+    bool biglit0 = frac_bits <= FRAC_BPW_HI;
+    if (NTT_WEIGHT_TABLE) {
+      weight_shift0 = ntwShr61(ntwE, 0); weight_shift1 = ntwShr61(ntwE, 1);
+      biglit0 = ntwE & NTW_BIG0;
+    }
+#endif
     wu[i] = carryFinal(wu[i], carry[i], biglit0);
     // With FUSE_WEIGHT_BUTTERFLY the "high" half's weights are parked here and applied by FMA in the first butterfly below
     if (!FUSE_WEIGHT_BUTTERFLY || i < NW/2) uF2[i] = U2(weight1 * wu[i].x, weight2 * wu[i].y); else uF2[i] = U2(weight1, weight2);
@@ -2325,6 +2563,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
     }
   }
 
+#if WAVEFRONT_R2
 #if CF_OUT == 1
   fft_WIDTH2(lds61, u61, smallTrig61, WMUL, lowMe);
   if (gr == H / WMUL) { waitLinesRead(ready); }
@@ -2340,6 +2579,16 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
   fft_WIDTH2(lds61, u61, smallTrig61, WMUL, lowMe);
   writeCarryFusedLine(u61, out61, line, lowMe);
 #endif
+#else
+  fft_WIDTH2(ldsF2, uF2, smallTrigF2, WMUL, lowMe);
+  if (gr == H / WMUL) { waitLinesRead(ready); }
+  writeCarryFusedLines(uF2, outF2, gr, me, line, lowMe);
+
+  dependentLaunch();   // Next kernel will be fftMiddleInFP32
+
+  fft_WIDTH2(lds61, u61, smallTrig61, WMUL, lowMe);
+  writeCarryFusedLines(u61, out61, gr, me, line, lowMe);
+#endif
 }
 
 
@@ -2351,11 +2600,8 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
 
 // The "carryFused" is equivalent to the sequence: fftW, carryA, carryB, fftPremul.
 // It uses "stairway forwarding" (forwarding carry data from one workgroup to the next)
-KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carryShuttle, P(u32) ready, Trig smallTrig, P(uint) bufROE
-#if NTT_WEIGHT_TABLE
-    , CP(u32) nttWeights
-#endif
-    ) {
+KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, P(i64) carryShuttle, P(u32) ready, Trig smallTrig, P(uint) bufROE,
+                                  NttWtTab nttWeights) {
   local GF61 lds61[LDS_BYTES(WMUL) / sizeof(GF61)];
   local GF31 *lds31 = (local GF31 *) lds61;
   LDSinit(lds61, WMUL);
@@ -2390,31 +2636,13 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
 // which causes a terrible reduction in occupancy.
   u32 zerohack = ZEROHACK_W * (u32) get_group_id(0) / 131072;
 
-  // Both graph predecessors may have signaled before publishing their
-  // transposed outputs. Wait for BOTH before reading either CRT component.
-  dependentLaunchWait();
+  dependentLaunchWait();   // Previous kernel was fftMiddleOutGF61
 
-#if CF_IN == 1
-  readCarryFusedLine(in61, u61, line, lowMe);
-  fft_WIDTH1(lds61 + zerohack, u61, smallTrig61 + zerohack, WMUL, lowMe);
-  readCarryFusedLine(in31, u31, line, lowMe);
+  readCarryFusedLines(in31, u31, gr, me, line, lowMe);
   fft_WIDTH1(lds31 + zerohack, u31, smallTrig31 + zerohack, WMUL, lowMe);
-#elif CF_IN==6
-  readCarryFusedLine(in31, u31, line, lowMe);
-  readCarryFusedLine(in61, u61, line, lowMe);
-  fft_WIDTH1(lds31 + zerohack, u31, smallTrig31 + zerohack, WMUL, lowMe);
+
+  readCarryFusedLines(in61, u61, gr, me, line, lowMe);
   fft_WIDTH1(lds61 + zerohack, u61, smallTrig61 + zerohack, WMUL, lowMe);
-#elif CF_IN==7
-  readCarryFusedLine(in61, u61, line, lowMe);
-  readCarryFusedLine(in31, u31, line, lowMe);
-  fft_WIDTH1(lds61 + zerohack, u61, smallTrig61 + zerohack, WMUL, lowMe);
-  fft_WIDTH1(lds31 + zerohack, u31, smallTrig31 + zerohack, WMUL, lowMe);
-#else
-  readCarryFusedLine(in31, u31, line, lowMe);
-  fft_WIDTH1(lds31 + zerohack, u31, smallTrig31 + zerohack, WMUL, lowMe);
-  readCarryFusedLine(in61, u61, line, lowMe);
-  fft_WIDTH1(lds61 + zerohack, u61, smallTrig61 + zerohack, WMUL, lowMe);
-#endif
 
   Word2 wu[NW];
 
@@ -2433,7 +2661,8 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
   const u32 m31_bigword_weight_shift_minus1 = (m31_bigword_weight_shift + 30) % 31;
   const u32 m61_log2_root_two = LOG2_ROOT_TWO61;
   const u32 m61_bigword_weight_shift = (NWORDS - EXP % NWORDS) * m61_log2_root_two % 61;
-  const u32 m61_bigword_weight_shift_minus1 = (m61_bigword_weight_shift + 60) % 61;
+  u32 m61_bigword_weight_shift_minus1 = (m61_bigword_weight_shift + 60) % 61;
+  HIDE_ZERO(m61_bigword_weight_shift_minus1);
 
   // Derive the big vs. little flags from the fractional number of bits in each word.
   // Create a 64-bit counter that tracks both weight shifts and frac_bits (adding 0xFFFFFFFF to effect the ceil operation required for weight shift).
@@ -2445,59 +2674,45 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
 #define m61_combo_counter   m61_combo.b
 
   const u64 m31_combo_step = make_u64(m31_bigword_weight_shift_minus1, FRAC_BPW_HI);
-  const u64 m31_combo_bigstep = (comboFracBits(G_W * H * 2 - 1) + make_u64((G_W * H * 2 - 1) * m31_bigword_weight_shift_minus1, 0)) % (31ULL << 32);
-  m31_combo_counter = comboFracBits(word_index) + make_u64(word_index * m31_bigword_weight_shift_minus1, 0xFFFFFFFF);
+  const u64 m31_combo_bigstep = (comboFracBits(G_W * H * 2 - 1) + make_u64((G_W * H * 2 - 1) * m31_bigword_weight_shift_minus1, 0)) % ((u64) 31 << 32);
+  m31_combo_counter = comboFracBits(word_index) + make_u64(word_index * m31_bigword_weight_shift_minus1 + NTT_INV_SHIFT(31), 0xFFFFFFFF);
   m31_weight_shift = m31_weight_shift % 31;
-  u64 m31_starting_combo_counter = m31_combo_counter;     // Save starting counter before adding log2_NWORDS+1 for applying weights after carry propagation
+  // The first loop's shifts are k + NTT_INV_SHIFT, the second's k + NTT_FWD_SHIFT (see weight.cl)
   const u64 m61_combo_step = make_u64(m61_bigword_weight_shift_minus1, FRAC_BPW_HI);
-  const u64 m61_combo_bigstep = (comboFracBits(G_W * H * 2 - 1) + make_u64((G_W * H * 2 - 1) * m61_bigword_weight_shift_minus1, 0)) % (61ULL << 32);
-  m61_combo_counter = comboFracBits(word_index) + make_u64(word_index * m61_bigword_weight_shift_minus1, 0xFFFFFFFF);
+  const u64 m61_combo_bigstep = (comboFracBits(G_W * H * 2 - 1) + make_u64((G_W * H * 2 - 1) * m61_bigword_weight_shift_minus1, 0)) % ((u64) 61 << 32);
+  m61_combo_counter = comboFracBits(word_index) + make_u64(word_index * m61_bigword_weight_shift_minus1 + NTT_INV_SHIFT(61), 0xFFFFFFFF);
   m61_weight_shift = m61_weight_shift % 61;
-  u64 m61_starting_combo_counter = m61_combo_counter;     // Save starting counter before adding log2_NWORDS+1 for applying weights after carry propagation
 
-  // We also adjust shift amount for the fact that NTT returns results multiplied by 2*NWORDS.
-  const u32 log2_NWORDS = (WIDTH == 256 ? 8 : WIDTH == 512 ? 9 : WIDTH == 1024 ? 10 : WIDTH == 2048 ? 11 : 12) +
-                          LOG2_MIDDLE_NTT +
-                          (SMALL_HEIGHT == 256 ? 8 : SMALL_HEIGHT == 512 ? 9 : SMALL_HEIGHT == 1024 ? 10 : SMALL_HEIGHT == 2048 ? 11 : 12) + 1;
-  m31_weight_shift = adjust_m31_weight_shift(m31_weight_shift + log2_NWORDS + 1);
-  m61_weight_shift = adjust_m61_weight_shift(m61_weight_shift + log2_NWORDS + 1);
+  // With NTT_WEIGHT_TABLE the weight shifts and big-word flags come from the table (see weight.cl) and the counters go unused
+  u32 ntwIdx = line * WIDTH + lowMe;
+  u32 ntwKept[NW];
 
   // Apply the inverse weights and carry propagate pairs to generate the output carries
 
   #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
   for (u32 i = 0; i < NW; ++i) {
-#if NTT_WEIGHT_TABLE == 2
-    u32 packed=nttWeights[line*WIDTH+lowMe+i*G_W];        // First half: log2_NWORDS + 1 already added (see genWeights)
-    u32 m31_weight_shift0=packed&31, m31_weight_shift1=(packed>>5)&31;
-    u32 m61_weight_shift0=(packed>>10)&63, m61_weight_shift1=(packed>>16)&63;
-    bool biglit0=(packed>>22)&1, biglit1=(packed>>23)&1;
-#elif NTT_WEIGHT_TABLE == 1
-    u32 packed=nttWeights[line*WIDTH+lowMe+i*G_W];
-    u32 m31_weight_shift0=adjust_m31_weight_shift((packed&31)+log2_NWORDS+1);
-    u32 m31_weight_shift1=adjust_m31_weight_shift(((packed>>5)&31)+log2_NWORDS+1);
-    u32 m61_weight_shift0=adjust_m61_weight_shift(((packed>>10)&63)+log2_NWORDS+1);
-    u32 m61_weight_shift1=adjust_m61_weight_shift(((packed>>16)&63)+log2_NWORDS+1);
-    bool biglit0=(packed>>22)&1, biglit1=(packed>>23)&1;
-#else
 #if PFA
-    m31_combo_counter = pfaComboI(lowMe, i, line, 31, m31_bigword_weight_shift_minus1, log2_NWORDS + 1);
-    m61_combo_counter = pfaComboI(lowMe, i, line, 61, m61_bigword_weight_shift_minus1, log2_NWORDS + 1);
+    m31_combo_counter = pfaComboI(lowMe, i, line, 31, m31_bigword_weight_shift_minus1, NTT_INV_SHIFT(31));
+    m61_combo_counter = pfaComboI(lowMe, i, line, 61, m61_bigword_weight_shift_minus1, NTT_INV_SHIFT(61));
 #endif
     // Generate the second weight shifts
     u32 m31_weight_shift0 = m31_weight_shift;
-    m31_combo_counter += m31_combo_step;
-    m31_weight_shift = adjust_m31_weight_shift(m31_weight_shift);
-    u32 m31_weight_shift1 = m31_weight_shift;
     u32 m61_weight_shift0 = m61_weight_shift;
-    m61_combo_counter += m61_combo_step;
-    m61_weight_shift = adjust_m61_weight_shift(m61_weight_shift);
+    CF_HI32_STEP(m31_combo_step, m61_combo_step);
+    u32 m31_weight_shift1 = m31_weight_shift;
     u32 m61_weight_shift1 = m61_weight_shift;
 
     // Generate big-word/little-word flags
     bool biglit0 = frac_bits <= FRAC_BPW_HI;
     bool biglit1 = frac_bits >= -FRAC_BPW_HI;   // Same as frac_bits + FRAC_BPW_HI <= FRAC_BPW_HI;
 
-#endif
+    if (NTT_WEIGHT_TABLE) {
+      u32 e = ntwKept[i] = ntwLoad1(nttWeights, ntwIdx, i);
+      m31_weight_shift0 = ntwShr31(e, 0); m31_weight_shift1 = ntwShr31(e, 1);
+      m61_weight_shift0 = ntwShr61(e, 0); m61_weight_shift1 = ntwShr61(e, 1);
+      biglit0 = e & NTW_BIG0; biglit1 = e & NTW_BIG1;
+    }
+
     // Apply the inverse weights, optionally compute roundoff error, and convert to integer.  Also apply MUL3 here.
     // Then propagate carries through two words (the first carry does not have to be accurately calculated because it will
     // be accurately calculated by carryFinal later on).  The second carry must be accurate for output to the carry shuttle.
@@ -2507,13 +2722,13 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
                       LL != 0, (LL & (i == 0) & (line==0) & (me == 0)) ? -2 : 0, biglit0, biglit1, &carry[i], &roundMax, &carryMax);
 
     // Generate weight shifts and frac_bits for next pair
-    m31_combo_counter += m31_combo_bigstep;
-    m31_weight_shift = adjust_m31_weight_shift(m31_weight_shift);
-    m61_combo_counter += m61_combo_bigstep;
-    m61_weight_shift = adjust_m61_weight_shift(m61_weight_shift);
+    CF_HI32_STEP(m31_combo_bigstep, m61_combo_bigstep);
   }
-  m31_combo_counter = m31_starting_combo_counter;     // Restore starting counter for applying weights after carry propagation
-  m61_combo_counter = m61_starting_combo_counter;
+  // Restart the counters for the second loop, recomputed (see the GF31 kernels)
+  m31_combo_counter = comboFracBits(word_index) + make_u64(word_index * m31_bigword_weight_shift_minus1 + NTT_FWD_SHIFT(31), 0xFFFFFFFF);
+  m31_weight_shift = m31_weight_shift % 31;
+  m61_combo_counter = comboFracBits(word_index) + make_u64(word_index * m61_bigword_weight_shift_minus1 + NTT_FWD_SHIFT(61), 0xFFFFFFFF);
+  m61_weight_shift = m61_weight_shift % 61;
 
   // Write out our carries for the last line in this group. Only groups 0 to H/WMUL-1 need to write carries out.
   // Group H/WMUL is a duplicate of group 0 (producing the same results) so we don't care about that group writing out,
@@ -2524,16 +2739,15 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
 #else
   if (gr < H / WMUL && me >= (WMUL-1) * G_W) {
 #endif
-    csWaitSlotFree(ready, gr, lowMe);
-    for (i32 i = 0; i < NW; ++i) { CSSTORE(&carryShuttlePtr[CS_SLOT(gr) * WIDTH + CarryShuttleAccess(lowMe, i)], carry[i]); }
+    for (i32 i = 0; i < NW; ++i) { CSSTORE(&carryShuttlePtr[gr * WIDTH + CarryShuttleAccess(lowMe, i)], carry[i]); }
 
     // Tell next group that its carries are ready
     csReleaseFence();
 #if !OLD_FENCE
     sync();   // Make sure all lanes have completed the CSSTORE
     if (lowMe % READY_LANES == 0) {
-      u32 pos = CS_SLOT(gr) * READY_PER_LINE + lowMe / READY_LANES;
-      atomic_store((global atomic_uint *) &ready[pos], CS_FULL(gr));
+      u32 pos = gr * READY_PER_LINE + lowMe / READY_LANES;
+      atomic_store((global atomic_uint *) &ready[pos], 1);
     }
 #endif
   }
@@ -2545,9 +2759,9 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
   if (gr < H / WMUL) {
     bar(G_W);
 #if WMUL == 1
-    if (lowMe == 0) { atomic_store((global atomic_uint *) &ready[CS_SLOT(gr)], CS_FULL(gr)); }
+    if (lowMe == 0) { atomic_store((global atomic_uint *) &ready[gr], 1); }
 #else
-    if (me >= (WMUL-1) * G_W && lowMe == 0) { atomic_store((global atomic_uint *) &ready[CS_SLOT(gr)], CS_FULL(gr)); }
+    if (me >= (WMUL-1) * G_W && lowMe == 0) { atomic_store((global atomic_uint *) &ready[gr], 1); }
 #endif
   }
 #endif
@@ -2567,9 +2781,9 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
 
 #if ROE
   float fltRoundMax = (float) roundMax / (float) 0x1FFFFFFF;      // For speed, roundoff was computed as 32-bit integer.  Convert to float - divide by M61.
-  updateStats((local u32 *) lds61, G_W * WMUL, H / WMUL, bufROE, posROE, fltRoundMax);
+  updateStats((local u32 *) lds61, G_W * WMUL, H / WMUL, bufROE, fltRoundMax);
 #elif STATS & (1 << MUL3)
-  updateStats((local u32 *) lds61, G_W * WMUL, H / WMUL, bufROE, posROE, carryMax);
+  updateStats((local u32 *) lds61, G_W * WMUL, H / WMUL, bufROE, carryMax);
 #endif
 
   // Shuffle carries up
@@ -2578,23 +2792,23 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
   // Wait until our carries are ready.  The barrier below must be reached by every work-item of the
   // workgroup, so the spin-wait and the barrier sit outside the "me < G_W" guard.
 #if OLD_FENCE
-  if (me == 0) { do { spin(); } while(CS_NOT_FULL(atomic_load_explicit((global atomic_uint *) &ready[CS_SLOT(gr - 1)], memory_order_relaxed, memory_scope_device), gr - 1)); }
+  if (me == 0) { do { spin(); } while(!atomic_load_explicit((global atomic_uint *) &ready[gr - 1], memory_order_relaxed, memory_scope_device)); }
   bar();
 #endif
   if (me < G_W) {
 #if OLD_FENCE
     csAcquireFence();
     // Clear carry ready flag for next iteration
-    if (!CS_RING && me == 0) ready[gr - 1] = 0;     // CS_RING: freed after the carries are loaded
+    if (me == 0) ready[gr - 1] = 0;
 #else
-    u32 pos = CS_SLOT(gr - 1) * READY_PER_LINE + me / READY_LANES;
+    u32 pos = (gr - 1) * READY_PER_LINE + me / READY_LANES;
     if (me % READY_LANES == 0) {
-      do { spin(); } while(CS_NOT_FULL(atomic_load_explicit((global atomic_uint *) &ready[pos], memory_order_relaxed, memory_scope_device), gr - 1));
+      do { spin(); } while(atomic_load_explicit((global atomic_uint *) &ready[pos], memory_order_relaxed, memory_scope_device) == 0);
     }
     sync();
     csAcquireFence();
     // Clear carry ready flag for next iteration
-    if (!CS_RING && me % READY_LANES == 0) ready[(gr - 1) * READY_PER_LINE + me / READY_LANES] = 0;     // CS_RING: freed after the carries are loaded
+    if (me % READY_LANES == 0) ready[(gr - 1) * READY_PER_LINE + me / READY_LANES] = 0;
 #endif
     setPriority(1);
   }
@@ -2613,13 +2827,13 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
     if (!rotatedCarries) {
       #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
       for (i32 i = 0; i < NW; ++i) {
-        carry[i] = CSLOAD(&carryShuttlePtr[CS_SLOT(gr - 1) * WIDTH + CarryShuttleAccess(me, i)]);
+        carry[i] = CSLOAD(&carryShuttlePtr[(gr - 1) * WIDTH + CarryShuttleAccess(me, i)]);
       }
     } else {
 
       #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
       for (i32 i = 0; i < NW; ++i) {
-        carry[i] = CSLOAD(&carryShuttlePtr[CS_SLOT(gr - 1) * WIDTH + CarryShuttleAccess((me + G_W - 1) % G_W, i) /* ((me!=0) + NW - 1 + i) % NW*/]);
+        carry[i] = CSLOAD(&carryShuttlePtr[(gr - 1) * WIDTH + CarryShuttleAccess((me + G_W - 1) % G_W, i) /* ((me!=0) + NW - 1 + i) % NW*/]);
       }
 
       if (me == 0) {
@@ -2629,73 +2843,45 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
       }
     }
   }
-  csFreeSlot(ready, gr, me, rotatedCarries);
 
   // Apply each 32 or 64 bit carry to the 2 words.  Apply weights.
+  if (NTT_WEIGHT_TABLE == 2) { OPAQUE(ntwIdx); }
   #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
   for (i32 i = 0; i < NW; ++i) {
-#if NTT_WEIGHT_TABLE == 2
-    u32 packed=nttWeights[BIG_HEIGHT*WIDTH+line*WIDTH+lowMe+i*G_W];   // Second half: right shifts (see genWeights)
-    u32 m31_shr0=packed&31, m31_shr1=(packed>>5)&31;
-    u32 m61_shr0=(packed>>10)&63, m61_shr1=(packed>>16)&63;
-    bool biglit0=(packed>>22)&1;
-#elif NTT_WEIGHT_TABLE == 1
-    u32 packed=nttWeights[line*WIDTH+lowMe+i*G_W];
-    u32 m31_weight_shift0=packed&31, m31_weight_shift1=(packed>>5)&31;
-    u32 m61_weight_shift0=(packed>>10)&63, m61_weight_shift1=(packed>>16)&63;
-    bool biglit0=(packed>>22)&1;
-#else
 #if PFA
-    m31_combo_counter = pfaComboI(lowMe, i, line, 31, m31_bigword_weight_shift_minus1, 0);
-    m61_combo_counter = pfaComboI(lowMe, i, line, 61, m61_bigword_weight_shift_minus1, 0);
+    m31_combo_counter = pfaComboI(lowMe, i, line, 31, m31_bigword_weight_shift_minus1, NTT_FWD_SHIFT(31));
+    m61_combo_counter = pfaComboI(lowMe, i, line, 61, m61_bigword_weight_shift_minus1, NTT_FWD_SHIFT(61));
 #endif
     // Generate the second weight shifts
     u32 m31_weight_shift0 = m31_weight_shift;
-    m31_combo_counter += m31_combo_step;
-    m31_weight_shift = adjust_m31_weight_shift(m31_weight_shift);
-    u32 m31_weight_shift1 = m31_weight_shift;
     u32 m61_weight_shift0 = m61_weight_shift;
-    m61_combo_counter += m61_combo_step;
-    m61_weight_shift = adjust_m61_weight_shift(m61_weight_shift);
+    CF_HI32_STEP(m31_combo_step, m61_combo_step);
+    u32 m31_weight_shift1 = m31_weight_shift;
     u32 m61_weight_shift1 = m61_weight_shift;
     // Generate big-word/little-word flag, propagate final carry
     bool biglit0 = frac_bits <= FRAC_BPW_HI;
-#endif
+    if (NTT_WEIGHT_TABLE) {
+      u32 e = ntwLoad2(nttWeights, ntwIdx, i, ntwKept[i]);
+      m31_weight_shift0 = ntwShr31(e, 0); m31_weight_shift1 = ntwShr31(e, 1);
+      m61_weight_shift0 = ntwShr61(e, 0); m61_weight_shift1 = ntwShr61(e, 1);
+      biglit0 = e & NTW_BIG0;
+    }
     wu[i] = carryFinal(wu[i], carry[i], biglit0);
-#if NTT_WEIGHT_TABLE == 2
-    u31[i] = U2(shr(make_Z31(wu[i].x), m31_shr0), shr(make_Z31(wu[i].y), m31_shr1));
-    u61[i] = U2(shr(make_Z61(wu[i].x), m61_shr0), shr(make_Z61(wu[i].y), m61_shr1));
-#else
     u31[i] = U2(shl(make_Z31(wu[i].x), m31_weight_shift0), shl(make_Z31(wu[i].y), m31_weight_shift1));
-#if GF61_ROT & 1
-    u61[i] = U2(rot61Weight(make_Z61(wu[i].x),61-m61_weight_shift0),rot61Weight(make_Z61(wu[i].y),61-m61_weight_shift1));
-#else
     u61[i] = U2(shl(make_Z61(wu[i].x), m61_weight_shift0), shl(make_Z61(wu[i].y), m61_weight_shift1));
-#endif
-#endif
 
     // Generate weight shifts and frac_bits for next pair
-    m31_combo_counter += m31_combo_bigstep;
-    m31_weight_shift = adjust_m31_weight_shift(m31_weight_shift);
-    m61_combo_counter += m61_combo_bigstep;
-    m61_weight_shift = adjust_m61_weight_shift(m61_weight_shift);
+    CF_HI32_STEP(m31_combo_bigstep, m61_combo_bigstep);
   }
 
-#if CF_OUT == 1
-  fft_WIDTH2(lds61, u61, smallTrig61, WMUL, lowMe);
-  if (gr == H / WMUL) { waitLinesRead(ready); }
-  writeCarryFusedLine(u61, out61, line, lowMe);
-  fft_WIDTH2(lds31, u31, smallTrig31, WMUL, lowMe);
-  writeCarryFusedLine(u31, out31, line, lowMe);
-  dependentLaunch();   // Next kernel will be fftMiddleInGF31
-#else
   fft_WIDTH2(lds31, u31, smallTrig31, WMUL, lowMe);
   if (gr == H / WMUL) { waitLinesRead(ready); }
-  writeCarryFusedLine(u31, out31, line, lowMe);
+  writeCarryFusedLines(u31, out31, gr, me, line, lowMe);
+
   dependentLaunch();   // Next kernel will be fftMiddleInGF31
+
   fft_WIDTH2(lds61, u61, smallTrig61, WMUL, lowMe);
-  writeCarryFusedLine(u61, out61, line, lowMe);
-#endif
+  writeCarryFusedLines(u61, out61, gr, me, line, lowMe);
 }
 
 
@@ -2707,6 +2893,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
 
 // The "carryFused" is equivalent to the sequence: fftW, carryA, carryB, fftPremul.
 // It uses "stairway forwarding" (forwarding carry data from one workgroup to the next)
+#if WAVEFRONT_R2
 
 #if QR25
 #if NWORDS!=3145728 || !CARRY64 || CARRY96 || !H7_CRT || FASTFP_SCALE!=61 || HYBRID_WEIGHT_TABLE!=3 || PFA!=3 || !AXIS_WEIGHT || LL || MUL3
@@ -2819,12 +3006,16 @@ KERNEL_CAP(G_W*WMUL) dualConvert(P(T2) buf,u32 into,Trig baseTab,BigTabFP32 weig
 #endif
 #endif
 
-KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carryShuttle, P(u32) ready, Trig smallTrig,
+KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, P(i64) carryShuttle, P(u32) ready, Trig smallTrig,
                               ConstBigTabFP32 CONST_THREAD_WEIGHTS, BigTabFP32 THREAD_WEIGHTS, P(uint) bufROE
 #if QR25
     ,TrigGF31 dualTab
 #endif
   ) {
+#else
+KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, P(i64) carryShuttle, P(u32) ready, Trig smallTrig,
+                              ConstBigTabFP32 CONST_THREAD_WEIGHTS, BigTabFP32 THREAD_WEIGHTS, P(uint) bufROE) {
+#endif
   local GF61 lds61[LDS_BYTES(WMUL) / sizeof(GF61)];
   local F2 *ldsF2 = (local F2 *) lds61;
   local GF31 *lds31 = (local GF31 *) lds61;
@@ -2846,9 +3037,11 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
   u32 line = gr * WMUL + me / G_W;
 #endif
   if (line >= H) line -= H;
+#if WAVEFRONT_R2
 #if PFA_CARRY_SEED
   const F2 encodedSeed = THREAD_WEIGHTS[WIDTH + BIG_HEIGHT + line * G_W + lowMe];
   const uint2 seed = U2(as_uint(encodedSeed.x), as_uint(encodedSeed.y));
+#endif
 #endif
 
   CP(F2) inF2 = (CP(F2)) in;
@@ -2868,6 +3061,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
 // which causes a terrible reduction in occupancy.
   u32 zerohack = ZEROHACK_W * (u32) get_group_id(0) / 131072;
 
+#if WAVEFRONT_R2
   // Every programmatic graph predecessor may still be writing.
   // Wait before reading the first component, not just the last one.
   dependentLaunchWait();
@@ -2961,6 +3155,18 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
   readCarryFusedLine(in61, u61, line, lowMe);
   fft_WIDTH1(lds61 + zerohack, u61, smallTrig61 + zerohack, WMUL, lowMe);
 #endif
+#else
+  dependentLaunchWait();   // Previous kernel was fftMiddleOutGF61
+
+  readCarryFusedLines(inF2, uF2, gr, me, line, lowMe);
+  fft_WIDTH1(ldsF2 + zerohack, uF2, smallTrigF2 + zerohack, WMUL, lowMe);
+
+  readCarryFusedLines(in31, u31, gr, me, line, lowMe);
+  fft_WIDTH1(lds31 + zerohack, u31, smallTrig31 + zerohack, WMUL, lowMe);
+
+  readCarryFusedLines(in61, u61, gr, me, line, lowMe);
+  fft_WIDTH1(lds61 + zerohack, u61, smallTrig61 + zerohack, WMUL, lowMe);
+#endif
 
   Word2 wu[NW];
   u32 me_frac_bits = fracBits(lowMe * H * 2);
@@ -2997,7 +3203,12 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
   const u32 m31_bigword_weight_shift_minus1 = (m31_bigword_weight_shift + 30) % 31;
   const u32 m61_log2_root_two = LOG2_ROOT_TWO61;
   const u32 m61_bigword_weight_shift = (NWORDS - EXP % NWORDS) * m61_log2_root_two % 61;
+#if WAVEFRONT_R2
   const u32 m61_bigword_weight_shift_minus1 = (m61_bigword_weight_shift + 60) % 61;
+#else
+  u32 m61_bigword_weight_shift_minus1 = (m61_bigword_weight_shift + 60) % 61;
+  HIDE_ZERO(m61_bigword_weight_shift_minus1);
+#endif
 
   // Derive the big vs. little flags from the fractional number of bits in each word.
   // Create a 64-bit counter that tracks both weight shifts and frac_bits (adding 0xFFFFFFFF to effect the ceil operation required for weight shift).
@@ -3009,6 +3220,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
 #define m61_combo_counter   m61_combo.b
 
   const u64 m31_combo_step = make_u64(m31_bigword_weight_shift_minus1, FRAC_BPW_HI);
+#if WAVEFRONT_R2
   const u64 m31_combo_bigstep = (comboFracBits(G_W * H * 2 - 1) + make_u64((G_W * H * 2 - 1) * m31_bigword_weight_shift_minus1, 0)) % (31ULL << 32);
   m31_combo_counter = comboFracBits(word_index) + make_u64(word_index * m31_bigword_weight_shift_minus1, 0xFFFFFFFF);
   m31_weight_shift = m31_weight_shift % 31;
@@ -3025,10 +3237,21 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
                           (SMALL_HEIGHT == 256 ? 8 : SMALL_HEIGHT == 512 ? 9 : SMALL_HEIGHT == 1024 ? 10 : SMALL_HEIGHT == 2048 ? 11 : 12) + 1;
   m31_weight_shift = adjust_m31_weight_shift(m31_weight_shift + log2_NWORDS + 1);
   m61_weight_shift = adjust_m61_weight_shift(m61_weight_shift + log2_NWORDS + 1);
+#else
+  const u64 m31_combo_bigstep = (comboFracBits(G_W * H * 2 - 1) + make_u64((G_W * H * 2 - 1) * m31_bigword_weight_shift_minus1, 0)) % ((u64) 31 << 32);
+  m31_combo_counter = comboFracBits(word_index) + make_u64(word_index * m31_bigword_weight_shift_minus1 + NTT_INV_SHIFT(31), 0xFFFFFFFF);
+  m31_weight_shift = m31_weight_shift % 31;
+  // The first loop's shifts are k + NTT_INV_SHIFT, the second's k + NTT_FWD_SHIFT (see weight.cl)
+  const u64 m61_combo_step = make_u64(m61_bigword_weight_shift_minus1, FRAC_BPW_HI);
+  const u64 m61_combo_bigstep = (comboFracBits(G_W * H * 2 - 1) + make_u64((G_W * H * 2 - 1) * m61_bigword_weight_shift_minus1, 0)) % ((u64) 61 << 32);
+  m61_combo_counter = comboFracBits(word_index) + make_u64(word_index * m61_bigword_weight_shift_minus1 + NTT_INV_SHIFT(61), 0xFFFFFFFF);
+  m61_weight_shift = m61_weight_shift % 61;
+#endif
 
   // Apply the inverse weights and carry propagate pairs to generate the output carries
 
   F invBase = weights.x, invBase2 = invBase + invBase;     // Pre-doubled: fancyMul(2a, b) is exactly 2 * fancyMul(a, b)
+#if WAVEFRONT_R2
 #if HYBRID_WEIGHT_TABLE
   HybridWtTab hpwTable = (HybridWtTab)(THREAD_WEIGHTS + WIDTH + BIG_HEIGHT);
   u32 hpwIdx = line * WIDTH + lowMe;
@@ -3105,6 +3328,60 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
   }
   m31_combo_counter = m31_starting_combo_counter;     // Restore starting counter for applying weights after carry propagation
   m61_combo_counter = m61_starting_combo_counter;
+#else
+  // With NTT_WEIGHT_TABLE the weight shifts and big-word flags come from the table (see weight.cl) and the counters go unused
+  NttWtTab nttWeights = (NttWtTab) (THREAD_WEIGHTS + (PFA ? WIDTH : G_W) + BIG_HEIGHT);   // after the FP weights
+  u32 ntwIdx = line * WIDTH + lowMe;
+  u32 ntwKept[NW];
+  #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
+  for (u32 i = 0; i < NW; ++i) {
+    u32 ntwE = 0;
+    if (NTT_WEIGHT_TABLE) { ntwE = ntwKept[i] = ntwLoad1(nttWeights, ntwIdx, i); }
+#if PFA
+    m31_combo_counter = pfaComboI(lowMe, i, line, 31, m31_bigword_weight_shift_minus1, NTT_INV_SHIFT(31));
+    m61_combo_counter = pfaComboI(lowMe, i, line, 61, m61_bigword_weight_shift_minus1, NTT_INV_SHIFT(61));
+#endif
+    // Generate the FP32 weights and second GF31 and GF61 weight shift
+    bool wrap = NTT_WEIGHT_TABLE ? (ntwE & NTW_WRAP) != 0 : frac_bits > base_frac_bits;
+    bool wrap1 = NTT_WEIGHT_TABLE ? (ntwE & NTW_WRAP1) != 0 : frac_bits + FRAC_BPW_HI > FRAC_BPW_HI;
+    F invWeight1 = i == 0 ? invBase : fancyMul(wrap ? invBase2 : invBase, iweightStep(i));
+    F invWeight2 = optionalDouble(fancyMul(invWeight1, IWEIGHT_STEP), wrap1);
+#if PFA
+    { F2 pw0, pw1; if (NTT_WEIGHT_TABLE) { pfaWeightsIW(lowMe, i, line, THREAD_WEIGHTS, wrap, wrap1, &pw0, &pw1); }
+      else { pfaWeightsI(lowMe, i, line, THREAD_WEIGHTS, &pw0, &pw1); } invWeight1 = pw0.x; invWeight2 = pw1.x; }
+#endif
+    u32 m31_weight_shift0 = m31_weight_shift;
+    u32 m61_weight_shift0 = m61_weight_shift;
+    CF_HI32_STEP(m31_combo_step, m61_combo_step);
+    u32 m31_weight_shift1 = m31_weight_shift;
+    u32 m61_weight_shift1 = m61_weight_shift;
+
+    // Generate big-word/little-word flags
+    bool biglit0 = frac_bits <= FRAC_BPW_HI;
+    bool biglit1 = frac_bits >= -FRAC_BPW_HI;   // Same as frac_bits + FRAC_BPW_HI <= FRAC_BPW_HI;
+    if (NTT_WEIGHT_TABLE) {
+      m31_weight_shift0 = ntwShr31(ntwE, 0); m31_weight_shift1 = ntwShr31(ntwE, 1);
+      m61_weight_shift0 = ntwShr61(ntwE, 0); m61_weight_shift1 = ntwShr61(ntwE, 1);
+      biglit0 = ntwE & NTW_BIG0; biglit1 = ntwE & NTW_BIG1;
+    }
+
+    // Apply the inverse weights, optionally compute roundoff error, and convert to integer.  Also apply MUL3 here.
+    // Then propagate carries through two words (the first carry does not have to be accurately calculated because it will
+    // be accurately calculated by carryFinal later on).  The second carry must be accurate for output to the carry shuttle.
+    wu[i] = weightAndCarryPairSloppy(SWAP_XY(uF2[i]), SWAP_XY(u31[i]), SWAP_XY(u61[i]), invWeight1, invWeight2, m31_weight_shift0, m31_weight_shift1, m61_weight_shift0, m61_weight_shift1,
+                      // For an LL test, add -2 as the very initial "carry in"
+                      // We'd normally use logical &&, but the compiler whines with warning and bitwise fixes it
+                      LL != 0, CFCARRY((LL & (i == 0) & (line==0) & (me == 0)) ? -2 : 0), biglit0, biglit1, &carry[i], &roundMax, &carryMax);
+
+    // Generate weight shifts and frac_bits for next pair
+    CF_HI32_STEP(m31_combo_bigstep, m61_combo_bigstep);
+  }
+  // Restart the counters for the second loop, recomputed (see the GF31 kernels)
+  m31_combo_counter = comboFracBits(word_index) + make_u64(word_index * m31_bigword_weight_shift_minus1 + NTT_FWD_SHIFT(31), 0xFFFFFFFF);
+  m31_weight_shift = m31_weight_shift % 31;
+  m61_combo_counter = comboFracBits(word_index) + make_u64(word_index * m61_bigword_weight_shift_minus1 + NTT_FWD_SHIFT(61), 0xFFFFFFFF);
+  m61_weight_shift = m61_weight_shift % 61;
+#endif
 
   // Write out our carries for the last line in this group. Only groups 0 to H/WMUL-1 need to write carries out.
   // Group H/WMUL is a duplicate of group 0 (producing the same results) so we don't care about that group writing out,
@@ -3115,16 +3392,25 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
 #else
   if (gr < H / WMUL && me >= (WMUL-1) * G_W) {
 #endif
+#if WAVEFRONT_R2
     csWaitSlotFree(ready, gr, lowMe);
     for (i32 i = 0; i < NW; ++i) { csStore(carryShuttle, CS_SLOT(gr) * WIDTH + CarryShuttleAccess(lowMe, i), carry[i]); }
+#else
+    for (i32 i = 0; i < NW; ++i) { csStore(carryShuttle, gr * WIDTH + CarryShuttleAccess(lowMe, i), carry[i]); }
+#endif
 
     // Tell next group that its carries are ready
     csReleaseFence();
 #if !OLD_FENCE
     sync();   // Make sure all lanes have completed the CSSTORE
     if (lowMe % READY_LANES == 0) {
+#if WAVEFRONT_R2
       u32 pos = CS_SLOT(gr) * READY_PER_LINE + lowMe / READY_LANES;
       atomic_store((global atomic_uint *) &ready[pos], CS_FULL(gr));
+#else
+      u32 pos = gr * READY_PER_LINE + lowMe / READY_LANES;
+      atomic_store((global atomic_uint *) &ready[pos], 1);
+#endif
     }
 #endif
   }
@@ -3136,9 +3422,17 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
   if (gr < H / WMUL) {
     bar(G_W);
 #if WMUL == 1
+#if WAVEFRONT_R2
     if (lowMe == 0) { atomic_store((global atomic_uint *) &ready[CS_SLOT(gr)], CS_FULL(gr)); }
 #else
+    if (lowMe == 0) { atomic_store((global atomic_uint *) &ready[gr], 1); }
+#endif
+#else
+#if WAVEFRONT_R2
     if (me >= (WMUL-1) * G_W && lowMe == 0) { atomic_store((global atomic_uint *) &ready[CS_SLOT(gr)], CS_FULL(gr)); }
+#else
+    if (me >= (WMUL-1) * G_W && lowMe == 0) { atomic_store((global atomic_uint *) &ready[gr], 1); }
+#endif
 #endif
   }
 #endif
@@ -3157,9 +3451,9 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
   setPriority(0);
 
 #if ROE
-  updateStats((local u32 *) lds61, G_W * WMUL, H / WMUL, bufROE, posROE, roundMax);
+  updateStats((local u32 *) lds61, G_W * WMUL, H / WMUL, bufROE, roundMax);
 #elif STATS & (1 << MUL3)
-  updateStats((local u32 *) lds61, G_W * WMUL, H / WMUL, bufROE, posROE, carryMax);
+  updateStats((local u32 *) lds61, G_W * WMUL, H / WMUL, bufROE, carryMax);
 #endif
 
   // Shuffle carries up
@@ -3168,23 +3462,41 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
   // Wait until our carries are ready.  The barrier below must be reached by every work-item of the
   // workgroup, so the spin-wait and the barrier sit outside the "me < G_W" guard.
 #if OLD_FENCE
+#if WAVEFRONT_R2
   if (me == 0) { do { spin(); } while(CS_NOT_FULL(atomic_load_explicit((global atomic_uint *) &ready[CS_SLOT(gr - 1)], memory_order_relaxed, memory_scope_device), gr - 1)); }
+#else
+  if (me == 0) { do { spin(); } while(!atomic_load_explicit((global atomic_uint *) &ready[gr - 1], memory_order_relaxed, memory_scope_device)); }
+#endif
   bar();
 #endif
   if (me < G_W) {
 #if OLD_FENCE
     csAcquireFence();
     // Clear carry ready flag for next iteration
+#if WAVEFRONT_R2
     if (!CS_RING && me == 0) ready[gr - 1] = 0;     // CS_RING: freed after the carries are loaded
 #else
+    if (me == 0) ready[gr - 1] = 0;
+#endif
+#else
+#if WAVEFRONT_R2
     u32 pos = CS_SLOT(gr - 1) * READY_PER_LINE + me / READY_LANES;
     if (me % READY_LANES == 0) {
       do { spin(); } while(CS_NOT_FULL(atomic_load_explicit((global atomic_uint *) &ready[pos], memory_order_relaxed, memory_scope_device), gr - 1));
+#else
+    u32 pos = (gr - 1) * READY_PER_LINE + me / READY_LANES;
+    if (me % READY_LANES == 0) {
+      do { spin(); } while(atomic_load_explicit((global atomic_uint *) &ready[pos], memory_order_relaxed, memory_scope_device) == 0);
+#endif
     }
     sync();
     csAcquireFence();
     // Clear carry ready flag for next iteration
+#if WAVEFRONT_R2
     if (!CS_RING && me % READY_LANES == 0) ready[(gr - 1) * READY_PER_LINE + me / READY_LANES] = 0;     // CS_RING: freed after the carries are loaded
+#else
+    if (me % READY_LANES == 0) ready[(gr - 1) * READY_PER_LINE + me / READY_LANES] = 0;
+#endif
 #endif
     setPriority(1);
   }
@@ -3203,13 +3515,21 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
     if (!rotatedCarries) {
       #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
       for (i32 i = 0; i < NW; ++i) {
+#if WAVEFRONT_R2
         csLoad(carryShuttle, CS_SLOT(gr - 1) * WIDTH + CarryShuttleAccess(me, i), &carry[i]);
+#else
+        csLoad(carryShuttle, (gr - 1) * WIDTH + CarryShuttleAccess(me, i), &carry[i]);
+#endif
       }
     } else {
 
       #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
       for (i32 i = 0; i < NW; ++i) {
+#if WAVEFRONT_R2
         csLoad(carryShuttle, CS_SLOT(gr - 1) * WIDTH + CarryShuttleAccess((me + G_W - 1) % G_W, i), &carry[i]);
+#else
+        csLoad(carryShuttle, (gr - 1) * WIDTH + CarryShuttleAccess((me + G_W - 1) % G_W, i), &carry[i]);
+#endif
       }
 
       if (me == 0) {
@@ -3219,6 +3539,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
       }
     }
   }
+#if WAVEFRONT_R2
   csFreeSlot(ready, gr, me, rotatedCarries);
 
   // Apply each 32 or 64 bit carry to the 2 words.  Apply weights.
@@ -3300,6 +3621,50 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
     m31_weight_shift = adjust_m31_weight_shift(m31_weight_shift);
     m61_combo_counter += m61_combo_bigstep;
     m61_weight_shift = adjust_m61_weight_shift(m61_weight_shift);
+#else
+
+  // Apply each 32 or 64 bit carry to the 2 words.  Apply weights.
+  F base = weights.y, baseHalf = base * 0.5f;              // Pre-halved: fancyMul(a/2, b) is exactly fancyMul(a, b) / 2
+  if (NTT_WEIGHT_TABLE == 2) { OPAQUE(ntwIdx); }
+  #pragma unroll  // A rolled loop indexes the per-pair arrays at run time, which puts them in local memory
+  for (i32 i = 0; i < NW; ++i) {
+    u32 ntwE = 0;
+    if (NTT_WEIGHT_TABLE) { ntwE = ntwLoad2(nttWeights, ntwIdx, i, ntwKept[i]); }
+#if PFA
+    m31_combo_counter = pfaComboI(lowMe, i, line, 31, m31_bigword_weight_shift_minus1, NTT_FWD_SHIFT(31));
+    m61_combo_counter = pfaComboI(lowMe, i, line, 61, m61_bigword_weight_shift_minus1, NTT_FWD_SHIFT(61));
+#endif
+    // Calculate inverse weights
+    bool wrap = NTT_WEIGHT_TABLE ? (ntwE & NTW_WRAP) != 0 : frac_bits > base_frac_bits;
+    bool wrap1 = NTT_WEIGHT_TABLE ? (ntwE & NTW_WRAP1) != 0 : frac_bits + FRAC_BPW_HI > FRAC_BPW_HI;
+    F weight1 = i == 0 ? base : fancyMul(wrap ? baseHalf : base, fweightStep(i));
+    F weight2 = optionalHalve(fancyMul(weight1, WEIGHT_STEP), wrap1);
+#if PFA
+    { F2 pw0, pw1; if (NTT_WEIGHT_TABLE) { pfaWeightsIW(lowMe, i, line, THREAD_WEIGHTS, wrap, wrap1, &pw0, &pw1); }
+      else { pfaWeightsI(lowMe, i, line, THREAD_WEIGHTS, &pw0, &pw1); } weight1 = pw0.y; weight2 = pw1.y; }
+#endif
+    // Generate the second weight shifts
+    u32 m31_weight_shift0 = m31_weight_shift;
+    u32 m61_weight_shift0 = m61_weight_shift;
+    CF_HI32_STEP(m31_combo_step, m61_combo_step);
+    u32 m31_weight_shift1 = m31_weight_shift;
+    u32 m61_weight_shift1 = m61_weight_shift;
+    // Generate big-word/little-word flag, propagate final carry
+    bool biglit0 = frac_bits <= FRAC_BPW_HI;
+    if (NTT_WEIGHT_TABLE) {
+      m31_weight_shift0 = ntwShr31(ntwE, 0); m31_weight_shift1 = ntwShr31(ntwE, 1);
+      m61_weight_shift0 = ntwShr61(ntwE, 0); m61_weight_shift1 = ntwShr61(ntwE, 1);
+      biglit0 = ntwE & NTW_BIG0;
+    }
+    wu[i] = carryFinal(wu[i], carry[i], biglit0);
+    // With FUSE_WEIGHT_BUTTERFLY the "high" half's weights are parked here and applied by FMA in the first butterfly below
+    if (!FUSE_WEIGHT_BUTTERFLY || i < NW/2) uF2[i] = U2(weight1 * wu[i].x, weight2 * wu[i].y); else uF2[i] = U2(weight1, weight2);
+    u31[i] = U2(shl(make_Z31(wu[i].x), m31_weight_shift0), shl(make_Z31(wu[i].y), m31_weight_shift1));
+    u61[i] = U2(shl(make_Z61(wu[i].x), m61_weight_shift0), shl(make_Z61(wu[i].y), m61_weight_shift1));
+
+    // Generate weight shifts and frac_bits for next pair
+    CF_HI32_STEP(m31_combo_bigstep, m61_combo_bigstep);
+#endif
   }
 
   // To save a few F32 ops we do the first butterfly of the radix-4 or radix-8 step here using FMA to apply half of the weights (see FFT64 above).
@@ -3311,6 +3676,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
     }
   }
 
+#if WAVEFRONT_R2
 #if CF_OUT == 1
   fft_WIDTH2(ldsF2, uF2, smallTrigF2, WMUL, lowMe);
   if (gr == H / WMUL) { waitLinesRead(ready); }
@@ -3389,6 +3755,19 @@ KERNEL_CAP(G_W * WMUL) carryFused(P(T2) out, CP(T2) in, u32 posROE, P(i64) carry
   writeCarryFusedLine(u31, out31, line, lowMe);
   fft_WIDTH2(lds61, u61, smallTrig61, WMUL, lowMe);
   writeCarryFusedLine(u61, out61, line, lowMe);
+#endif
+#else
+  fft_WIDTH2(ldsF2, uF2, smallTrigF2, WMUL, lowMe);
+  if (gr == H / WMUL) { waitLinesRead(ready); }
+  writeCarryFusedLines(uF2, outF2, gr, me, line, lowMe);
+
+  dependentLaunch();   // Next kernel will be fftMiddleInFP32
+
+  fft_WIDTH2(lds31, u31, smallTrig31, WMUL, lowMe);
+  writeCarryFusedLines(u31, out31, gr, me, line, lowMe);
+
+  fft_WIDTH2(lds61, u61, smallTrig61, WMUL, lowMe);
+  writeCarryFusedLines(u61, out61, gr, me, line, lowMe);
 #endif
 }
 

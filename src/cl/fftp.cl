@@ -115,14 +115,14 @@ KERNEL(G_W) fftP(P(GF31) out, CP(Word2) in, TrigGF31 smallTrig) {
 #define combo_counter       combo.b
 
   const u64 combo_step = make_u64(bigword_weight_shift_minus1, FRAC_BPW_HI);
-  const u64 combo_bigstep = (comboFracBits(G_W * BIG_HEIGHT * 2 - 1) + make_u64((G_W * BIG_HEIGHT * 2 - 1) * bigword_weight_shift_minus1, 0)) % (31ULL << 32);
-  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1, 0xFFFFFFFF);
+  const u64 combo_bigstep = (comboFracBits(G_W * BIG_HEIGHT * 2 - 1) + make_u64((G_W * BIG_HEIGHT * 2 - 1) * bigword_weight_shift_minus1, 0)) % ((u64) 31 << 32);
+  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1 + NTT_FWD_SHIFT(31), 0xFFFFFFFF);     // See NTT_FWD_SHIFT
   weight_shift = weight_shift % 31;
 
   for (u32 i = 0; i < NW; ++i) {
     u32 p = G_W * i + me;
 #if PFA
-    combo_counter = pfaCombo(p, g, 31, bigword_weight_shift_minus1, 0);
+    combo_counter = pfaCombo(p, g, 31, bigword_weight_shift_minus1, NTT_FWD_SHIFT(31));
 #endif
     // Generate the second weight shift
     u32 weight_shift0 = weight_shift;
@@ -177,14 +177,14 @@ KERNEL(G_W) fftP(P(GF61) out, CP(Word2) in, TrigGF61 smallTrig) {
 #define combo_counter	combo.b
 
   const u64 combo_step = make_u64(bigword_weight_shift_minus1, FRAC_BPW_HI);
-  const u64 combo_bigstep = (comboFracBits(G_W * BIG_HEIGHT * 2 - 1) + make_u64((G_W * BIG_HEIGHT * 2 - 1) * bigword_weight_shift_minus1, 0)) % (61ULL << 32);
-  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1, 0xFFFFFFFF);
+  const u64 combo_bigstep = (comboFracBits(G_W * BIG_HEIGHT * 2 - 1) + make_u64((G_W * BIG_HEIGHT * 2 - 1) * bigword_weight_shift_minus1, 0)) % ((u64) 61 << 32);
+  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1 + NTT_FWD_SHIFT(61), 0xFFFFFFFF);     // See NTT_FWD_SHIFT
   weight_shift = weight_shift % 61;
 
   for (u32 i = 0; i < NW; ++i) {
     u32 p = G_W * i + me;
 #if PFA
-    combo_counter = pfaCombo(p, g, 61, bigword_weight_shift_minus1, 0);
+    combo_counter = pfaCombo(p, g, 61, bigword_weight_shift_minus1, NTT_FWD_SHIFT(61));
 #endif
     // Generate the second weight shift
     u32 weight_shift0 = weight_shift;
@@ -245,14 +245,14 @@ KERNEL(G_W) fftP(P(T2) out, CP(Word2) in, Trig smallTrig, BigTab THREAD_WEIGHTS)
 #define combo_counter       combo.b
 
   const u64 combo_step = make_u64(bigword_weight_shift_minus1, FRAC_BPW_HI);
-  const u64 combo_bigstep = (comboFracBits(G_W * BIG_HEIGHT * 2 - 1) + make_u64((G_W * BIG_HEIGHT * 2 - 1) * bigword_weight_shift_minus1, 0)) % (31ULL << 32);
-  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1, 0xFFFFFFFF);
+  const u64 combo_bigstep = (comboFracBits(G_W * BIG_HEIGHT * 2 - 1) + make_u64((G_W * BIG_HEIGHT * 2 - 1) * bigword_weight_shift_minus1, 0)) % ((u64) 31 << 32);
+  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1 + NTT_FWD_SHIFT(31), 0xFFFFFFFF);     // See NTT_FWD_SHIFT
   weight_shift = weight_shift % 31;
 
   for (u32 i = 0; i < NW; ++i) {
     u32 p = G_W * i + me;
 #if PFA
-    combo_counter = pfaCombo(p, g, 31, bigword_weight_shift_minus1, 0);
+    combo_counter = pfaCombo(p, g, 31, bigword_weight_shift_minus1, NTT_FWD_SHIFT(31));
 #endif
     // Generate the FP64 weights and the second GF31 weight shift
     T w1 = i == 0 ? base : optionalHalve(fancyMul(base, fweightStep(i)));
@@ -326,14 +326,14 @@ KERNEL(G_W) fftP(P(T2) out, CP(Word2) in, Trig smallTrig, BigTabFP32 THREAD_WEIG
 #define combo_counter       combo.b
 
   const u64 combo_step = make_u64(bigword_weight_shift_minus1, FRAC_BPW_HI);
-  const u64 combo_bigstep = (comboFracBits(G_W * BIG_HEIGHT * 2 - 1) + make_u64((G_W * BIG_HEIGHT * 2 - 1) * bigword_weight_shift_minus1, 0)) % (31ULL << 32);
-  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1, 0xFFFFFFFF);
+  const u64 combo_bigstep = (comboFracBits(G_W * BIG_HEIGHT * 2 - 1) + make_u64((G_W * BIG_HEIGHT * 2 - 1) * bigword_weight_shift_minus1, 0)) % ((u64) 31 << 32);
+  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1 + NTT_FWD_SHIFT(31), 0xFFFFFFFF);     // See NTT_FWD_SHIFT
   weight_shift = weight_shift % 31;
 
   for (u32 i = 0; i < NW; ++i) {
     u32 p = G_W * i + me;
 #if PFA
-    combo_counter = pfaCombo(p, g, 31, bigword_weight_shift_minus1, 0);
+    combo_counter = pfaCombo(p, g, 31, bigword_weight_shift_minus1, NTT_FWD_SHIFT(31));
 #endif
     // Generate the FP32 weights and the second GF31 weight shift
     F w1 = i == 0 ? base : optionalHalve(fancyMul(base, fweightStep(i)), frac_bits > base_frac_bits);
@@ -408,14 +408,14 @@ KERNEL(G_W) fftP(P(T2) out, CP(Word2) in, Trig smallTrig, BigTabFP32 THREAD_WEIG
 #define combo_counter       combo.b
 
   const u64 combo_step = make_u64(bigword_weight_shift_minus1, FRAC_BPW_HI);
-  const u64 combo_bigstep = (comboFracBits(G_W * BIG_HEIGHT * 2 - 1) + make_u64((G_W * BIG_HEIGHT * 2 - 1) * bigword_weight_shift_minus1, 0)) % (61ULL << 32);
-  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1, 0xFFFFFFFF);
+  const u64 combo_bigstep = (comboFracBits(G_W * BIG_HEIGHT * 2 - 1) + make_u64((G_W * BIG_HEIGHT * 2 - 1) * bigword_weight_shift_minus1, 0)) % ((u64) 61 << 32);
+  combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1 + NTT_FWD_SHIFT(61), 0xFFFFFFFF);     // See NTT_FWD_SHIFT
   weight_shift = weight_shift % 61;
 
   for (u32 i = 0; i < NW; ++i) {
     u32 p = G_W * i + me;
 #if PFA
-    combo_counter = pfaCombo(p, g, 61, bigword_weight_shift_minus1, 0);
+    combo_counter = pfaCombo(p, g, 61, bigword_weight_shift_minus1, NTT_FWD_SHIFT(61));
 #endif
     // Generate the FP32 weights and the second GF61 weight shift
     F w1 = i == 0 ? base : optionalHalve(fancyMul(base, fweightStep(i)), frac_bits > base_frac_bits);
@@ -490,19 +490,19 @@ KERNEL(G_W) fftP(P(T2) out, CP(Word2) in, Trig smallTrig) {
 #define m61_combo_counter   m61_combo.b
 
   const u64 m31_combo_step = make_u64(m31_bigword_weight_shift_minus1, FRAC_BPW_HI);
-  const u64 m31_combo_bigstep = (comboFracBits(G_W * BIG_HEIGHT * 2 - 1) + make_u64((G_W * BIG_HEIGHT * 2 - 1) * m31_bigword_weight_shift_minus1, 0)) % (31ULL << 32);
-  m31_combo_counter = comboFracBits(word_index) + make_u64(word_index * m31_bigword_weight_shift_minus1, 0xFFFFFFFF);
+  const u64 m31_combo_bigstep = (comboFracBits(G_W * BIG_HEIGHT * 2 - 1) + make_u64((G_W * BIG_HEIGHT * 2 - 1) * m31_bigword_weight_shift_minus1, 0)) % ((u64) 31 << 32);
+  m31_combo_counter = comboFracBits(word_index) + make_u64(word_index * m31_bigword_weight_shift_minus1 + NTT_FWD_SHIFT(31), 0xFFFFFFFF);     // See NTT_FWD_SHIFT
   m31_weight_shift = m31_weight_shift % 31;
   const u64 m61_combo_step = make_u64(m61_bigword_weight_shift_minus1, FRAC_BPW_HI);
-  const u64 m61_combo_bigstep = (comboFracBits(G_W * BIG_HEIGHT * 2 - 1) + make_u64((G_W * BIG_HEIGHT * 2 - 1) * m61_bigword_weight_shift_minus1, 0)) % (61ULL << 32);
-  m61_combo_counter = comboFracBits(word_index) + make_u64(word_index * m61_bigword_weight_shift_minus1, 0xFFFFFFFF);
+  const u64 m61_combo_bigstep = (comboFracBits(G_W * BIG_HEIGHT * 2 - 1) + make_u64((G_W * BIG_HEIGHT * 2 - 1) * m61_bigword_weight_shift_minus1, 0)) % ((u64) 61 << 32);
+  m61_combo_counter = comboFracBits(word_index) + make_u64(word_index * m61_bigword_weight_shift_minus1 + NTT_FWD_SHIFT(61), 0xFFFFFFFF);     // See NTT_FWD_SHIFT
   m61_weight_shift = m61_weight_shift % 61;
 
   for (u32 i = 0; i < NW; ++i) {
     u32 p = G_W * i + me;
 #if PFA
-    m31_combo_counter = pfaCombo(p, g, 31, m31_bigword_weight_shift_minus1, 0);
-    m61_combo_counter = pfaCombo(p, g, 61, m61_bigword_weight_shift_minus1, 0);
+    m31_combo_counter = pfaCombo(p, g, 31, m31_bigword_weight_shift_minus1, NTT_FWD_SHIFT(31));
+    m61_combo_counter = pfaCombo(p, g, 61, m61_bigword_weight_shift_minus1, NTT_FWD_SHIFT(61));
 #endif
     // Generate the second weight shifts
     u32 m31_weight_shift0 = m31_weight_shift;
@@ -588,19 +588,19 @@ KERNEL(G_W) fftP(P(T2) out, CP(Word2) in, Trig smallTrig, BigTabFP32 THREAD_WEIG
 #define m61_combo_counter   m61_combo.b
 
   const u64 m31_combo_step = make_u64(m31_bigword_weight_shift_minus1, FRAC_BPW_HI);
-  const u64 m31_combo_bigstep = (comboFracBits(G_W * BIG_HEIGHT * 2 - 1) + make_u64((G_W * BIG_HEIGHT * 2 - 1) * m31_bigword_weight_shift_minus1, 0)) % (31ULL << 32);
-  m31_combo_counter = comboFracBits(word_index) + make_u64(word_index * m31_bigword_weight_shift_minus1, 0xFFFFFFFF);
+  const u64 m31_combo_bigstep = (comboFracBits(G_W * BIG_HEIGHT * 2 - 1) + make_u64((G_W * BIG_HEIGHT * 2 - 1) * m31_bigword_weight_shift_minus1, 0)) % ((u64) 31 << 32);
+  m31_combo_counter = comboFracBits(word_index) + make_u64(word_index * m31_bigword_weight_shift_minus1 + NTT_FWD_SHIFT(31), 0xFFFFFFFF);     // See NTT_FWD_SHIFT
   m31_weight_shift = m31_weight_shift % 31;
   const u64 m61_combo_step = make_u64(m61_bigword_weight_shift_minus1, FRAC_BPW_HI);
-  const u64 m61_combo_bigstep = (comboFracBits(G_W * BIG_HEIGHT * 2 - 1) + make_u64((G_W * BIG_HEIGHT * 2 - 1) * m61_bigword_weight_shift_minus1, 0)) % (61ULL << 32);
-  m61_combo_counter = comboFracBits(word_index) + make_u64(word_index * m61_bigword_weight_shift_minus1, 0xFFFFFFFF);
+  const u64 m61_combo_bigstep = (comboFracBits(G_W * BIG_HEIGHT * 2 - 1) + make_u64((G_W * BIG_HEIGHT * 2 - 1) * m61_bigword_weight_shift_minus1, 0)) % ((u64) 61 << 32);
+  m61_combo_counter = comboFracBits(word_index) + make_u64(word_index * m61_bigword_weight_shift_minus1 + NTT_FWD_SHIFT(61), 0xFFFFFFFF);     // See NTT_FWD_SHIFT
   m61_weight_shift = m61_weight_shift % 61;
 
   for (u32 i = 0; i < NW; ++i) {
     u32 p = G_W * i + me;
 #if PFA
-    m31_combo_counter = pfaCombo(p, g, 31, m31_bigword_weight_shift_minus1, 0);
-    m61_combo_counter = pfaCombo(p, g, 61, m61_bigword_weight_shift_minus1, 0);
+    m31_combo_counter = pfaCombo(p, g, 31, m31_bigword_weight_shift_minus1, NTT_FWD_SHIFT(31));
+    m61_combo_counter = pfaCombo(p, g, 61, m61_bigword_weight_shift_minus1, NTT_FWD_SHIFT(61));
 #endif
     // Generate the FP32 weights and the second GF31 and GF61 weight shift
     F w1 = i == 0 ? base : optionalHalve(fancyMul(base, fweightStep(i)), frac_bits > base_frac_bits);

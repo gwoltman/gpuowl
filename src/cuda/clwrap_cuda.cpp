@@ -3,10 +3,7 @@
 // mapping all cl* calls to cu* equivalents via the CUDA Driver API.
 
 #include "tinycuda.h"
-#ifndef PRPLL_HAVE_NVPTXCOMPILER
-#define PRPLL_HAVE_NVPTXCOMPILER (CUDA_VERSION >= 11010 && __has_include(<nvPTXCompiler.h>))
-#endif
-#if PRPLL_HAVE_NVPTXCOMPILER
+#if NVPTXCOMPILER
 #include <nvPTXCompiler.h>
 #endif
 #include "cudawrap.h"  // For NvrtcProgram::preprocessOpenCL and compile
@@ -399,6 +396,13 @@ int clCompileProgram(cl_program prog, unsigned  /*nDevices*/, const cl_device_id
   }
   string const archOpt = "--gpu-architecture=" + arch;
 
+  // NVRTC up to 13.0.88 generates wrong code for carryFused on Blackwell (sm_100 and up) when a weight-shift constant is 0 at
+  // compile time (see NVRTC_ZERO_FIX in base.cl).  NVRTC 13.1.80 (CUDA 13.1.0) is the first release that does not, so the
+  // workaround is for NVRTC below 13.1.
+  int nvrtcMajor = 0, nvrtcMinor = 0;
+  nvrtcVersion(&nvrtcMajor, &nvrtcMinor);
+  bool const needsZeroFix = cc >= 100 && arch.starts_with("sm_") && nvrtcMajor * 100 + nvrtcMinor < 1301;
+
   // Parse OpenCL options string into NVRTC options
   // Convert OpenCL build options to NVRTC equivalents:
   //   -cl-std=CL2.0         → -std=c++17
@@ -416,6 +420,7 @@ int clCompileProgram(cl_program prog, unsigned  /*nDevices*/, const cl_device_id
   // parts of -use_fast_math (no flush-to-zero, no reduced-precision division/sqrt).
   // This is critical for FFT performance: every butterfly is multiply-add pairs.
   nvrtcOpts.emplace_back("--fmad=true");
+  if (needsZeroFix) { nvrtcOpts.emplace_back("-DNVRTC_ZERO_FIX=1"); }
 
   // NOTE: --restrict (all kernel pointers are __restrict__) was tested but causes GPU read
   // errors — some PRPLL kernels use in-place operations where in/out buffers alias.
@@ -808,7 +813,16 @@ cl_mem clCreateBuffer(cl_context  /*ctx*/, cl_mem_flags flags, size_t size, void
   auto* buf = new _cl_mem;
   buf->size = size;
   ensureContextCurrent();
-  CUresult const r = cuMemAlloc(&buf->ptr, size);
+  CUresult r{};
+  if (flags & CL_MEM_ALLOC_HOST_PTR) {
+    // Page-locked host memory, which the copy engine reads and writes directly, so a read on its own stream overlaps the
+    // kernels (from ordinary pageable memory cuMemcpyDtoHAsync is effectively synchronous).  clEnqueueMapBuffer returns it.
+    r = cuMemHostAlloc(&buf->host, size, 0);
+    if (r == CUDA_SUCCESS) { r = cuMemHostGetDevicePointer(&buf->ptr, buf->host, 0); }
+    if (r != CUDA_SUCCESS && buf->host) { cuMemFreeHost(buf->host); }
+  } else {
+    r = cuMemAlloc(&buf->ptr, size);
+  }
   if (r != CUDA_SUCCESS) {
     delete buf;
     if (err) *err = CL_MEM_OBJECT_ALLOCATION_FAILURE;
@@ -833,9 +847,28 @@ int clReleaseMemObject(cl_mem buf) {
       std::lock_guard<std::mutex> lock(g_allocatedBuffersMutex);
       g_allocatedBuffers.erase(buf);
     }
-    cuMemFree(buf->ptr);
+    if (buf->host) { cuMemFreeHost(buf->host); } else { cuMemFree(buf->ptr); }
     delete buf;
   }
+  return CL_SUCCESS;
+}
+
+// Only CL_MEM_ALLOC_HOST_PTR buffers can be mapped: their host memory stays mapped for their lifetime
+void* clEnqueueMapBuffer(cl_command_queue q, cl_mem buf, cl_bool blocking, cl_map_flags  /*flags*/, size_t offset, size_t  /*size*/,
+                         unsigned  /*nWaits*/, const cl_event*  /*waits*/, cl_event* event, int* err) {
+  if (event) *event = nullptr;
+  if (!buf || !buf->host) {
+    if (err) *err = CL_INVALID_VALUE;
+    return nullptr;
+  }
+  int const r = blocking ? clResult("clEnqueueMapBuffer", cuStreamSynchronize(q->stream)) : CL_SUCCESS;
+  if (err) *err = r;
+  return static_cast<char*>(buf->host) + offset;
+}
+
+int clEnqueueUnmapMemObject(cl_command_queue  /*q*/, cl_mem  /*buf*/, void*  /*ptr*/, unsigned  /*nWaits*/,
+                            const cl_event*  /*waits*/, cl_event* event) {
+  if (event) *event = nullptr;
   return CL_SUCCESS;
 }
 
@@ -1196,6 +1229,14 @@ int clGetDeviceInfo(cl_device_id dev, cl_device_info info, size_t size, void* va
     if (value && size >= sizeof(val)) memcpy(value, &val, sizeof(val));
     break;
   }
+  case CL_DEVICE_GLOBAL_MEM_CACHE_SIZE: {
+    int l2 = 0;
+    cuDeviceGetAttribute(&l2, CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, dev->dev);
+    u64 val = l2;
+    if (sizeRet) *sizeRet = sizeof(val);
+    if (value && size >= sizeof(val)) memcpy(value, &val, sizeof(val));
+    break;
+  }
   case CL_DEVICE_GLOBAL_MEM_SIZE: {
     size_t mem = 0;
     cuDeviceTotalMem(&mem, dev->dev);
@@ -1407,6 +1448,7 @@ CudaSmLimits cudaSmLimits() {
 #if CUDA_VERSION >= 11000
   cuDeviceGetAttribute(&m.maxBlocksPerSM, CU_DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR, dev);
   cuDeviceGetAttribute(&m.reservedSharedPerBlock, CU_DEVICE_ATTRIBUTE_RESERVED_SHARED_MEMORY_PER_BLOCK, dev);
+  cuDeviceGetAttribute(&m.maxPersistingL2, CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE, dev);
 #endif
   if (m.maxBlocksPerSM <= 0) { m.maxBlocksPerSM = 16; }   // the smallest limit of any architecture since Kepler
   return m;
@@ -1420,10 +1462,14 @@ CudaSmLimits cudaSmLimits() {
 // smemSpill adds .pragma "enable_smem_spilling" (ptxas from CUDA 13.0, sm_75 and up): the registers the limit makes ptxas spill go
 // to the block's shared memory, as far as there is room, instead of local memory.  If the JIT rejects it, the kernel is loaded without.
 
-// Compile modified register directives with the same toolkit as NVRTC.
-// A separate compiler can accept PTX newer than the installed driver's JIT.
+// Compile modified register directives with the same toolkit as NVRTC.  Used only when the program was loaded from NVRTC's CUBIN: when
+// the driver rejected that CUBIN, or there was none (PTX_VERSION, PRPLL_PTX_ONLY), it rejects this one too (an older driver
+// reports CUDA_ERROR_INVALID_IMAGE), and the driver's JIT compiles the PTX as before.  Only static CUDA builds (NVPTXCOMPILER) have it:
+// a bundled NVRTC can be newer than the driver's JIT, while a dynamic build uses the installed NVRTC and stays small.
+#if !NVPTXCOMPILER
+static bool compileLimitedPtx(const string&, string&) { return false; }
+#else
 static bool compileLimitedPtx(const string& ptx, string& cubin) {
-#if PRPLL_HAVE_NVPTXCOMPILER
   CUdevice dev;
   int major = 0, minor = 0;
   if (cuCtxGetDevice(&dev) != CUDA_SUCCESS ||
@@ -1451,12 +1497,8 @@ static bool compileLimitedPtx(const string& ptx, string& cubin) {
   }
   nvPTXCompilerDestroy(&compiler);
   return rc == NVPTXCOMPILE_SUCCESS;
-#else
-  (void)ptx;
-  cubin.clear();
-  return false;  // loadModule uses the driver's PTX JIT when no CUBIN is available.
-#endif
 }
+#endif
 
 bool cudaSetKernelRegLimit(cl_program prog, const char* kernelName, int maxRegs, int minBlocks, bool smemSpill) {
   if (!prog || !prog->moduleLoaded || (maxRegs <= 0 && minBlocks <= 0)) { return false; }
@@ -1473,6 +1515,7 @@ bool cudaSetKernelRegLimit(cl_program prog, const char* kernelName, int maxRegs,
   if (smemSpill) { ptx.insert(body + 1, pragma); }     // the pragma goes first in the entry's body
   ptx.insert(maxntid, directive);
 
+  bool const fromCubin = !prog->cubin.empty();
   prog->cubin.clear();
   moduleRelease(prog->module);   // the program's reference; kernels already created from it keep theirs
   prog->module = nullptr;
@@ -1480,13 +1523,13 @@ bool cudaSetKernelRegLimit(cl_program prog, const char* kernelName, int maxRegs,
   char jitErrorLog[8192] = {};
   CUjit_option jitOpts[] = { CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES, CU_JIT_ERROR_LOG_BUFFER };
   void* jitOptVals[] = { (void*)(size_t)sizeof(jitErrorLog), (void*)jitErrorLog };
-  compileLimitedPtx(ptx, prog->cubin);
+  if (fromCubin) { compileLimitedPtx(ptx, prog->cubin); }
   CUresult r = loadModule(prog, 2, jitOpts, jitOptVals);
   if (r != CUDA_SUCCESS && smemSpill) {
     fprintf(stderr, "%s: the JIT rejected enable_smem_spilling, loading it without (%s)\n", kernelName, jitErrorLog);
     ptx.erase(ptx.find(pragma, entry + directive.size()), pragma.size());
     jitErrorLog[0] = 0;
-    compileLimitedPtx(ptx, prog->cubin);
+    if (fromCubin) { compileLimitedPtx(ptx, prog->cubin); }
     r = loadModule(prog, 2, jitOpts, jitOptVals);
   }
   if (r != CUDA_SUCCESS) {
@@ -1660,6 +1703,21 @@ int clGraphEndRecording(cl_command_queue q, cl_graph* graph) {
 #else
   if (r == CUDA_SUCCESS) r = cuGraphInstantiate(&g->graphExec, g->graph, nullptr, nullptr, 0);
 #endif
+  if (r == CUDA_SUCCESS) {
+    size_t n = 0;
+    if (cuGraphGetNodes(g->graph, nullptr, &n) == CUDA_SUCCESS && n) {
+      std::vector<CUgraphNode> nodes(n);
+      if (cuGraphGetNodes(g->graph, nodes.data(), &n) == CUDA_SUCCESS) {
+        for (size_t i = 0; i < n; ++i) {
+          CUgraphNodeType type;
+          if (cuGraphNodeGetType(nodes[i], &type) == CUDA_SUCCESS &&
+              (type == CU_GRAPH_NODE_TYPE_KERNEL || type == CU_GRAPH_NODE_TYPE_MEMCPY || type == CU_GRAPH_NODE_TYPE_MEMSET)) {
+            ++g->kernels;
+          }
+        }
+      }
+    }
+  }
   *graph = g;
   return clResult("clGraphEndRecording", r);
 }
@@ -1877,17 +1935,15 @@ int clGraphRepeat(cl_graph original, unsigned count, int priorityMode, int creat
   ensureContextCurrent();
   *result = nullptr;
   if (!original || count < 2 || count > 256) return CL_INVALID_VALUE;
-  // Explicit config/tune settings take precedence; retain the old research
-  // environment switches only when the caller supplied the -1 sentinel.
-  if (priorityMode == -1) priorityMode = getenv("PRPLL_GRAPH_PRIORITY") ? atoi(getenv("PRPLL_GRAPH_PRIORITY")) : 0;
-  if (creationOrder == -1) creationOrder = getenv("PRPLL_GRAPH_ORDER") ? atoi(getenv("PRPLL_GRAPH_ORDER")) : 0;
+  if (priorityMode == -1) priorityMode = 0;
+  if (creationOrder == -1) creationOrder = 0;
   if (priorityMode < 0 || priorityMode > 415 || priorityMode%100 > 15 || creationOrder < 0 || creationOrder > 3) return CL_INVALID_VALUE;
   auto* g = new _cl_graph;
   g->queue = original->queue;
   CUresult r = cuGraphCreate(&g->graph, 0);
   bool chainApplied = false;
 #if CUDA_VERSION >= 12030
-  if (r == CUDA_SUCCESS) r = repeatPDLChain(original->queue->stream, original->graph, g->graph, count, priorityMode, creationOrder, &chainApplied);
+  if ((priorityMode || creationOrder) && r == CUDA_SUCCESS) r = repeatPDLChain(original->queue->stream, original->graph, g->graph, count, priorityMode, creationOrder, &chainApplied);
 #endif
   if (!chainApplied && r == CUDA_SUCCESS) {
     CUgraphNode previous = nullptr;
@@ -1908,10 +1964,12 @@ int clGraphRepeat(cl_graph original, unsigned count, int priorityMode, int creat
   if (r == CUDA_SUCCESS) r = cuGraphInstantiate(&g->graphExec, g->graph, nullptr, nullptr, 0);
 #endif
   if (r != CUDA_SUCCESS) { delete g; return clResult("clGraphRepeat", r); }
+  g->kernels = count * original->kernels;
   *result = g;
-  log("CUDA graph batch: %u serial squarings\n", count);
   return CL_SUCCESS;
 }
+
+unsigned clGraphKernelCount(cl_graph graph) { return graph ? graph->kernels : 0; }
 
 int clReleaseGraph(cl_graph graph) {
   delete graph;

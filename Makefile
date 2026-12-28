@@ -1,4 +1,4 @@
-# Use "make CUDA=1" for a CUDA build, use "make DEBUG=1" for a debug build
+# Use "make CUDA=1" for a CUDA build, use "make METAL=1" for a Metal build, use "make DEBUG=1" for a debug build
 
 # The build artifacts are put in the "build-release" subfolder (or "build-debug" for a debug build).
 
@@ -6,6 +6,7 @@
 
 DEBUG = 0
 CUDA = 0
+METAL = 0
 STATIC_RUNTIME = 0
 STATIC_CUDA = 0
 
@@ -16,8 +17,6 @@ NVRTC_ROOT ?=
 PTXC_ROOT ?=
 CUDA_ROOT_INCS = $(foreach r,$(NVRTC_ROOT) $(PTXC_ROOT),-I$(r)/include)
 CUDA_ROOT_LIBS = $(foreach r,$(NVRTC_ROOT) $(PTXC_ROOT),-L$(r)/lib)
-NVPTX_COMPILER ?= $(if $(wildcard $(addsuffix /include/nvPTXCompiler.h,$(PTXC_ROOT) /usr/local/cuda)),1,0)
-PTXC_LIBS = $(if $(filter 1,$(NVPTX_COMPILER)),-lnvptxcompiler_static)
 
 # Uncomment below as desired to set a particular compiler or force a debug build:
 # CXX = g++-12
@@ -32,13 +31,21 @@ CXX ?= g++
 ifeq ($(CUDA), 1)
  BIN=build-cuda
  CUDASRCS1 = clwrap_cuda.cpp cudawrap.cpp
- CUDAFLAGS = -DCUDA_BACKEND -DPRPLL_HAVE_NVPTXCOMPILER=$(NVPTX_COMPILER) -Isrc/cuda $(CUDA_ROOT_INCS) -I/usr/local/cuda/include
+ CUDAFLAGS = -DCUDA_BACKEND -Isrc/cuda $(CUDA_ROOT_INCS) -I/usr/local/cuda/include
  CUDAOBJS = $(CUDASRCS1:%.cpp=$(BIN)/%.o)
  ifeq ($(STATIC_CUDA), 1)
-  OPENCL_LIBS = $(CUDA_ROOT_LIBS) -L/usr/local/cuda/lib64 -Wl,--start-group -lnvrtc_static -lnvrtc-builtins_static $(PTXC_LIBS) -Wl,--end-group -lcuda -lpthread -ldl
+  # Only the static build compiles register-limited kernels with the PTX compiler (static NVRTC needs its library anyway)
+  CUDAFLAGS += -DNVPTXCOMPILER=1
+  OPENCL_LIBS = $(CUDA_ROOT_LIBS) -L/usr/local/cuda/lib64 -Wl,--start-group -lnvrtc_static -lnvrtc-builtins_static -lnvptxcompiler_static -Wl,--end-group -lcuda -lpthread -ldl
  else
-  OPENCL_LIBS = $(CUDA_ROOT_LIBS) -L/usr/local/cuda/lib64 -Wl,-rpath,'$$ORIGIN' -lnvrtc $(PTXC_LIBS) -lcuda -lpthread -ldl
+  OPENCL_LIBS = $(CUDA_ROOT_LIBS) -L/usr/local/cuda/lib64 -Wl,-rpath,'$$ORIGIN' -lnvrtc -lcuda -lpthread
  endif
+else ifeq ($(METAL), 1)
+ BIN=build-metal
+ CXX = clang++
+ CUDAFLAGS = -DMETAL_BACKEND -Isrc/metal -Werror=unguarded-availability-new
+ CUDAOBJS = $(BIN)/clwrap_metal.o $(BIN)/metal_preprocess.o
+ OPENCL_LIBS = -framework Metal -framework Foundation
 else
  BIN=build-release
  CUDAFLAGS =
@@ -53,7 +60,12 @@ endif
 COMMON_FLAGS = -Wall -Wextra $(CUDAFLAGS) -std=c++20
 
 ifeq ($(STATIC_RUNTIME),1)
- LDFLAGS += -static-libstdc++ -static-libgcc
+ IS_DARWIN_CLANG := $(if $(filter Darwin,$(HOST_OS)),$(findstring clang,$(shell $(CXX) --version 2>&1)))
+ ifneq ($(IS_DARWIN_CLANG),)
+  $(warning STATIC_RUNTIME=1 is not supported with Clang on macOS ($(CXX)); linking dynamically against system libc++)
+ else
+  LDFLAGS += -static-libstdc++ -static-libgcc
+ endif
 
  ifeq ($(findstring MINGW, $(HOST_OS)), MINGW)
 # For mingw-64 use this:
@@ -78,7 +90,7 @@ CXXFLAGS = -O3 -flto -DNDEBUG $(COMMON_FLAGS)
 
 endif
 
-SRCS1 = fs.cpp Trig.cpp TuneEntry.cpp Primes.cpp tune.cpp CycleFile.cpp TrigBufCache.cpp Event.cpp Queue.cpp TimeInfo.cpp Profile.cpp bundle.cpp Saver.cpp KernelCompiler.cpp Kernel.cpp gpuid.cpp File.cpp Proof.cpp log.cpp Worktodo.cpp common.cpp main.cpp Gpu.cpp clwrap.cpp Task.cpp timeutil.cpp Args.cpp state.cpp Signal.cpp FFTConfig.cpp AllocTrac.cpp sha3.cpp md5.cpp version.cpp
+SRCS1 = fs.cpp Trig.cpp TuneEntry.cpp Primes.cpp Pm1.cpp Pm1Bounds.cpp Pm1Prp.cpp Gcd.cpp Stage2.cpp Memlock.cpp tune.cpp CycleFile.cpp TrigBufCache.cpp Event.cpp Queue.cpp TimeInfo.cpp Profile.cpp bundle.cpp Saver.cpp KernelCompiler.cpp Kernel.cpp gpuid.cpp File.cpp Proof.cpp log.cpp Worktodo.cpp common.cpp main.cpp Gpu.cpp clwrap.cpp Task.cpp timeutil.cpp Args.cpp state.cpp Signal.cpp FFTConfig.cpp AllocTrac.cpp sha3.cpp md5.cpp version.cpp
 
 SRCS2 = test.cpp
 
@@ -108,7 +120,7 @@ $(BIN)/prpll-amd: ${OBJS}
 	$(CXX) $(LDFLAGS) $(CXXFLAGS) -o $@ ${OBJS} $(LIBPATH) -lamdocl64 -L/opt/rocm/lib
 
 clean:
-	rm -rf build-debug build-release build-cuda
+	rm -rf build-debug build-release build-cuda build-metal
 
 $(BIN)/%.o : src/%.cpp $(DEPDIR)/%.d
 	$(COMPILE.cc) $(OUTPUT_OPTION) $<
@@ -118,10 +130,18 @@ $(BIN)/%.o : src/cuda/%.cpp $(DEPDIR)/%.d
 	$(COMPILE.cc) $(OUTPUT_OPTION) $<
 	$(POSTCOMPILE)
 
+$(BIN)/%.o : src/metal/%.cpp $(DEPDIR)/%.d
+	$(COMPILE.cc) $(OUTPUT_OPTION) $<
+	$(POSTCOMPILE)
+
+$(BIN)/%.o : src/metal/%.mm $(DEPDIR)/%.d
+	$(COMPILE.cc) -fobjc-arc $(OUTPUT_OPTION) $<
+	$(POSTCOMPILE)
+
 # src/bundle.cpp is just a wrapping of the OpenCL sources (*.cl) as a C string (as well as the CUDA OpenCL translation code)
 
-src/bundle.cpp: genbundle.sh src/cuda/*.cuh src/cl/*.cl
-	bash genbundle.sh $^ > src/bundle.cpp
+src/bundle.cpp: genbundle.sh src/cuda/*.cuh src/cl/*.cl src/cl/gcd/*.cl
+	bash genbundle.sh $(filter-out src/cl/gcd/%,$^) -- $(filter src/cl/gcd/%,$^) > src/bundle.cpp
 
 $(DEPDIR)/%.d: ;
 .PRECIOUS: $(DEPDIR)/%.d

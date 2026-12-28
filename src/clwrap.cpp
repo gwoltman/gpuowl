@@ -17,6 +17,8 @@
 #include <atomic>
 #include <sstream>
 #include <algorithm>
+#include <map>
+#include <mutex>
 
 using namespace std;
 
@@ -59,10 +61,14 @@ public:
   }
 };
 
+[[noreturn]] static void throwGpuError(int err, const char *file, int line, const char *func, string_view mes) {
+  throw gpu_error(err, file, line, func, mes);
+}
+
 void check(int err, const char *file, int line, const char *func, string_view mes) {  
-  if (err != CL_SUCCESS) {
+  if (err != CL_SUCCESS) [[unlikely]] {
     // log("CL error %s (%d) %s\n", errMes(err).c_str(), err, mes.c_str());
-    throw gpu_error(err, file, line, func, mes);
+    throwGpuError(err, file, line, func, mes);
   }
 }
 
@@ -79,7 +85,7 @@ string getBdfFromDevice(cl_device_id id) {
   try {
     GET_INFO(id, CL_DEVICE_TOPOLOGY_AMD, top);
     snprintf(topology, sizeof(topology), "%02x:%02x.%x",
-             (unsigned) (unsigned char) top.pcie.bus, (unsigned) top.pcie.device, (unsigned) top.pcie.function);
+             (unsigned) (unsigned char) top.pcie.bus, (unsigned) (unsigned char) top.pcie.device, (unsigned) (unsigned char) top.pcie.function);
   } catch (const gpu_error& err) {
   }
   return topology;
@@ -103,7 +109,7 @@ vector<cl_device_id> getAllDeviceIDs() {
     unsigned n = 0;
     auto kind = false ? CL_DEVICE_TYPE_GPU : CL_DEVICE_TYPE_ALL;
     err = clGetDeviceIDs(platforms[i], kind, 64, devices, &n);
-    if (err != CL_SUCCESS) {
+    if (err != CL_SUCCESS) [[unlikely]] {
       continue;
     }
     for (unsigned k = 0; k < n; ++k) { ret.push_back(devices[k]); }
@@ -226,6 +232,16 @@ u64 getLocalMemSize(cl_device_id id) {
   return size;
 }
 
+u64 getL2CacheSize(cl_device_id id) {
+  try {
+    u64 size = 0;
+    GET_INFO(id, CL_DEVICE_GLOBAL_MEM_CACHE_SIZE, size);
+    return size >= (1 << 20) ? size : 0;      // ROCm reports a Radeon VII's 16KB L1 (its L2 is 4MB)
+  } catch (const gpu_error& err) {
+    return 0;
+  }
+}
+
 u32 getAmdSimdPerComputeUnit(cl_device_id id) {
   try {
     u32 n = 0;
@@ -269,6 +285,29 @@ GetKernelInfoAMD getKernelInfoAMD(cl_device_id id) {
 }
 
 bool amdHasKernelInfo(cl_device_id id) { return getKernelInfoAMD(id) != nullptr; }
+
+// The AMD Windows driver's HSAIL compiler (e.g. OpenCL "3444.0 (PAL,HSAIL)" on a Radeon VII) warns "unknown attribute
+// 'amdgpu_waves_per_eu' ignored" and compiles without the cap:  there the register limits (REGxxxx, and the default cap of the
+// Vega in-place middle kernels) do nothing, and -tune would time identical kernels.  A probe kernel with the attribute tells.
+bool amdHonorsRegisterLimits(cl_context context, cl_device_id id) {
+  static std::mutex m;
+  static std::map<cl_device_id, bool> known;
+  std::lock_guard const lock{m};
+  if (auto it = known.find(id); it != known.end()) { return it->second; }
+  bool ok = false;
+  if (Program probe = loadSource(context,
+        "kernel __attribute__((reqd_work_group_size(64, 1, 1), amdgpu_waves_per_eu(2))) void probe(global int* p) { p[get_global_id(0)] = 1; }\n")) {
+    bool const built = clBuildProgram(probe.get(), 1, &id, "", nullptr, nullptr) == CL_SUCCESS;
+    string const mes = getBuildLog(probe.get(), id);
+    ok = built && mes.find("amdgpu_waves_per_eu") == string::npos;
+  }
+  if (!ok) {
+    log("This OpenCL compiler ignores amdgpu_waves_per_eu:  the AMD register limits (REGxxxx in tune.txt) have no effect, "
+        "and -tune leaves them out\n");
+  }
+  known[id] = ok;
+  return ok;
+}
 
 KernelResources amdKernelResources(cl_kernel k, cl_device_id id) {
   KernelResources r{-1, 0, 0, 0};
@@ -489,6 +528,15 @@ cl_mem makeBuf_(cl_context context, unsigned kind, size_t size, const void *ptr)
   return buf;
 }
 
+void* mapBuf(cl_queue q, cl_mem buf, size_t size) {
+  int err;
+  void* const ptr = clEnqueueMapBuffer(q, buf, true, CL_MAP_READ | CL_MAP_WRITE, 0, size, 0, nullptr, nullptr, &err);
+  CHECK2(err, "clEnqueueMapBuffer");
+  return ptr;
+}
+
+void unmapBuf(cl_queue q, cl_mem buf, void* ptr) { CHECK1(clEnqueueUnmapMemObject(q, buf, ptr, 0, nullptr, nullptr)); }
+
 cl_queue makeQueue(cl_device_id d, cl_context c, bool isProfile) {
   int err;
   cl_queue_properties props[4] = {0};
@@ -511,12 +559,11 @@ void finish(cl_queue q) { CHECK1(clFinish(q)); }
 EventHolder run(cl_queue queue, cl_kernel kernel,
                 size_t groupSizeX, size_t workSizeX, size_t workSizeY,
                 vector<cl_event>&& waits,
-                const string &name, bool genEvent, size_t offsetX) {
+                const string &name, bool genEvent) {
   cl_event event{};
   size_t workSizes[2] = {workSizeX, workSizeY};
   size_t groupSizes[2] = {groupSizeX, 1};
-  size_t offsets[2] = {offsetX, 0};
-  CHECK2(clEnqueueNDRangeKernel(queue, kernel, workSizeY == 1 ? 1 : 2, offsetX ? offsets : nullptr, workSizes, groupSizes,
+  CHECK2(clEnqueueNDRangeKernel(queue, kernel, workSizeY == 1 ? 1 : 2, nullptr, workSizes, groupSizes,
                                 u32(waits.size()), waits.empty() ? 0 : waits.data(), genEvent ? &event : nullptr),
          name.c_str());
   return genEvent ? EventHolder{event} : EventHolder{};
@@ -654,6 +701,7 @@ bool clIsGraphSupported(cl_device_id) { return 0; }
 int clGraphBeginRecording(cl_command_queue) { return CL_INVALID_VALUE; }
 int clGraphEndRecording(cl_command_queue, cl_graph*) { return CL_INVALID_VALUE; }
 int clGraphLaunch(cl_graph) { return CL_INVALID_VALUE; }
-int clGraphRepeat(cl_graph, unsigned, int, int, cl_graph*) { return CL_INVALID_VALUE; }
+int clGraphRepeat(cl_graph, unsigned, cl_graph*) { return CL_INVALID_VALUE; }
+unsigned clGraphKernelCount(cl_graph) { return 0; }
 int clReleaseGraph(cl_graph) { return CL_INVALID_VALUE; }
 #endif

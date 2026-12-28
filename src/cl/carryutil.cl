@@ -46,7 +46,7 @@ u64 OVERLOAD ulowBits(u64 u, u32 bits) { return ulowBits((i64) u, bits); }
 u32 OVERLOAD ulowFixedBits(i32 u, const u32 bits) { if (bits == 32) return u; return u & ((1 << bits) - 1); }
 u32 OVERLOAD ulowFixedBits(u32 u, const u32 bits) { return ulowFixedBits((i32) u, bits); }
 // Return unsigned low bits where number of bits is known at compile time (number of bits can be 0 to 64)
-u64 OVERLOAD ulowFixedBits(i64 u, const u32 bits) { return u & ((1LL << bits) - 1); }
+u64 OVERLOAD ulowFixedBits(i64 u, const u32 bits) { return u & (((i64) 1 << bits) - 1); }
 u64 OVERLOAD ulowFixedBits(u64 u, const u32 bits) { return ulowFixedBits((i64) u, bits); }
 
 // Return signed low bits (number of bits must be between 1 and 31)
@@ -81,7 +81,7 @@ i32 OVERLOAD lowFixedBits(i32 u, const u32 bits) { if (bits == 32) return u; ret
 i32 OVERLOAD lowFixedBits(u32 u, const u32 bits) { return lowFixedBits((i32)u, bits); }
 // Return signed low bits where number of bits is known at compile time (number of bits can be 1 to 63).  The two versions are the same speed on TitanV.
 i64 OVERLOAD lowFixedBits(i64 u, const u32 bits) { if (bits <= 32) return lowFixedBits((i32) u, bits); return ((u << (64 - bits)) >> (64 - bits)); }
-//i64 OVERLOAD lowFixedBits(i64 u, const u32 bits) { if (bits <= 32) return lowFixedBits((i32) u, bits); return (i64) ulowFixedBits(u, bits - 1) - (u & (1LL << (bits - 1))); }
+//i64 OVERLOAD lowFixedBits(i64 u, const u32 bits) { if (bits <= 32) return lowFixedBits((i32) u, bits); return (i64) ulowFixedBits(u, bits - 1) - (u & ((i64) 1 << (bits - 1))); }
 i64 OVERLOAD lowFixedBits(u64 u, const u32 bits) { return lowFixedBits((i64)u, bits); }
 
 // Extract 32 bits from a 64-bit value (starting bit offset can be 0 to 31)
@@ -105,7 +105,7 @@ bool test(u32 bits, u32 pos) { return (bits >> pos) & 1; }
 
 #if FFT_FP64
 // Rounding constant: 3 * 2^51, See https://stackoverflow.com/questions/17035464
-#define RNDVAL (3.0 * (1ull << 51))
+#define RNDVAL (3.0 * ((u64) 1 << 51))
 
 // Convert a double to long efficiently.  Double must be in RNDVAL+integer format.
 i64 RNDVALdoubleToLong(double d) {
@@ -155,7 +155,7 @@ float OVERLOAD boundCarry(i64 c) {
 float OVERLOAD boundCarry(i96 c) { return ldexp(fabs((float) (i64) i96_hi64(c)), -32); }
 
 #if STATS || ROE
-void updateStats(local u32 *lds, u32 num_threads, u32 num_blocks, global uint *bufROE, u32 posROE, float roundMax) {
+void updateStats(local u32 *lds, u32 num_threads, u32 num_blocks, global uint *bufROE, float roundMax) {
   assert(roundMax >= 0);
   u32 me = get_local_id(0);
   u32 u32RoundMax = as_uint(roundMax);
@@ -182,10 +182,10 @@ void updateStats(local u32 *lds, u32 num_threads, u32 num_blocks, global uint *b
     num_threads /= 2;
   }
 
-  // The bufROE entry to update is stored in the first bufROE entry.  This value used to be passed into carryFused as an argument.
-  // CUDA graphs don't allow arguments to change.  Thus, calculating posROE and storing it in bufROE works better.
+  // The bufROE entry to update is stored in the first bufROE entry.  It is kept on the GPU rather than passed in as an argument
+  // because CUDA graphs don't allow arguments to change.
   if (me < num_threads) {
-    posROE = bufROE[0];
+    u32 posROE = bufROE[0];
     // The buffer holds STATS_SIZE samples.  The host resets the position only when it reads the samples, and the LL and
     // CERT loops never read the carry statistics, so once the buffer is full stop recording rather than write past it.
     if (posROE < STATS_SIZE) {
@@ -511,30 +511,59 @@ Word OVERLOAD carryStepSignedSloppy(i32 x, i32 *outCarry, bool isBigWord) {
 
 
 
+// ZEROMEAN (type 53): the balanced range [-2^(b-1), 2^(b-1)) gives every word a mean of -1/2, a coherent DC term of ~N/4..N/2
+// that sets an ROE floor proportional to N in the FP32 FFT (at 896K words ~0.38 at any bpw).  With zero-mean words a word whose tie bit
+// h is 1 takes the range (-2^(b-1), 2^(b-1)] instead: w = carryStep(x - h) + h, so x - w, and hence the carry, is exact.  The tie
+// bits are a pure function of the word index (carryA and carryB agree), so the stored words stay canonical for the bitwise Gerbicz
+// compare (isEqual); the host reads any signed words and writes the [-2^(b-1), 2^(b-1)) form, which holds the same values.
+// The tie bits must look random along the words: alternating ties (j & 1) only move the DC term to x - i*y, and one multiply
+// (top bit of j * K) leaves a spike at another frequency.  The tie bit is bit 0 of the lowbias32 hash of the word index.  (One hash per
+// word pair, x and y taking two of its bits, models as well and has fewer operations, but was no faster on an RTX 5090 in carryA,
+// and its kCarryAROE was 5% slower at 2M words.)
+// Always on for type 53 (FFT32) and not a -use option; on the hybrids the data term (20+ bpw) dwarfs the DC term, so it gains nothing
+// there.  The host's Gpu::writeIn writes its words in the same form when FFT_TYPE == FFT32.
+#define ZM (FFT_TYPE == FFT32)
+#if ZM
+// zmPair(j): the tie bits of the word pair at j (x's word index): x's in bit 0, y's in bit 1
+u32 zmLb(u32 j) { j ^= j >> 16; j *= 0x7feb352du; j ^= j >> 15; j *= 0x846ca68bu; j ^= j >> 16; return j & 1; }
+u32 zmPair(u32 j) { return zmLb(j) | (zmLb(j + 1) << 1); }
+i32 OVERLOAD zmSub(i32 x, u32 h) { return x - (i32) h; }
+i64 OVERLOAD zmSub(i64 x, u32 h) { return x - (i64) h; }
+i96 OVERLOAD zmSub(i96 x, u32 h) { return sub(x, (i32) h); }
+i128 OVERLOAD zmSub(i128 x, u32 h) { return sub(x, (i64) h); }
+// h: zmPair(j) for x, zmPair(j) >> 1 for y
+#define CARRYSTEP_ZM(x, c, big, h) (carryStep(zmSub((x), (h) & 1), (c), (big)) + (Word) ((h) & 1))
+#else
+#define zmPair(j) 0u
+#define CARRYSTEP_ZM(x, c, big, h) ((void) (h), carryStep((x), (c), (big)))
+#endif
+
 // Carry propagation from word and carry.  Used by carryB.cl.
 // carryWordLast: the same for the last word pair of a carryB group, adding the carry out of the first word into the second without
 // normalizing it.  carryIsZero: true if the carry is zero.
 #if FFT_TYPE == FFT323161
-Word2 carryWord(Word2 a, CarryABM* carry, bool b1, bool b2) {
-  a.x = carryStep(add(make_i128(*carry), (i64) a.x), carry, b1);
-  a.y = carryStep(add(make_i128(*carry), (i64) a.y), carry, b2);
+Word2 carryWord(Word2 a, CarryABM* carry, bool b1, bool b2, u32 j) {
+  u32 zh = zmPair(j);
+  a.x = CARRYSTEP_ZM(add(make_i128(*carry), (i64) a.x), carry, b1, zh);
+  a.y = CARRYSTEP_ZM(add(make_i128(*carry), (i64) a.y), carry, b2, zh >> 1);
   return a;
 }
-Word2 carryWordLast(Word2 a, CarryABM carry, bool b1) {
+Word2 carryWordLast(Word2 a, CarryABM carry, bool b1, u32 j) {
   i64 c;      // The carry out of one word fits in an i64
-  a.x = carryStep(add(make_i128(carry), (i64) a.x), &c, b1);
+  a.x = CARRYSTEP_ZM(add(make_i128(carry), (i64) a.x), &c, b1, zmPair(j));
   a.y += c;
   return a;
 }
 bool carryIsZero(CarryABM c) { return (i96_lo64(c) | i96_hi32(c)) == 0; }
 #else
-Word2 carryWord(Word2 a, CarryABM* carry, bool b1, bool b2) {
-  a.x = carryStep(a.x + *carry, carry, b1);
-  a.y = carryStep(a.y + *carry, carry, b2);
+Word2 carryWord(Word2 a, CarryABM* carry, bool b1, bool b2, u32 j) {
+  u32 zh = zmPair(j);
+  a.x = CARRYSTEP_ZM(a.x + *carry, carry, b1, zh);
+  a.y = CARRYSTEP_ZM(a.y + *carry, carry, b2, zh >> 1);
   return a;
 }
-Word2 carryWordLast(Word2 a, CarryABM carry, bool b1) {
-  a.x = carryStep(a.x + carry, &carry, b1);
+Word2 carryWordLast(Word2 a, CarryABM carry, bool b1, u32 j) {
+  a.x = CARRYSTEP_ZM(a.x + carry, &carry, b1, zmPair(j));
   a.y += carry;
   return a;
 }

@@ -61,6 +61,7 @@ jobs:
           README.*
           LICENSE
           tools/*
+          docs/*
           build-release/*
 
   Linux-CUDA:
@@ -122,6 +123,7 @@ jobs:
           README.*
           LICENSE
           tools/*
+          docs/*
           build-cuda/*
 
   Windows-OpenCL:
@@ -155,6 +157,7 @@ jobs:
           README.*
           LICENSE
           tools/*
+          docs/*
           build-msvc/OpenCL/Release/*
 
   Windows-CUDA:
@@ -190,11 +193,53 @@ jobs:
           README.*
           LICENSE
           tools/*
+          docs/*
           build-msvc/CUDA/Release/*
+  macOS-Metal:
+    name: macOS Metal
 
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [macos-26-intel, macos-latest]
+      fail-fast: false
+    env:
+      CXX: clang++
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+        fetch-tags: true
+    - name: Script
+      run: |
+        $CXX --version
+        make METAL=1 -j "$(sysctl -n hw.ncpu)"
+        cd build-metal
+        rm -f -- *.o
+        ./prpll -h
+    - uses: actions/upload-artifact@v7
+      with:
+        name: PRPLL-NTT_macOS_${{ endsWith(matrix.os, '-intel') && 'x64' || 'arm' }}_metal
+        path: |
+          README.*
+          LICENSE
+          tools/*
+          docs/*
+          build-metal/prpll
   deploy:
     name: Deploy
-    needs: [Linux-OpenCL, Linux-CUDA, Windows-OpenCL, Windows-CUDA]
+    needs: [Linux-OpenCL, Linux-CUDA, Windows-OpenCL, Windows-CUDA, macOS-Metal]
+    # Tags and master only: a manual run from any other branch builds everything but must not publish it.  A tag push
+    # deploys, and so does a manual run started on a tag or on master ("Use workflow from"); a master build carries the
+    # version git describe gives it, e.g. v8.0-57-g6cb4c12.
+    if: startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/master'
+    # The uploaded file names carry no version, so two deploys at once would overwrite each other's files in whatever
+    # order they finish: run them one at a time (a deploy in progress finishes; of several waiting, only the newest runs).
+    # Builds are not serialized, only this upload.
+    concurrency:
+      group: ${{ github.workflow }}-deploy
+      cancel-in-progress: false
 
     runs-on: ubuntu-latest
     steps:
@@ -211,10 +256,10 @@ jobs:
             (
                 cd "$DIR"
                 if [[ $DIR == PRPLL-NTT_Windows_* ]]; then
-                    zip -r "../${DIR%/}.zip" -- README.* LICENSE tools/
+                    zip -r "../${DIR%/}.zip" -- README.* LICENSE tools/ docs/
                     zip -j "../${DIR%/}.zip" -- build-msvc/*/Release/*
                 else
-                    tar -czf "../${DIR%/}.tar.gz" --transform='s|^build-[^/]*/||' README.* LICENSE tools/ build-*/*
+                    tar -czf "../${DIR%/}.tar.gz" --transform='s|^build-[^/]*/||' README.* LICENSE tools/ docs/ build-*/*
                 fi
             )
         done

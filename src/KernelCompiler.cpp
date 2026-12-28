@@ -20,7 +20,6 @@
 #include <sstream>
 #include <map>
 #include <mutex>
-#include <regex>
 #include <set>
 
 using namespace std;
@@ -29,6 +28,8 @@ namespace fs = std::filesystem;
 // Implemented in bundle.cpp
 const std::vector<const char*>& getClFileNames();
 const std::vector<const char*>& getClFiles();
+const std::vector<const char*>& getGcdClFileNames();
+const std::vector<const char*>& getGcdClFiles();
 
 static_assert(sizeof(Program) == sizeof(cl_program));
 
@@ -38,7 +39,7 @@ static_assert(sizeof(Program) == sizeof(cl_program));
 // * -fno-bin-llvmir
 // * various: -fno-bin-source -fno-bin-amdil
 
-#ifndef CUDA_BACKEND
+#if !defined(CUDA_BACKEND) && !defined(METAL_BACKEND)
 // Does the device's compiler accept this -cl-std?  Compiles an empty kernel with just that option.
 static bool acceptsClStd(cl_context context, cl_device_id deviceId, const string& clStd) {
   Program probe = loadSource(context, "kernel void probe() {}\n");
@@ -135,7 +136,7 @@ static void removeFiles(const vector<fs::path>& files) {
 
 // Whether the AMD OpenCL runtime was asked, through the environment, to save its temporary files (see isCompilerTempName)
 static bool runtimeSavesTemps() {
-#ifdef CUDA_BACKEND
+#if defined(CUDA_BACKEND) || defined(METAL_BACKEND)
   return false;
 #else
   for (const char* var : {"AMD_OCL_BUILD_OPTIONS_APPEND", "AMD_OCL_LINK_OPTIONS_APPEND"}) {
@@ -149,14 +150,28 @@ static bool runtimeSavesTemps() {
 // Where -v 10 saves each kernel's assembly (AMD) or PTX (CUDA), rather than in the working directory
 static const char KERNEL_DUMP_DIR[] = "kernel-dump";
 
-// In OpenCL C long long is a 128-bit type, so every "ull" literal (in the kernels and in the host's -D values) makes the
-// arithmetic around it 128-bit.  Mesa rusticl translates the kernels to SPIR-V without optimizing that away, cannot handle
-// 128-bit integers, and aborts the whole process ("InvalidBitWidth: Invalid bit width in input: 128").  Every such literal
-// fits in 64 bits, so there the long long literals are narrowed to long, and base.cl/math.cl are told (NO_INT128) to avoid
-// their 128-bit types too.
-static string narrowLongLongLiterals(const string& s) {
-  static const regex longLongLiteral{R"(\b(0[xX][0-9a-fA-F]+|[0-9]+)([uU]?)[lL][lL]\b)"};
-  return regex_replace(s, longLongLiteral, "$1$2L");
+// The MULTIPLY_DELTA blocks of a PRP kernel file (each from a line "#if MULTIPLY_DELTA" to the next "#endif", no other directive
+// inside) are compiled only into P-1 kernels (pm1tailmul.cl defines MULTIPLY_DELTA).  The text without them goes into contextHash, so
+// that adding or changing them leaves the cached PRP kernels valid; `removed` collects them, for the pm1 kernels' keys.
+static string withoutDeltaBlocks(const string& src, const string& fileName, string& removed) {
+  string out;
+  bool inBlock = false;
+  for (size_t pos = 0; pos < src.size();) {
+    size_t const nl = src.find('\n', pos);
+    size_t const end = nl == string::npos ? src.size() : nl + 1;
+    string_view const line{src.data() + pos, end - pos};
+    size_t const first = line.find_first_not_of(" \t");
+    bool const directive = first != string_view::npos && line[first] == '#';
+    bool const opens = !inBlock && directive && line.substr(first).starts_with("#if MULTIPLY_DELTA");
+    if (inBlock && directive && !line.substr(first).starts_with("#endif")) {
+      throw std::runtime_error(fileName + ": a MULTIPLY_DELTA block may not contain another directive: " + string(line));
+    }
+    (opens || inBlock ? removed : out) += line;
+    if (opens) { inBlock = true; } else if (inBlock && directive) { inBlock = false; }
+    pos = end;
+  }
+  if (inBlock) { throw std::runtime_error(fileName + ": unterminated MULTIPLY_DELTA block"); }
+  return out;
 }
 
 KernelCompiler::~KernelCompiler() {
@@ -165,13 +180,13 @@ KernelCompiler::~KernelCompiler() {
 #endif
 }
 
-KernelCompiler::KernelCompiler(const Args& args, const Context* context, const string& clArgs) :
+KernelCompiler::KernelCompiler(const Args& args, const Context* context, const string& clArgs, bool gcdBundle) :
   cacheDir{args.cacheDir.string()},
   context{context->get()},
   linkArgs{},   // no compile-only options here: clLinkProgram accepts only linker options (POCL enforces it)
   baseArgs{},
   useCache{args.useCache},
-  useMemCache{args.doTune || args.doZtune || args.doCtune || args.carryTune},
+  useMemCache{args.doTune || args.doZtune || args.carryTune},
   verbose{args.verbose},
   saveTemps{runtimeSavesTemps()},
   // main() re-execs with the compiler options set (Linux, AMD); otherwise the user may have set them (e.g. on Windows)
@@ -191,6 +206,7 @@ KernelCompiler::KernelCompiler(const Args& args, const Context* context, const s
           "after each compile\n");
     }
   }
+#ifndef METAL_BACKEND
   // The probe compiles leave -save-temps files too; drop them.
   DirSnapshot const before = saveTemps ? snapshotDir() : DirSnapshot{};
   if (!acceptsClStd(context->get(), deviceId, "CL2.0") && acceptsClStd(context->get(), deviceId, "CL3.0")) {
@@ -198,6 +214,7 @@ KernelCompiler::KernelCompiler(const Args& args, const Context* context, const s
     log("OpenCL C 2.0 is not available on this device; compiling the kernels as OpenCL C 3.0\n");
   }
   if (saveTemps) { removeFiles(newCompilerTemps(before)); }
+#endif
   if (isAmdGpu(deviceId)) {
     maxWaves = maxWavesPerSimd(getDeviceName(deviceId));
     simdPerCU = int(getAmdSimdPerComputeUnit(deviceId));
@@ -206,36 +223,55 @@ KernelCompiler::KernelCompiler(const Args& args, const Context* context, const s
   }
 #endif
   baseArgs = "-cl-finite-math-only -cl-std=" + clStd + ' ' + clArgs;
-  // Intel's OpenCL compiler can crash on the optional 128-bit integer path.
-  // Select the existing 64-bit arithmetic implementation before compiling it.
-  // CUDA's C++ long long is 64-bit and must keep its original literal handling.
-  bool intelOpenCL = false;
-#ifndef CUDA_BACKEND
-  u32 vendor = 0;
-  intelOpenCL = clGetDeviceInfo(deviceId, CL_DEVICE_VENDOR_ID, sizeof(vendor), &vendor, nullptr) == CL_SUCCESS && vendor == 0x8086;
-#endif
+  // Mesa rusticl translates the kernels to SPIR-V without optimizing 128-bit integer arithmetic away, cannot handle it, and aborts
+  // the whole process ("InvalidBitWidth: Invalid bit width in input: 128").  NO_INT128 tells base.cl/math.cl to avoid their 128-bit
+  // types.  (In OpenCL C long long is 128 bits:  hence no ll/ull literals in the kernels or in the host's -D values, which give
+  // 64-bit literals a bare u suffix, and a cast where an overload or a shift needs 64 bits.)
+  // Rusticl is detected, other drivers with the same limitation can be handled with -use NO_INT128=1
   bool const askedNoInt128 = clArgs.find("-DNO_INT128=1") != string::npos;
-  bool const noInt128 = askedNoInt128 || isRusticl(deviceId) || intelOpenCL;
-  if (noInt128) { baseArgs = narrowLongLongLiterals(baseArgs) + (askedNoInt128 ? "" : " -DNO_INT128=1"); }
+  if (!askedNoInt128 && isRusticl(deviceId)) { baseArgs += " -DNO_INT128=1"; }
 
   string const hw = getDriverVersion(deviceId) + ':' + getDeviceName(deviceId);
+#ifdef METAL_BACKEND
+  if (args.verbose) { log("Metal: %s, args %s\n", hw.c_str(), baseArgs.c_str()); }
+#else
   if (args.verbose) { log("OpenCL: %s, args %s\n", hw.c_str(), baseArgs.c_str()); }
+#endif
 
   SHA3 hasher;
   hasher.update(hw);
   hasher.update(baseArgs);
 
-  auto& clNames = getClFileNames();
-  auto& clFiles = getClFiles();
+  // The GCD bundle starts with the main bundle's first file, the CUDA compatibility header (build() skips it on OpenCL)
+  vector<const char*> clNames = getClFileNames(), clFiles = getClFiles();
+  if (gcdBundle) {
+    clNames.resize(1);
+    clFiles.resize(1);
+    clNames.insert(clNames.end(), getGcdClFileNames().begin(), getGcdClFileNames().end());
+    clFiles.insert(clFiles.end(), getGcdClFiles().begin(), getGcdClFiles().end());
+  }
   assert(clNames.size() == clFiles.size());
+  clSourceNames = clNames;
   int const n = int(clNames.size());
+  string deltaBlocks;    // see withoutDeltaBlocks
   for (int i = 0; i < n; ++i) {
-    string const src = noInt128 ? narrowLongLongLiterals(clFiles[i]) : string(clFiles[i]);
+    string const src{clFiles[i]};
     files.emplace_back(clNames[i], src);
     clSources.push_back(loadSource(context->get(), src));
 
+    // The P-1 kernel files (pm1*.cl) are not in the hash of the context, so that adding or changing them leaves the cached PRP
+    // kernels valid:  their text goes into the key of their own kernels instead (see loadAux).  The P-1 kernels use two ways to stay
+    // out of PRP's keys:  stage 2's pm1stage2.cl is in the main bundle under this name rule, since it needs the transform's defines
+    // and base.cl / math.cl;  the GCD kernels (src/cl/gcd, self-contained, no transform defines) are a bundle of their own (gcdBundle).
+    if (string_view(clNames[i]).starts_with("pm1")) {
+      ownHash[clNames[i]] = SHA3::hash(src)[0];
+      continue;
+    }
     hasher.update(clNames[i]);
-    hasher.update(src);
+    hasher.update(withoutDeltaBlocks(src, clNames[i], deltaBlocks));
+  }
+  if (!deltaBlocks.empty()) {
+    for (auto& [name, h] : ownHash) { h = SHA3::hash(h, deltaBlocks)[0]; }
   }
   contextHash = std::move(hasher).finish()[0];
   // log("OpenCL %d files, hash %016" PRIx64 "\n", n, contextHash);
@@ -354,12 +390,12 @@ Program KernelCompiler::build(const string& fileName, const string& extraArgs) c
 
 #ifdef CUDA_BACKEND
   int err = clCompileProgram(p1.get(), 1, &deviceId, args.c_str(),
-                             u32(clSources.size()), (const cl_program*) (clSources.data()), getClFileNames().data(),
+                             u32(clSources.size()), (const cl_program*) (clSources.data()), clSourceNames.data(),
                              nullptr, nullptr);
 #else
   // Skip first file (opencl_compat.cuh) if this is a standard openCL application rather than a CUDA translation
   int err = clCompileProgram(p1.get(), 1, &deviceId, args.c_str(),
-                             u32(clSources.size())-1, (const cl_program*) (clSources.data()+1), getClFileNames().data()+1,
+                             u32(clSources.size())-1, (const cl_program*) (clSources.data()+1), clSourceNames.data()+1,
                              nullptr, nullptr);
 #endif
   if (string const mes = getBuildLog(p1.get(), deviceId); !mes.empty()) { log("%s\n", mes.c_str()); }
@@ -526,7 +562,9 @@ KernelHolder KernelCompiler::loadAux(const string& fileName, const string& kerne
 
   Program program;
   string cacheFile;
-  u64 const key = SHA3::hash(contextHash, fileName, kernelName, compileArgs)[0];
+  auto const own = ownHash.find(fileName);
+  u64 const key = own == ownHash.end() ? SHA3::hash(contextHash, fileName, kernelName, compileArgs)[0]
+                                       : SHA3::hash(contextHash, own->second, fileName, kernelName, compileArgs)[0];
 
   if (useCache) {
     string const f = kernelName + '-' + to_hex(key);
@@ -601,7 +639,7 @@ KernelHolder KernelCompiler::loadAux(const string& fileName, const string& kerne
 void KernelCompiler::declare(const string& kernelName, const string& args) { declaredArgs[kernelName].push_back(args); }
 
 std::future<KernelHolder> KernelCompiler::load(const string& fileName, const string& kernelName, const string& args) const {
-#ifdef CUDA_BACKEND
+#if defined(CUDA_BACKEND) || defined(METAL_BACKEND)
   // NVRTC compiles independently per thread, so the ~36 kernels of a Gpu
   // compile in parallel — bounded to the core count and to eight: each
   // NVRTC instance holds a few hundred MB while it runs, so 36 at once, or

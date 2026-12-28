@@ -1,35 +1,5 @@
 PRPLL "purrple cat[egorizer]"
 
-CUDA execution tuning (integer optimization build)
---------------------------------------------------
-
-An ordinary ./prpll -tune now measures and saves GRAPH_BATCH, GRAPH_TAIL,
-L2PERSIST, L2PERSISTPCT, PDL and PDL_EARLY automatically. For M31/M61 transforms
-it also searches NTT_WEIGHT_TABLE, INPLACE_TILE31/61 and NTT_TRANSPOSE31/61.
-GRAPHS is searched together with batch size. No RTX 5090-specific values need
-to be entered before tuning on another machine.
-
-To retune just these settings with an existing installation:
-  ./prpll -fft 1:512:7:512 -tune execution
-
-The ordinary PRP, LL, checkpoint and proof workflows are unchanged. The new
-settings are appended to config.txt, including explicit disabled values to
-override previous settings. The execution-only command leaves tune.txt alone.
-The usual -tune noconfig, regs, variants and fine modes retain their scope.
-
-Timing uses real serial graph batches, with graph construction before the
-timer. Candidates undergo Gerbicz checking. Two grouped search passes are
-followed by a longer ABBA comparison with the starting settings; unverified
-or slower results are not selected. This is a bounded empirical search,
-not a guarantee of the globally fastest configuration. Run tuning on an idle
-GPU and rerun it after changing GPU, driver or the main transform geometry.
-
-Compatibility: early PDL notification together with repeated child graphs
-failed full-residue checks on the RTX 5090. Tuning tests early notification only
-with GRAPH_BATCH=1. Repeated batches retain ordinary late PDL notification.
-The runtime also forces PDL_EARLY=0 for a manually requested incompatible pair
-and logs the adjustment. The dependency wait includes a compiler memory barrier.
-
 Build
 -----
 
@@ -40,6 +10,7 @@ This will produce a file "prpll" in the build-debug or build-release subdirector
 
 Use "make" to do a release build in the "build-release" subdirectory.
 Use "make CUDA=1" to produce a CUDA version in the "build-cuda" subdirectory.
+Use "make METAL=1" to produce a Metal version in the "build-metal" subdirectory.
 Use "make DEBUG=1" to produce a debug build in the "build-debug" subdirectory.
 Use "make exe" for a Windows build.
 Use "make clean" to remove the "build-debug" and "build-release" directories.
@@ -60,5 +31,13 @@ you need to fix your OpenCL installation first.
 
 2. run "prpll -h", and verify that it displays a list of devices towards the end.
 
-3. run "prpll -tune", to tune various PRPLL options for your GPU.
+3. run "prpll" with no arguments (or only -device N) in an empty folder (or "prpll -setup" in any folder), to tune PRPLL for your GPU.
+   It asks what the GPU will test (first-time tests, double checks, 100M-digit tests or your own exponent range) and
+   how thoroughly to tune (Minimal, Adequate or Robust, with time estimates), then tunes.  -setup first renames an
+   existing config.txt, tune.txt and tune-pm1.txt with the date.  "prpll -tune" tunes without the questions.
+
+   -tune writes settings for all FFTs to config.txt and the best FFTs, each with settings of its own, to tune.txt.
+   After a new PRPLL release or a new GPU driver, "prpll -tune regs" retunes the tune.txt settings (register limits,
+   weight table, in-place tile sizes, WMUL, and on CUDA L2 persistence).  "prpll -tune regs=long" also tries INPLACE
+   and TAIL_KERNELS for each FFT.  To retune only some FFTs, add -fft <spec>, or a range: -tune regs,exp=140M-142M.
 

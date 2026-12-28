@@ -2,6 +2,7 @@
 
 #include <cstring>
 #include "TrigBufCache.h"
+#include "clwrap.h"
 
 enum {
 SAVE_ONE_MORE_WIDTH_MUL =  0,      // I want to make saving the only option -- but rocm optimizer is inexplicably making it slower in carryfused
@@ -84,13 +85,6 @@ double2 root1(u32 N, u32 k) {
  
 }
 
-// The same as root1, with cos and sin each rounded to nearest
-static double2 root1Nearest(u32 N, u32 k) {
-  assert(k < N);
-  long double const angle = M_PIl * k / (N / 2);
-  return {double(cosl(angle)), double(sinl(angle))};
-}
-
 // Epsilon value, 2^-250, should have an exact representation as a double.  Used to avoid divide-by-zero in root1over.
 const double epsilon = 5.5271478752604445602472651921923E-76;  // Protect against divide by zero
 
@@ -130,35 +124,6 @@ static double root1cosover(u32 N, u32 k, double over) {
 }
 
 static const constexpr bool LOG_TRIG_ALLOC = false;
-
-// DD_TRIG: the rounding error of a root1 (fancy: root1Fancy) table value hi, i.e. the exact value minus hi.  cos - 1 is computed as
-// -2 sin^2(angle/2), which has no cancellation.
-static double2 root1Lo(u32 N, u32 k, bool fancy, double2 hi) {
-  long double const angle = M_PIl * k / (N / 2);
-  long double const s2 = sinl(angle / 2);
-  long double const c = fancy ? -2 * s2 * s2 : cosl(angle);
-  return {double(c - hi.first), double(sinl(angle) - hi.second)};
-}
-
-// DD_TRIG: the low parts of the tabMul table (the first size entries of genSmallTrigFP64, the original fft_WIDTH/fft_HEIGHT twiddles)
-static vector<double2> genSmallTrigLoFP64(const vector<double2>& tab, u32 size, u32 radix) {
-  u32 const WG = size / radix;
-  vector<double2> lo;
-  for (u32 line = 1; line < radix; ++line) {
-    for (u32 col = 0; col < WG; ++col) {
-      lo.push_back(root1Lo(size, col * line, radix / line >= 8, tab[lo.size()]));
-    }
-  }
-  if (size == 2048 && radix == 8) {
-    for (u32 line = 1; line < 16; ++line) {
-      for (u32 col = 0; col < 16; ++col) {
-        lo.push_back(root1Lo(size, 8 * col * line, false, tab[lo.size()]));
-      }
-    }
-  }
-  lo.resize(size);
-  return lo;
-}
 
 // Interleave two lines of trig values so that AMD GPUs can use global_load_dwordx4 instructions
 static void T2shuffle(u32 size, u32 radix, u32 line, vector<double> &tab) {
@@ -284,13 +249,51 @@ static vector<double2> genSmallTrigFP64(u32 size, u32 radix) {
   return tab;
 }
 
+// The tail trig values of a PFA FP tail (FP64 or the FP part of a hybrid), see pfaTailTrig in tailutil.cl.  Tail line kx + PFA_TW*k3
+// has t^2 = w^k3 * v^(kx + PFA_TW*ky), root1(ND, pfaFpTailTrigBase(line) + ky * WIDTH * MIDDLE).  The entries are in launch order, so
+// that a kernel finds them from its group id alone:  region A one per tailSquare / tailMul group g (two when double-wide:  line_u, then
+// line_v), region B one per tailSquareZero group which.  TAIL_TRIGS 1 stores a base row (ky * WIDTH * MIDDLE, small angles, fancy) and
+// one multiplier per entry (any angle, plain), TAIL_TRIGS 0 all the values.
+template<typename T2>
+static void appendPfaTailTrig(vector<T2>& tab, u32 tail_trigs, u32 width, u32 middle, u32 height, u32 radix, bool tail_single_wide,
+                              T2 (*rootPlain)(u32, u32), T2 (*rootFancy)(u32, u32)) {
+  u32 const R = FFTShape::pfaRadix(middle), TW = width * (middle / R), L = width * height * (middle / R);
+  u32 const ND = width * middle * height, H = width * middle, G_H = height / radix;
+  auto base = [&](u32 line) { return (line / TW * L + R * (line % TW)) % ND; };
+  auto partner = [&](u32 line) { return (R - line / TW) % R * TW + (TW - line % TW) % TW; };
+  auto fpTailLine = [&](u32 g) { return g < TW / 2 - 1 ? 1 + g : (1 + (g - (TW / 2 - 1)) / (TW - 1)) * TW + 1 + (g - (TW / 2 - 1)) % (TW - 1); };
+  u32 const P = TW / 2 - 1 + (R - 1) / 2 * (TW - 1), zeroGroups = 2 + (R - 1) / 2;
+  vector<u32> lines;                                            // The line of each entry
+  for (u32 g = 0; g < H / 2; ++g) {                             // Region A, see pfaFpTailLineAll
+    u32 const u = g < P ? fpTailLine(g) : (g - P) * TW;
+    lines.push_back(u);
+    if (!tail_single_wide) { lines.push_back(u ? partner(u) : TW / 2); }
+  }
+  for (u32 which = 0; which < zeroGroups; ++which) {           // Region B, see pfaFpTailZeroLine
+    lines.push_back(which == zeroGroups - 1 ? TW / 2 : which * TW);
+  }
+  if (tail_trigs == 1) {
+    for (u32 me = 0; me < G_H; ++me) { tab.push_back(rootFancy(ND, H * me)); }
+    for (u32 line : lines) { tab.push_back(rootPlain(ND, base(line))); }
+  }
+  if (tail_trigs == 0) {
+    for (u32 line : lines) {
+      for (u32 me = 0; me < G_H; ++me) { tab.push_back(rootPlain(ND, (base(line) + H * me) % ND)); }
+    }
+  }
+}
+
 // Generate the small trig values for fft_HEIGHT plus optionally trig values used in pairSq.
-static vector<double2> genSmallTrigComboFP64(Args *args, u32 width, u32 middle, u32 size, u32 radix, bool tail_single_wide) {
+static vector<double2> genSmallTrigComboFP64(Args *args, u32 width, u32 middle, u32 size, u32 radix, bool tail_single_wide, bool pfa) {
   if (LOG_TRIG_ALLOC) { log("genSmallTrigComboFP64(%u, %u)\n", size, radix); }
 
   vector<double2> tab = genSmallTrigFP64(size, radix);
 
   u32 const tail_trigs = args->value("TAIL_TRIGS", 2);                   // Default is calculating from scratch, no memory accesses
+  if (pfa) {
+    appendPfaTailTrig<double2>(tab, tail_trigs, width, middle, size, radix, tail_single_wide, root1, root1Fancy);
+    return tab;
+  }
 
   // From tailSquare pre-calculate some or all of these:  T2 trig = slowTrig_N(line + H * lowMe, ND / NH * 2);
   if (tail_trigs == 1) {          // Some trig values in memory, some are computed with a complex multiply.  Best option on a Radeon VII.
@@ -341,15 +344,6 @@ static vector<double2> genMiddleTrigFP64(u32 smallH, u32 middle, u32 width) {
       for (u32 k = 0; k < width; ++k)  { tab.push_back(root1Fancy(middle * width, k)); }
       for (u32 k = 0; k < smallH; ++k)  { tab.push_back(root1(width * middle * smallH, k)); }
     }
-    // For middle variant 2 (MM_CHAIN 2 / MM2_CHAIN 3 in fft-middle.cl) the powers 2..middle-1 of the first two tables' roots.  Built
-    // for every variant:  the middle trig cache does not key on the variant.  Rounded to nearest:  root1's choice for c^2 + s^2 == 1
-    // made this variant measurably less accurate than middle variant 1 (ROEavg 0.260 vs 0.251 at 512:15:512), nearest matches it.
-    for (u32 k = 2; k < middle; ++k) {
-      for (u32 s = 0; s < smallH; ++s) { tab.push_back(root1Nearest(smallH * middle, k * s)); }
-    }
-    for (u32 k = 2; k < middle; ++k) {
-      for (u32 x = 0; x < width; ++x) { tab.push_back(root1Nearest(middle * width, k * x)); }
-    }
   }
   return tab;
 }
@@ -369,7 +363,12 @@ float2 root1FancyFP32(u32 N, u32 k) {
   return {float(cos(angle) - 1), float(sin(angle))};
 }
 
+#ifdef METAL_BACKEND
+// volatile: keeps clang on arm64 from fusing this into an FMA, which biases roundTrig's choices and raises the ROE
+static float trigNorm(float c, float s) { volatile float const cc = c * c, ss = s * s; return cc + ss; }
+#else
 static float trigNorm(float c, float s) { return c * c + s * s; }
+#endif
 static float trigError(float c, float s) { return abs(trigNorm(c, s) - 1.0f); }
 
 // Round trig double to float as to satisfy c^2 + s^2 == 1 as best as possible
@@ -573,10 +572,14 @@ static vector<float2> genSmallTrigFP32(u32 size, u32 radix) {
 }
 
 // Generate the small trig values for fft_HEIGHT plus optionally trig values used in pairSq.
-static vector<float2> genSmallTrigComboFP32(Args *args, u32 width, u32 middle, u32 size, u32 radix, bool tail_single_wide) {
+static vector<float2> genSmallTrigComboFP32(Args *args, u32 width, u32 middle, u32 size, u32 radix, bool tail_single_wide, bool pfa) {
   vector<float2> tab = genSmallTrigFP32(size, radix);
 
   u32 const tail_trigs = args->value("TAIL_TRIGS32", 2);          // Default is calculating from scratch, no memory accesses
+  if (pfa) {
+    appendPfaTailTrig<float2>(tab, tail_trigs, width, middle, size, radix, tail_single_wide, root1FP32, root1FancyFP32);
+    return tab;
+  }
 
   // From tailSquare pre-calculate some or all of these:  F2 trig = slowTrig_N(line + H * lowMe, ND / NH * 2);
   if (tail_trigs == 1) {          // Some trig values in memory, some are computed with a complex multiply.
@@ -721,33 +724,11 @@ uint2 root1GF31(u32 N, u32 k) {
   return root1GF31(root1N, k);
 }
 
-// A GF31 twiddle b (reduced) times 2, as the GF31 trig tables store it for cmulScaled (math.cl)
-static uint2 rawTwiddle31(uint2 b) {
-  auto twice=[](u32 x) { return 2u*(x-(x>0x3fffffffu?0x7fffffffu:0u)); };
-  return {twice(b.first),twice(b.second)};
-}
+// TABMUL_CHAIN31 and MIDDLE_CHAIN31 chains multiply by powers computed from the table's twiddle, so their tables keep it as is.  Otherwise
+// the twiddles are stored times 2 for cmulScaled (math.cl).
+static bool chainTablesGF31(Args *args, bool middle) { return args->value(middle ? "MIDDLE_CHAIN31" : "TABMUL_CHAIN31", 0) != 0; }
 
-static uint2 centeredGF31(uint2 b) {
-  constexpr u32 p=0x7fffffff;
-  auto ev=[](u32 x) {
-    constexpr u32 m=0x7fffffff;
-    if (x>=m) x-=m;
-    return x-(x&1u)*m;
-  };
-  return uint2{ev(b.first+p-b.second),ev(b.first+b.second)};
-}
-
-// The inverse of the sum/difference map applied to two even
-// representatives gives same-parity signed coordinates in a diamond.
-static uint2 evenTwiddle31(uint2 b) {
-  const auto z=centeredGF31(b);
-  const int64_t a=int32_t(z.first),c=int32_t(z.second);
-  return {u32((a+c)/2),u32((c-a)/2)};
-}
-
-static uint2 scaledGF31(uint2 b) { return uint2{2 * b.first, 2 * b.second}; }
-
-static vector<uint2> genSmallTrigGF31(u32 size, u32 radix) {
+static vector<uint2> genSmallTrigGF31(u32 size, u32 radix, bool chain) {
   u32 const WG = size / radix;
   vector<uint2> tab;
   GF31 const root1size = GF31::root_one(size);
@@ -785,17 +766,15 @@ static vector<uint2> genSmallTrigGF31(u32 size, u32 radix) {
     }
   }
 
-  // Second half:  each twiddle above times 2 (see cmulScaled in math.cl), read on AMD by tabMul, tabMul16 and tabMul8_4a/b
-  u32 const n = tab.size();
-  tab.resize(2 * size);
-  for (u32 k = 0; k < n; ++k) { tab[size + k] = scaledGF31(tab[k]); }
+  tab.resize(size);
+  if (!chain) { for (uint2& b : tab) { b = uint2{2 * b.first, 2 * b.second}; } }          // Stored times 2, see cmulScaled in math.cl
   return tab;
 }
 
 // Generate the small trig values for fft_HEIGHT plus optionally trig values used in pairSq.
 
 static vector<uint2> genSmallTrigComboGF31(Args *args, u32 width, u32 middle, u32 size, u32 radix, bool tail_single_wide) {
-  vector<uint2> tab = genSmallTrigGF31(size, radix);
+  vector<uint2> tab = genSmallTrigGF31(size, radix, chainTablesGF31(args, false));
 
   u32 const tail_trigs = args->value("TAIL_TRIGS31", 0);          // Default is reading all trigs from memory
 
@@ -857,7 +836,7 @@ static vector<uint2> genSmallTrigComboGF31(Args *args, u32 width, u32 middle, u3
   return tab;
 }
 
-static vector<uint2> genMiddleTrigGF31(u32 smallH, u32 middle, u32 width) {
+static vector<uint2> genMiddleTrigGF31(u32 smallH, u32 middle, u32 width, bool chain) {
   vector<uint2> tab;
   if (middle & (middle - 1)) {
     // PFA, see genMiddleTrigGF61
@@ -882,11 +861,10 @@ static vector<uint2> genMiddleTrigGF31(u32 smallH, u32 middle, u32 width) {
     }
     GF31 const root1mw = GF31::root_one(middle * width);
     for (u32 k = 0; k < width; ++k)  { tab.push_back(root1GF31(root1mw, k)); }
+    // The twiddles middleMul and middleMul2 multiply by (the tables before the last smallH values) are stored times 2 unless chain, see cmulScaled in math.cl
+    if (!chain) { for (uint2& b : tab) { b = uint2{2 * b.first, 2 * b.second}; } }
     GF31 const root1wmh = GF31::root_one(width * middle * smallH);
     for (u32 k = 0; k < smallH; ++k)  { tab.push_back(root1GF31(root1wmh, k)); }
-    // Then the middleMul and middleMul2 twiddles (the first smallH * (middle - 1) + width entries) times 2, read on AMD by cmulScaled
-    u32 const n = smallH * (middle - 1) + width;
-    for (u32 k = 0; k < n; ++k) { tab.push_back(scaledGF31(tab[k])); }
   }
   return tab;
 }
@@ -988,17 +966,38 @@ ulong2 root1GF61(u32 N, u32 k) {
   return root1GF61(root1N, k);
 }
 
-// The scaled terms of a GF61 twiddle b that the GF61 trig tables store for cmulScaled (math.cl):  4 times cmul's Karatsuba terms reduced,
-// (4 ((b.y - b.x) mod M61), 4 ((-b.x - b.y) mod M61)), and (4 b.x, 0).  All below 2^63.
-static u64 reduceM61(u64 a) { u64 const M61 = (u64(1) << 61) - 1; return a >= M61 ? a - M61 : a; }
-static ulong2 scaledKaratsubaGF61(ulong2 b) {
-  u64 const M61 = (u64(1) << 61) - 1;
-  u64 const bx = reduceM61(b.first), by = reduceM61(b.second);
-  return ulong2{4 * reduceM61(by + M61 - bx), 4 * reduceM61(2 * M61 - reduceM61(bx + by))};
+// How a GF61 twiddle table section is stored (CMUL61 and CMUL61WHERE in base.cl):  read alone 0 as is, 1 times 4 (cmul4);  read with the
+// Karatsuba terms 2 as is (cmulPre), 3 b.x and the terms times 8 (cmulPre8), 4 b.x and the terms times 4 (cmulPre4).  place is the
+// section's CMUL61WHERE digit (1, 10 or 100), terms_ok false where the kernels read the twiddles alone regardless.
+static u32 formatGF61(Args *args, bool amd, u32 place, bool terms_ok = true) {
+  u32 const cmul61 = args->value("CMUL61", cmul61Default(amd));
+  bool const terms = terms_ok && args->value("CMUL61WHERE", cmul61WhereDefault(amd)) / place % 10 != 0;
+  u32 const k = cmul61 / 10 % 10;
+  return terms ? (k == 1 ? 3 : k == 2 ? 4 : 2) : (cmul61 % 10 == 1 ? 1 : 0);
 }
-static ulong2 scaledXGF61(ulong2 b) { return ulong2{4 * reduceM61(b.first), 0}; }
+// The width and height tables:  as is with TABMUL_CHAIN61=1 (chainMul needs the twiddles as is)
+static u32 tabFormatGF61(Args *args, bool amd) { return args->value("TABMUL_CHAIN61", 0) == 1 ? 0 : formatGF61(args, amd, 1); }
+// The tail line multipliers, read alone and only with TAIL_TRIGS61 >= 1
+static u32 tailFormatGF61(Args *args, bool amd) { return args->value("TAIL_TRIGS61", 0) >= 1 ? formatGF61(args, amd, 1, false) : 0; }
 
-static vector<ulong2> genSmallTrigGF61(u32 size, u32 radix) {
+// Stores tab[k], begin <= k < end, in format fmt (see formatGF61).  The formats with Karatsuba terms put those of tab[k],
+// (b.y - b.x, -(b.x + b.y)) reduced to 0..M61-1 before any scaling, at tab[pre + k - begin].
+static void formatTableGF61(vector<ulong2>& tab, u32 begin, u32 end, u32 pre, u32 fmt) {
+  u64 const M61 = (u64(1) << 61) - 1;
+  if (fmt >= 2 && tab.size() < pre + end - begin) { tab.resize(pre + end - begin); }
+  u32 const sh = fmt == 1 || fmt == 4 ? 2 : fmt == 3 ? 3 : 0;
+  for (u32 k = begin; k < end; ++k) {
+    u64 const bx = tab[k].first % M61, by = tab[k].second % M61;
+    if (fmt == 1) { tab[k] = ulong2{bx << sh, by << sh}; }
+    if (fmt >= 2) {
+      u64 const sum = (bx + by) % M61;
+      tab[pre + k - begin] = ulong2{(by >= bx ? by - bx : by + M61 - bx) << sh, (sum ? M61 - sum : 0) << sh};
+      tab[k].first = bx << sh;
+    }
+  }
+}
+
+static vector<ulong2> genSmallTrigGF61(u32 size, u32 radix, u32 fmt) {
   u32 const WG = size / radix;
   vector<ulong2> tab;
   GF61 const root1size = GF61::root_one(size);
@@ -1036,11 +1035,11 @@ static vector<ulong2> genSmallTrigGF61(u32 size, u32 radix) {
     }
   }
 
-  // Second and third part (size entries each):  for each twiddle b above, its scaled Karatsuba terms and its scaled b.x, read on AMD by
-  // cmulScaled (tabMul, tabMul16, tabMul8_4a/b)
+  // Second half:  the Karatsuba terms of the first half's twiddles, for the formats that read them (tabMul's cmulTwid)
   u32 const n = tab.size();
-  tab.resize(3 * size);
-  for (u32 k = 0; k < n; ++k) { tab[size + k] = scaledKaratsubaGF61(tab[k]); tab[2 * size + k] = scaledXGF61(tab[k]); }
+  assert(n <= size);
+  tab.resize(2 * size);
+  formatTableGF61(tab, 0, n, size, fmt);
   return tab;
 }
 
@@ -1059,8 +1058,7 @@ u64 pfaRootOfUnity(u32 q, u32 R) {
   return pfaPowMod(q, q == 61 ? 37 : 7, (p - 1) / R);
 }
 
-static vector<ulong2> genSmallTrigComboGF61(Args *args, u32 width, u32 middle, u32 size, u32 radix, bool tail_single_wide) {
-  vector<ulong2> tab = genSmallTrigGF61(size, radix);
+static vector<ulong2> genSmallTrigComboRawGF61(Args *args, vector<ulong2> tab, u32 width, u32 middle, u32 size, u32 radix, bool tail_single_wide) {
 
   u32 const tail_trigs = args->value("TAIL_TRIGS61", 0);          // Default is reading all trigs from memory
 
@@ -1124,7 +1122,531 @@ static vector<ulong2> genSmallTrigComboGF61(Args *args, u32 width, u32 middle, u
   return tab;
 }
 
-static vector<ulong2> genMiddleTrigGF61(u32 smallH, u32 middle, u32 width) {
+// The tail line multipliers (TAIL_TRIGS61 >= 1) follow the height table and line 0's G_H trig values (always read alone)
+static vector<ulong2> genSmallTrigComboGF61(Args *args, bool amd, u32 width, u32 middle, u32 size, u32 radix, bool tail_single_wide) {
+  vector<ulong2> tab = genSmallTrigComboRawGF61(args, genSmallTrigGF61(size, radix, tabFormatGF61(args, amd)), width, middle, size, radix, tail_single_wide);
+  u32 const mstart = 2 * size + size / radix;
+  if (tab.size() > mstart) { formatTableGF61(tab, mstart, tab.size(), 0, tailFormatGF61(args, amd)); }
+  return tab;
+}
+
+// The middle table sections read by middleMul and pfaRowMiddle (as is when middleMul chains), and by middleMul2 and pfaTwiddle(Inv)
+static u32 midFormatGF61(Args *args, bool amd, bool pfa) {
+  bool const chain = args->value("MIDDLE_CHAIN61", 0) != 0;
+  return chain && !pfa ? 0 : formatGF61(args, amd, 10, !chain);
+}
+static u32 mid2FormatGF61(Args *args, bool amd) { return formatGF61(args, amd, 100); }
+
+static vector<ulong2> genMiddleTrigGF61(u32 smallH, u32 middle, u32 width, u32 fmt, u32 fmt2) {
+  vector<ulong2> tab;
+  if (middle & (middle - 1)) {
+    // PFA, see pfaTwiddle.  A row has bh = smallH * m2 lines and w is a root of order width*bh:
+    //   trig2[k] = w^k for k < bh, then the row's middleMul twiddles w^(width*y*k) for 0 < k < middle/R and y < smallH,
+    //   then trig2 times 1/R (bh entries, for pfaMiddleOut), then at smallH * (middle - 1): trig1[k] = w^(bh*k) for k < width
+    u32 const m2 = middle & (~middle + 1), bh = smallH * m2;     // m2: the power-of-two part of middle
+    GF61 const root1wbh = GF61::root_one(width * bh);
+    for (u32 k = 0; k < bh; ++k) { tab.push_back(root1GF61(root1wbh, k)); }
+    GF61 const root1bh = GF61::root_one(bh);
+    for (u32 k = 1; k < m2; ++k) {
+      for (u32 y = 0; y < smallH; ++y) { tab.push_back(root1GF61(root1bh, y * k)); }
+    }
+    // A copy of the first table times 1/PFA, for pfaMiddleOut (see pfaTwiddleInv), in the space up to smallH * (middle - 1)
+    u32 const R = middle / m2;
+    u64 const invR = pfaPowMod(61, R, (u64(1) << 61) - 3);
+    for (u32 k = 0; k < bh; ++k) { tab.push_back(tab[k]); tab.back().first = pfaMulMod(61, tab[k].first, invR); tab.back().second = pfaMulMod(61, tab[k].second, invR); }
+    tab.resize(smallH * (middle - 1));
+    GF61 const root1w = GF61::root_one(width);
+    for (u32 k = 0; k < width; ++k)  { tab.push_back(root1GF61(root1w, k)); }
+    // The twiddles pfaRowMiddle and pfaTwiddle(Inv) multiply by, the Karatsuba terms of entry k at smallH * middle + width + k (MIDDLE_PRE61)
+    u32 const pre = smallH * middle + width;
+    formatTableGF61(tab, bh, bh + smallH * (m2 - 1), pre + bh, fmt);
+    formatTableGF61(tab, smallH * (middle - 1), smallH * (middle - 1) + width, pre + smallH * (middle - 1), fmt2);
+  } else {
+    GF61 const root1hm = GF61::root_one(smallH * middle);
+    for (u32 m = 1; m < middle; ++m) {
+      for (u32 k = 0; k < smallH; ++k) { tab.push_back(root1GF61(root1hm, k * m)); }
+    }
+    GF61 const root1mw = GF61::root_one(middle * width);
+    for (u32 k = 0; k < width; ++k)  { tab.push_back(root1GF61(root1mw, k)); }
+    GF61 const root1wmh = GF61::root_one(width * middle * smallH);
+    for (u32 k = 0; k < smallH; ++k)  { tab.push_back(root1GF61(root1wmh, k)); }
+    // The twiddles middleMul and middleMul2 multiply by, the Karatsuba terms of entry k at smallH * middle + width + k (MIDDLE_PRE61)
+    u32 const pre = smallH * middle + width;
+    formatTableGF61(tab, 0, smallH * (middle - 1), pre, fmt);
+    formatTableGF61(tab, smallH * (middle - 1), smallH * (middle - 1) + width, pre + smallH * (middle - 1), fmt2);
+  }
+  return tab;
+}
+
+
+/**********************************************************/
+/*  Build all the needed trig values into one big buffer  */
+/**********************************************************/
+
+static vector<double2> genSmallTrig(FFTConfig fft, u32 size, u32 radix, bool chain31, u32 fmt61) {
+  vector<double2> tab;
+  size_t tabsize;
+
+  if (fft.FFT_FP64) {
+    tab = genSmallTrigFP64(size, radix);
+    tab.resize(SMALLTRIG_FP64_SIZE(size, 0, 0, 0, 0));
+  }
+
+  if (fft.FFT_FP32) {
+    vector<float2> tab1 = genSmallTrigFP32(size, radix);
+    tab1.resize(SMALLTRIG_FP32_SIZE(size, 0, 0, 0, 0));
+    // Append tab1 to tab
+    tabsize = tab.size();
+    tab.resize(tabsize + tab1.size() / 2);
+    memcpy((double *) tab.data() + tabsize * 2, tab1.data(), tab1.size() * 2 * sizeof(float));
+  }
+
+  if (fft.NTT_GF31) {
+    vector<uint2> tab2 = genSmallTrigGF31(size, radix, chain31);
+    tab2.resize(SMALLTRIG_GF31_SIZE(size, 0, 0, 0, 0));
+    // Append tab2 to tab
+    tabsize = tab.size();
+    tab.resize(tabsize + tab2.size() / 2);
+    memcpy((double *) tab.data() + tabsize * 2, tab2.data(), tab2.size() * 2 * sizeof(uint));
+  }
+
+  if (fft.NTT_GF61) {
+    vector<ulong2> tab3 = genSmallTrigGF61(size, radix, fmt61);
+    tab3.resize(SMALLTRIG_GF61_SIZE(size, 0, 0, 0, 0));
+    // Append tab3 to tab
+    tabsize = tab.size();
+    tab.resize(tabsize + tab3.size());
+    memcpy((double *) tab.data() + tabsize * 2, tab3.data(), tab3.size() * 2 * sizeof(ulong));
+  }
+
+  return tab;
+}
+
+static vector<double2> genSmallTrigCombo(Args *args, bool amd, FFTConfig fft, u32 width, u32 middle, u32 size, u32 radix, bool tail_single_wide) {
+  vector<double2> tab;
+  size_t tabsize;
+
+  if (fft.FFT_FP64) {
+    tab = genSmallTrigComboFP64(args, width, middle, size, radix, tail_single_wide, fft.isPfa());
+    tab.resize(SMALLTRIGCOMBO_FP64_SIZE(width, middle, size, radix));
+  }
+
+  if (fft.FFT_FP32) {
+    vector<float2> tab1 = genSmallTrigComboFP32(args, width, middle, size, radix, tail_single_wide, fft.isPfa());
+    tab1.resize(SMALLTRIGCOMBO_FP32_SIZE(width, middle, size, radix));
+    // Append tab1 to tab
+    tabsize = tab.size();
+    tab.resize(tabsize + tab1.size() / 2);
+    memcpy((double *) tab.data() + tabsize * 2, tab1.data(), tab1.size() * 2 * sizeof(float));
+  }
+
+  if (fft.NTT_GF31) {
+    vector<uint2> tab2 = genSmallTrigComboGF31(args, width, middle, size, radix, tail_single_wide);
+    tab2.resize(SMALLTRIGCOMBO_GF31_SIZE(width, middle, size, radix));
+    // Append tab2 to tab
+    tabsize = tab.size();
+    tab.resize(tabsize + tab2.size() / 2);
+    memcpy((double *) tab.data() + tabsize * 2, tab2.data(), tab2.size() * 2 * sizeof(uint));
+  }
+
+  if (fft.NTT_GF61) {
+    vector<ulong2> tab3 = genSmallTrigComboGF61(args, amd, width, middle, size, radix, tail_single_wide);
+    tab3.resize(SMALLTRIGCOMBO_GF61_SIZE(width, middle, size, radix));
+    // Append tab3 to tab
+    tabsize = tab.size();
+    tab.resize(tabsize + tab3.size());
+    memcpy((double *) tab.data() + tabsize * 2, tab3.data(), tab3.size() * 2 * sizeof(ulong));
+  }
+
+  return tab;
+}
+
+// The FP middle trig table of a PFA hybrid, as genMiddleTrigGF61's PFA layout (see pfaTwiddle in fft-middle.cl).  A row has
+// bh = smallH * m2 lines and w is a root of order width * bh:  w^k for k < bh, then the row's middleMul twiddles w^(width*y*k) for
+// 0 < k < m2 and y < smallH, then at smallH * (middle - 1): w^(bh*k) for k < width.
+template<typename T2, typename Root>
+static vector<T2> genPfaMiddleTrigFP(u32 smallH, u32 middle, u32 width, Root root) {
+  vector<T2> tab;
+  u32 const m2 = middle & (~middle + 1), bh = smallH * m2;     // m2: the power-of-two part of middle
+  for (u32 k = 0; k < bh; ++k) { tab.push_back(root(width * bh, k)); }
+  for (u32 k = 1; k < m2; ++k) {
+    for (u32 y = 0; y < smallH; ++y) { tab.push_back(root(bh, y * k)); }
+  }
+  tab.resize(smallH * (middle - 1));
+  for (u32 k = 0; k < width; ++k) { tab.push_back(root(width, k)); }
+  return tab;
+}
+
+static vector<double2> genMiddleTrig(FFTConfig fft, u32 smallH, u32 middle, u32 width, bool chain31, u32 fmt61, u32 fmt61b, u32 msplit) {
+  vector<double2> tab;
+  size_t tabsize;
+
+  if (fft.FFT_FP64) {
+    tab = fft.isPfa() ? genPfaMiddleTrigFP<double2>(smallH, middle, width, root1) : genMiddleTrigFP64(smallH, middle, width);
+    tab.resize(MIDDLETRIG_FP64_SIZE(width, middle, smallH));
+  }
+
+  if (fft.FFT_FP32) {
+    vector<float2> tab1 = fft.isPfa() ? genPfaMiddleTrigFP<float2>(smallH, middle, width, root1FP32) : genMiddleTrigFP32(smallH, middle, width);
+    tab1.resize(MIDDLETRIG_FP32_SIZE(width, middle, smallH));
+    // Append tab1 to tab
+    tabsize = tab.size();
+    tab.resize(tabsize + tab1.size() / 2);
+    memcpy((double *) tab.data() + tabsize * 2, tab1.data(), tab1.size() * 2 * sizeof(float));
+  }
+
+  if (fft.NTT_GF31) {
+    vector<uint2> tab2 = genMiddleTrigGF31(smallH, middle, width, chain31);
+    tab2.resize(MIDDLETRIG_GF31_SIZE(width, middle, smallH));
+    // Append tab2 to tab
+    tabsize = tab.size();
+    tab.resize(tabsize + tab2.size() / 2);
+    memcpy((double *) tab.data() + tabsize * 2, tab2.data(), tab2.size() * 2 * sizeof(uint));
+  }
+
+  if (fft.NTT_GF61) {
+    vector<ulong2> tab3 = genMiddleTrigGF61(smallH, middle, width, fmt61, fmt61b);
+    if (tab3.size() < MIDDLETRIG_GF61_SIZE(width, middle, smallH)) { tab3.resize(MIDDLETRIG_GF61_SIZE(width, middle, smallH)); }   // Terms may follow:  no part follows the GF61 one
+    // Append tab3 to tab
+    tabsize = tab.size();
+    tab.resize(tabsize + tab3.size());
+    memcpy((double *) tab.data() + tabsize * 2, tab3.data(), tab3.size() * 2 * sizeof(ulong));
+  }
+
+  // MSPLIT:  the split type's middleMul2 table (see msplitTrig)
+  if (msplit) {
+    MsplitTrig const o = msplitTrig(width, middle, smallH, fft.FFT_FP64, fft.FFT_FP32, fft.NTT_GF31, fft.NTT_GF61, msplit);
+    assert(tab.size() <= o.end);
+    tab.resize(o.end);
+    u32 const ms = middle == 9 ? 3 : 4;
+    // root(MS * W, k), k < W, then root(MS * H, k), k < H, as "fancy" (cos - 1, sin):  angles up to 2 pi / MS (root1Fancy wants
+    // less than pi / 2)
+    auto const fancy = [ms](u32 n, u32 k) { long double const a = M_PIl * 2 * k / (ms * n); return pair{cosl(a) - 1, sinl(a)}; };
+    if (o.fp64) {
+      for (u32 k = 0; k < width; ++k)  { auto [c, sn] = fancy(width, k);  tab[o.fp64 + k] = double2{double(c), double(sn)}; }
+      for (u32 k = 0; k < smallH; ++k) { auto [c, sn] = fancy(smallH, k); tab[o.fp64 + width + k] = double2{double(c), double(sn)}; }
+    }
+    if (o.gf61) {
+      vector<ulong2> t;
+      for (u32 k = 0; k < ms * width; ++k) { t.push_back(root1GF61(middle * width, k)); }
+      t.resize(2 * ms * width);
+      formatTableGF61(t, 0, ms * width, ms * width, fmt61b);
+      memcpy((double *) (tab.data() + o.gf61), t.data(), t.size() * sizeof(ulong2));
+    }
+  }
+
+  return tab;
+}
+
+
+/********************************************************/
+/*        Code to manage a cache of trigBuffers         */
+/********************************************************/
+
+// Each field of the key is one "is this number type in use" flag and that type's TAIL_TRIGS setting.  They
+// need separate bits: added together, as they used to be, a type in use with TAIL_TRIGS=n is indistinguishable
+// from that type unused with TAIL_TRIGS=n+1, and a TAIL_TRIGS of 3 or more carries into the neighbouring
+// field.  Two Gpus in one process can then share a cached table generated for the other one's number type,
+// which is silently wrong twiddles -- caught, if at all, only by the Gerbicz check.
+#define make_key_field(b, tt) (((((b) != 0) << 3) | ((tt) & 7)))
+// ch is the GF31 table setting (chainTablesGF31):  the twiddles are stored times 2 or not
+#define make_key_part(b,tt,b31,tt31,b32,tt32,b61,tt61,tk,ch) \
+  ((((((((((make_key_field(b, tt) << 4) | make_key_field(b31, tt31)) << 4) | make_key_field(b32, tt32)) << 4) | make_key_field(b61, tt61)) << 1) | ((tk) != 0)) << 1) | ((ch) != 0))
+
+// Extra coefficient layouts used by the SM 12.0 wavefront FFTs.
+static uint2 rawTwiddle31(uint2 b) {
+  auto twice=[](u32 x) { return 2u*(x-(x>0x3fffffffu?0x7fffffffu:0u)); };
+  return {twice(b.first),twice(b.second)};
+}
+
+static uint2 centeredGF31(uint2 b) {
+  constexpr u32 p=0x7fffffff;
+  auto ev=[](u32 x) {
+    constexpr u32 m=0x7fffffff;
+    if (x>=m) x-=m;
+    return x-(x&1u)*m;
+  };
+  return uint2{ev(b.first+p-b.second),ev(b.first+b.second)};
+}
+
+// The inverse of the sum/difference map applied to two even
+// representatives gives same-parity signed coordinates in a diamond.
+static uint2 evenTwiddle31(uint2 b) {
+  const auto z=centeredGF31(b);
+  const int64_t a=int32_t(z.first),c=int32_t(z.second);
+  return {u32((a+c)/2),u32((c-a)/2)};
+}
+
+static uint2 scaledGF31(uint2 b) { return uint2{2 * b.first, 2 * b.second}; }
+
+static vector<uint2> waveSmallTrigGF31(u32 size, u32 radix) {
+  u32 const WG = size / radix;
+  vector<uint2> tab;
+  GF31 const root1size = GF31::root_one(size);
+
+  // New SIZE=256, RADIX=8 which is really mixed radix-4 and radix-8.  This is for a 4 * 8 * 8 implementation.
+  if (size == 256 && radix == 8) {
+    for (u32 line = 1; line < radix/2; ++line) {
+      for (u32 col = 0; col < WG*2; ++col) {
+        tab.push_back(root1GF31(root1size, col * line));
+      }
+    }
+    for (u32 line = 1; line < radix; ++line) {
+      for (u32 col = 0; col < WG; col += 4) {
+        tab.push_back(root1GF31(root1size, col * line));
+      }
+    }
+  }
+
+  // Standard roots
+  else {
+    for (u32 line = 1; line < radix; ++line) {
+      for (u32 col = 0; col < WG; ++col) {
+        tab.push_back(root1GF31(root1size, col * line));
+      }
+    }
+
+    // SIZE=2K, RADIX=8 is performed as 8 * 16 * 16.  The twiddles after its middle radix-16 step (see tabMul16_2K) are 15 lines
+    // of 16 values, line j (j = 1..15) holding w256^(col*j).  They fit in the space left after the standard 7 lines of WG values.
+    if (size == 2048 && radix == 8) {
+      for (u32 line = 1; line < 16; ++line) {
+        for (u32 col = 0; col < 16; ++col) {
+          tab.push_back(root1GF31(root1size, 8 * col * line));
+        }
+      }
+    }
+  }
+
+  // Second half:  each twiddle above times 2 (see cmulScaled in math.cl), read on AMD by tabMul, tabMul16 and tabMul8_4a/b
+  u32 const n = tab.size();
+  tab.resize(2 * size);
+  for (u32 k = 0; k < n; ++k) { tab[size + k] = scaledGF31(tab[k]); }
+  return tab;
+}
+
+// Generate the small trig values for fft_HEIGHT plus optionally trig values used in pairSq.
+
+static vector<uint2> waveSmallTrigComboGF31(Args *args, u32 width, u32 middle, u32 size, u32 radix, bool tail_single_wide) {
+  vector<uint2> tab = waveSmallTrigGF31(size, radix);
+
+  u32 const tail_trigs = args->value("TAIL_TRIGS31", 0);          // Default is reading all trigs from memory
+
+  // PFA (MIDDLE = R * 2^k on an NTT), see genSmallTrigComboGF61
+  if (middle & (middle - 1)) {
+    u32 const height = size;
+    u32 const R = middle / (middle & (~middle + 1));      // The odd part of middle, PFA
+    width *= middle / R;                // PFA_TW: the tail lines of a row
+    GF31 const v = GF31::root_one(width * height);
+    GF31 const wR = GF31(Z31(pfaRootOfUnity(31, R)), Z31(0));
+    auto trig = [&](u32 k3, u32 k) { GF31 const t = wR.pow(k3).mul(v.pow(k)); return uint2{t.s0().get(), t.s1().get()}; };
+    if (tail_trigs >= 1) {
+      for (u32 me = 0; me < height / radix; ++me) { tab.push_back(trig(0, width * me)); }
+      for (u32 k3 = 0; k3 < R; ++k3) {
+        for (u32 u = 0; u <= width / 2; ++u) {
+          tab.push_back(trig(k3, u));
+          if (!tail_single_wide) tab.push_back(trig(k3, u ? width - u : width / 2));
+        }
+      }
+    }
+    if (tail_trigs == 0) {
+      for (u32 k3 = 0; k3 < R; ++k3) {
+        for (u32 u = 0; u <= width / 2; ++u) {
+          for (u32 v2 = 0; v2 < (tail_single_wide ? 1u : 2u); ++v2) {
+            u32 const line = (v2 == 0) ? u : (u ? width - u : width / 2);
+            for (u32 me = 0; me < height / radix; ++me) { tab.push_back(trig(k3, line + width * me)); }
+          }
+        }
+      }
+    }
+    return tab;
+  }
+
+  // From tailSquareGF31 pre-calculate some or all of these:  GF31 trig = slowTrigGF31(line + H * lowMe, ND / NH * 2);
+  u32 const height = size;
+  GF31 const root1wmh = GF31::root_one(width * middle * height);
+  if (tail_trigs >= 1) {          // Some trig values in memory, some are computed with a complex multiply.  Best option on a Radeon VII.
+    // Output line 0 trig values to be read by every u,v pair of lines
+    for (u32 me = 0; me < height / radix; ++me) {
+      tab.push_back(root1GF31(root1wmh, width * middle * me));
+    }
+    // Output the one or two GF31 multipliers to be read by one u,v pair of lines
+    for (u32 line = 0; line <= width * middle / 2; ++line) {
+      tab.push_back(root1GF31(root1wmh, line));
+      if (!tail_single_wide) tab.push_back(root1GF31(root1wmh, line ? width * middle - line : width * middle / 2));
+    }
+  }
+  if (tail_trigs == 0) {          // All trig values read from memory.  Best option for GPUs with great memory performance.
+    for (u32 u = 0; u <= width * middle / 2; ++u) {
+      for (u32 v = 0; std::cmp_less(v , (tail_single_wide ? 1 : 2)); ++v) {
+        u32 const line = (v == 0) ? u : (u ? width * middle - u : width * middle / 2);
+        for (u32 me = 0; me < height / radix; ++me) {
+          tab.push_back(root1GF31(root1wmh, line + width * middle * me));
+        }
+      }
+    }
+  }
+
+  return tab;
+}
+
+static vector<uint2> waveMiddleTrigGF31(u32 smallH, u32 middle, u32 width) {
+  vector<uint2> tab;
+  if (middle & (middle - 1)) {
+    // PFA, see genMiddleTrigGF61
+    u32 const m2 = middle & (~middle + 1), bh = smallH * m2;     // m2: the power-of-two part of middle
+    GF31 const root1wbh = GF31::root_one(width * bh);
+    for (u32 k = 0; k < bh; ++k) { tab.push_back(root1GF31(root1wbh, k)); }
+    GF31 const root1bh = GF31::root_one(bh);
+    for (u32 k = 1; k < m2; ++k) {
+      for (u32 y = 0; y < smallH; ++y) { tab.push_back(root1GF31(root1bh, y * k)); }
+    }
+    // A copy of the first table times 1/PFA, for pfaMiddleOut (see pfaTwiddleInv), in the space up to smallH * (middle - 1)
+    u32 const R = middle / m2;
+    u64 const invR = pfaPowMod(31, R, (1u << 31) - 3);
+    for (u32 k = 0; k < bh; ++k) { tab.push_back(tab[k]); tab.back().first = pfaMulMod(31, tab[k].first, invR); tab.back().second = pfaMulMod(31, tab[k].second, invR); }
+    tab.resize(smallH * (middle - 1));
+    GF31 const root1w = GF31::root_one(width);
+    for (u32 k = 0; k < width; ++k)  { tab.push_back(root1GF31(root1w, k)); }
+  } else {
+    GF31 const root1hm = GF31::root_one(smallH * middle);
+    for (u32 m = 1; m < middle; ++m) {
+      for (u32 k = 0; k < smallH; ++k) { tab.push_back(root1GF31(root1hm, k * m)); }
+    }
+    GF31 const root1mw = GF31::root_one(middle * width);
+    for (u32 k = 0; k < width; ++k)  { tab.push_back(root1GF31(root1mw, k)); }
+    GF31 const root1wmh = GF31::root_one(width * middle * smallH);
+    for (u32 k = 0; k < smallH; ++k)  { tab.push_back(root1GF31(root1wmh, k)); }
+    // Then the middleMul and middleMul2 twiddles (the first smallH * (middle - 1) + width entries) times 2, read on AMD by cmulScaled
+    u32 const n = smallH * (middle - 1) + width;
+    for (u32 k = 0; k < n; ++k) { tab.push_back(scaledGF31(tab[k])); }
+  }
+  return tab;
+}
+
+
+// The scaled terms of a GF61 twiddle b that the GF61 trig tables store for cmulScaled (math.cl):  4 times cmul's Karatsuba terms reduced,
+// (4 ((b.y - b.x) mod M61), 4 ((-b.x - b.y) mod M61)), and (4 b.x, 0).  All below 2^63.
+static u64 reduceM61(u64 a) { u64 const M61 = (u64(1) << 61) - 1; return a >= M61 ? a - M61 : a; }
+static ulong2 scaledKaratsubaGF61(ulong2 b) {
+  u64 const M61 = (u64(1) << 61) - 1;
+  u64 const bx = reduceM61(b.first), by = reduceM61(b.second);
+  return ulong2{4 * reduceM61(by + M61 - bx), 4 * reduceM61(2 * M61 - reduceM61(bx + by))};
+}
+static ulong2 scaledXGF61(ulong2 b) { return ulong2{4 * reduceM61(b.first), 0}; }
+
+static vector<ulong2> waveSmallTrigGF61(u32 size, u32 radix) {
+  u32 const WG = size / radix;
+  vector<ulong2> tab;
+  GF61 const root1size = GF61::root_one(size);
+
+  // New SIZE=256, RADIX=8 which is really mixed radix-4 and radix-8.  This is for a 4 * 8 * 8 implementation.
+  if (size == 256 && radix == 8) {
+    for (u32 line = 1; line < radix/2; ++line) {
+      for (u32 col = 0; col < WG*2; ++col) {
+        tab.push_back(root1GF61(root1size, col * line));
+      }
+    }
+    for (u32 line = 1; line < radix; ++line) {
+      for (u32 col = 0; col < WG; col += 4) {
+        tab.push_back(root1GF61(root1size, col * line));
+      }
+    }
+  }
+
+  // Standard roots
+  else {
+    for (u32 line = 1; line < radix; ++line) {
+      for (u32 col = 0; col < WG; ++col) {
+        tab.push_back(root1GF61(root1size, col * line));
+      }
+    }
+
+    // SIZE=2K, RADIX=8 is performed as 8 * 16 * 16.  The twiddles after its middle radix-16 step (see tabMul16_2K) are 15 lines
+    // of 16 values, line j (j = 1..15) holding w256^(col*j).  They fit in the space left after the standard 7 lines of WG values.
+    if (size == 2048 && radix == 8) {
+      for (u32 line = 1; line < 16; ++line) {
+        for (u32 col = 0; col < 16; ++col) {
+          tab.push_back(root1GF61(root1size, 8 * col * line));
+        }
+      }
+    }
+  }
+
+  // Second and third part (size entries each):  for each twiddle b above, its scaled Karatsuba terms and its scaled b.x, read on AMD by
+  // cmulScaled (tabMul, tabMul16, tabMul8_4a/b)
+  u32 const n = tab.size();
+  tab.resize(3 * size);
+  for (u32 k = 0; k < n; ++k) { tab[size + k] = scaledKaratsubaGF61(tab[k]); tab[2 * size + k] = scaledXGF61(tab[k]); }
+  return tab;
+}
+
+// Generate the small trig values for fft_HEIGHT plus optionally trig values used in pairSq.
+static vector<ulong2> waveSmallTrigComboGF61(Args *args, u32 width, u32 middle, u32 size, u32 radix, bool tail_single_wide) {
+  vector<ulong2> tab = waveSmallTrigGF61(size, radix);
+
+  u32 const tail_trigs = args->value("TAIL_TRIGS61", 0);          // Default is reading all trigs from memory
+
+  // PFA (MIDDLE = R * 2^k on an NTT, R = 3, 7, 9, 11, and 5, 15 without M31): with TW = width * middle/R the tail line kx + TW*k3 holds the frequencies
+  // (k3, kx + TW*ky) and t^2 = w^k3 * v^(kx + TW*ky), w the R-th root of unity of the radix-R and v a root of order TW*height.
+  // Each k3 gets the lines kx = 0..TW/2, mirroring the stock lines 0..H/2.
+  if (middle & (middle - 1)) {
+    u32 const height = size;
+    u32 const R = middle / (middle & (~middle + 1));      // The odd part of middle, PFA
+    width *= middle / R;                // PFA_TW: the tail lines of a row
+    GF61 const v = GF61::root_one(width * height);
+    GF61 const wR = GF61(Z61(pfaRootOfUnity(61, R)), Z61(0));
+    auto trig = [&](u32 k3, u32 k) { GF61 const t = wR.pow(k3).mul(v.pow(k)); return ulong2{t.s0().get(), t.s1().get()}; };
+    if (tail_trigs >= 1) {
+      for (u32 me = 0; me < height / radix; ++me) { tab.push_back(trig(0, width * me)); }
+      for (u32 k3 = 0; k3 < R; ++k3) {
+        for (u32 u = 0; u <= width / 2; ++u) {
+          tab.push_back(trig(k3, u));
+          if (!tail_single_wide) tab.push_back(trig(k3, u ? width - u : width / 2));
+        }
+      }
+    }
+    if (tail_trigs == 0) {
+      for (u32 k3 = 0; k3 < R; ++k3) {
+        for (u32 u = 0; u <= width / 2; ++u) {
+          for (u32 v2 = 0; v2 < (tail_single_wide ? 1u : 2u); ++v2) {
+            u32 const line = (v2 == 0) ? u : (u ? width - u : width / 2);
+            for (u32 me = 0; me < height / radix; ++me) { tab.push_back(trig(k3, line + width * me)); }
+          }
+        }
+      }
+    }
+    return tab;
+  }
+
+  // From tailSquareGF61 pre-calculate some or all of these:  GF61 trig = slowTrigGF61(line + H * lowMe, ND / NH * 2);
+  u32 const height = size;
+  GF61 const root1wmh = GF61::root_one(width * middle * height);
+  if (tail_trigs >= 1) {          // Some trig values in memory, some are computed with a complex multiply.  Best option on a Radeon VII.
+    // Output line 0 trig values to be read by every u,v pair of lines
+    for (u32 me = 0; me < height / radix; ++me) {
+      tab.push_back(root1GF61(root1wmh, width * middle * me));
+    }
+    // Output the one or two GF61 multipliers to be read by one u,v pair of lines
+    for (u32 line = 0; line <= width * middle / 2; ++line) {
+      tab.push_back(root1GF61(root1wmh, line));
+      if (!tail_single_wide) tab.push_back(root1GF61(root1wmh, line ? width * middle - line : width * middle / 2));
+    }
+  }
+  if (tail_trigs == 0) {          // All trig values read from memory.  Best option for GPUs with great memory performance.
+    for (u32 u = 0; u <= width * middle / 2; ++u) {
+      for (u32 v = 0; std::cmp_less(v , (tail_single_wide ? 1 : 2)); ++v) {
+        u32 const line = (v == 0) ? u : (u ? width * middle - u : width * middle / 2);
+        for (u32 me = 0; me < height / radix; ++me) {
+          tab.push_back(root1GF61(root1wmh, line + width * middle * me));
+        }
+      }
+    }
+  }
+
+  return tab;
+}
+
+static vector<ulong2> waveMiddleTrigGF61(u32 smallH, u32 middle, u32 width) {
   vector<ulong2> tab;
   if (middle & (middle - 1)) {
     // PFA, see pfaTwiddle.  A row has bh = smallH * m2 lines and w is a root of order width*bh:
@@ -1161,91 +1683,12 @@ static vector<ulong2> genMiddleTrigGF61(u32 smallH, u32 middle, u32 width) {
   }
   return tab;
 }
-
-
-/**********************************************************/
-/*  Build all the needed trig values into one big buffer  */
-/**********************************************************/
-
-static vector<double2> genSmallTrig(FFTConfig fft, u32 size, u32 radix, bool ddTrig) {
+static vector<double2> waveSmallTrigCombo(Args *args, FFTConfig fft, u32 width, u32 middle, u32 size, u32 radix, bool tail_single_wide) {
   vector<double2> tab;
   size_t tabsize;
 
-  if (fft.FFT_FP64) {
-    tab = genSmallTrigFP64(size, radix);
-    tab.resize(SMALLTRIG_FP64_SIZE(size, 0, 0, 0, 0));
-    // DD_TRIG (FP64-only FFTs): the low parts of the tabMul twiddles follow, at 5 * size (see tabMul in fftbase.cl)
-    if (ddTrig) {
-      vector<double2> const lo = genSmallTrigLoFP64(tab, size, radix);
-      tab.insert(tab.end(), lo.begin(), lo.end());
-    }
-  }
-
   if (fft.FFT_FP32) {
-    vector<float2> tab1 = genSmallTrigFP32(size, radix);
-    tab1.resize(SMALLTRIG_FP32_SIZE(size, 0, 0, 0, 0));
-    // Append tab1 to tab
-    tabsize = tab.size();
-    tab.resize(tabsize + tab1.size() / 2);
-    memcpy((double *) tab.data() + tabsize * 2, tab1.data(), tab1.size() * 2 * sizeof(float));
-  }
-
-  if (fft.NTT_GF31) {
-    vector<uint2> tab2 = genSmallTrigGF31(size, radix);
-    tab2.resize(SMALLTRIG_GF31_SIZE(size, 0, 0, 0, 0));
-    if(size==512 && radix==8) {
-      size_t const off=SMALLTRIG_GF31_BASE(size, 0, 0, 0, 0);
-      for(size_t k=0;k<7*64;++k) {
-        auto b=tab2[k];tab2[off+k]={2*b.first,2*b.second};
-        tab2[off+512+k]=centeredGF31(b);
-        tab2[off+1024+k]=rawTwiddle31(b);
-        tab2[off+1536+k]=evenTwiddle31(b);
-      }
-    }
-    // Append tab2 to tab
-    tabsize = tab.size();
-    tab.resize(tabsize + tab2.size() / 2);
-    memcpy((double *) tab.data() + tabsize * 2, tab2.data(), tab2.size() * 2 * sizeof(uint));
-  }
-
-  if (fft.NTT_GF61) {
-    vector<ulong2> tab3 = genSmallTrigGF61(size, radix);
-    tab3.resize(SMALLTRIG_GF61_SIZE(size, 0, 0, 0, 0));
-    // Append independently of runtime flags: identical allocations/cache keys.
-    // Preserve all original offsets (including PFA tail tables).
-    if(size==512 && radix==8) {
-      size_t const off=tab3.size();u64 const q=(u64(1)<<61)-1;
-      tab3.resize(off+2*7*64+7*32);
-      for(size_t k=0;k<7*64;++k) {
-        auto b=tab3[k];u64 bx=b.first%q,by=b.second%q;
-        tab3[off+k]={8*((by+q-bx)%q),8*((2*q-bx-by)%q)};
-        tab3[off+7*64+k]={8*bx,0};
-        // Extra tightly packed scalar coefficients; previous layouts stay intact.
-        if(k&1) tab3[off+2*7*64+k/2].second=8*bx;
-        else tab3[off+2*7*64+k/2].first=8*bx;
-      }
-    }
-
-    // Append tab3 to tab
-    tabsize = tab.size();
-    tab.resize(tabsize + tab3.size());
-    memcpy((double *) tab.data() + tabsize * 2, tab3.data(), tab3.size() * 2 * sizeof(ulong));
-  }
-
-  return tab;
-}
-
-static vector<double2> genSmallTrigCombo(Args *args, FFTConfig fft, u32 width, u32 middle, u32 size, u32 radix, bool tail_single_wide) {
-  vector<double2> tab;
-  size_t tabsize;
-
-  if (fft.FFT_FP64) {
-    tab = genSmallTrigComboFP64(args, width, middle, size, radix, tail_single_wide);
-    tab.resize(SMALLTRIGCOMBO_FP64_SIZE(width, middle, size, radix));
-  }
-
-  if (fft.FFT_FP32) {
-    vector<float2> tab1 = genSmallTrigComboFP32(args, width, middle, size, radix, tail_single_wide);
+    vector<float2> tab1 = genSmallTrigComboFP32(args, width, middle, size, radix, tail_single_wide, false);
     tab1.resize(SMALLTRIGCOMBO_FP32_SIZE(width, middle, size, radix));
     // Append tab1 to tab
     tabsize = tab.size();
@@ -1254,10 +1697,10 @@ static vector<double2> genSmallTrigCombo(Args *args, FFTConfig fft, u32 width, u
   }
 
   if (fft.NTT_GF31) {
-    vector<uint2> tab2 = genSmallTrigComboGF31(args, width, middle, size, radix, tail_single_wide);
-    tab2.resize(SMALLTRIGCOMBO_GF31_SIZE(width, middle, size, radix));
+    vector<uint2> tab2 = waveSmallTrigComboGF31(args, width, middle, size, radix, tail_single_wide);
+    tab2.resize(WAVE_SMALLTRIGCOMBO_GF31_SIZE(width, middle, size, radix));
     if(size==512 && radix==8) {
-      size_t const off=SMALLTRIGCOMBO_GF31_BASE(width, middle, size, radix);
+      size_t const off=WAVE_SMALLTRIGCOMBO_GF31_BASE(width, middle, size, radix);
       for(size_t k=0;k<7*64;++k) {
         auto b=tab2[k];tab2[off+k]={2*b.first,2*b.second};
         tab2[off+512+k]=centeredGF31(b);
@@ -1272,8 +1715,8 @@ static vector<double2> genSmallTrigCombo(Args *args, FFTConfig fft, u32 width, u
   }
 
   if (fft.NTT_GF61) {
-    vector<ulong2> tab3 = genSmallTrigComboGF61(args, width, middle, size, radix, tail_single_wide);
-    tab3.resize(SMALLTRIGCOMBO_GF61_SIZE(width, middle, size, radix));
+    vector<ulong2> tab3 = waveSmallTrigComboGF61(args, width, middle, size, radix, tail_single_wide);
+    tab3.resize(WAVE_SMALLTRIGCOMBO_GF61_SIZE(width, middle, size, radix));
     // Append independently of runtime flags: identical allocations/cache keys.
     // Preserve all original offsets (including PFA tail tables).
     if(size==512 && radix==8) {
@@ -1297,31 +1740,9 @@ static vector<double2> genSmallTrigCombo(Args *args, FFTConfig fft, u32 width, u
 
   return tab;
 }
-
-// The FP middle trig table of a PFA hybrid, as genMiddleTrigGF61's PFA layout (see pfaTwiddle in fft-middle.cl).  A row has
-// bh = smallH * m2 lines and w is a root of order width * bh:  w^k for k < bh, then the row's middleMul twiddles w^(width*y*k) for
-// 0 < k < m2 and y < smallH, then at smallH * (middle - 1): w^(bh*k) for k < width.
-template<typename T2, typename Root>
-static vector<T2> genPfaMiddleTrigFP(u32 smallH, u32 middle, u32 width, Root root) {
-  vector<T2> tab;
-  u32 const m2 = middle & (~middle + 1), bh = smallH * m2;     // m2: the power-of-two part of middle
-  for (u32 k = 0; k < bh; ++k) { tab.push_back(root(width * bh, k)); }
-  for (u32 k = 1; k < m2; ++k) {
-    for (u32 y = 0; y < smallH; ++y) { tab.push_back(root(bh, y * k)); }
-  }
-  tab.resize(smallH * (middle - 1));
-  for (u32 k = 0; k < width; ++k) { tab.push_back(root(width, k)); }
-  return tab;
-}
-
-static vector<double2> genMiddleTrig(FFTConfig fft, u32 smallH, u32 middle, u32 width) {
+static vector<double2> waveMiddleTrig(FFTConfig fft, u32 smallH, u32 middle, u32 width) {
   vector<double2> tab;
   size_t tabsize;
-
-  if (fft.FFT_FP64) {
-    tab = fft.isPfa() ? genPfaMiddleTrigFP<double2>(smallH, middle, width, root1) : genMiddleTrigFP64(smallH, middle, width);
-    tab.resize(MIDDLETRIG_FP64_SIZE(width, middle, smallH));
-  }
 
   if (fft.FFT_FP32) {
     vector<float2> tab1 = fft.isPfa() ? genPfaMiddleTrigFP<float2>(smallH, middle, width, root1FP32) : genMiddleTrigFP32(smallH, middle, width);
@@ -1333,12 +1754,12 @@ static vector<double2> genMiddleTrig(FFTConfig fft, u32 smallH, u32 middle, u32 
   }
 
   if (fft.NTT_GF31) {
-    vector<uint2> tab2 = genMiddleTrigGF31(smallH, middle, width);
-    tab2.resize(MIDDLETRIG_GF31_SIZE(width, middle, smallH));
+    vector<uint2> tab2 = waveMiddleTrigGF31(smallH, middle, width);
+    tab2.resize(WAVE_MIDDLETRIG_GF31_SIZE(width, middle, smallH));
     if(width==512 && smallH==512 && (middle==7 || middle==6)){
       u32 const m2=middle & -middle, bh=smallH*m2, radix=middle/m2;
 
-      size_t const off=MIDDLETRIG_GF31_BASE(width,middle,smallH),count=size_t(width)*bh;
+      size_t const off=WAVE_MIDDLETRIG_GF31_BASE(width,middle,smallH),count=size_t(width)*bh;
       vector<uint2> values(count);GF31 const step=GF31::root_one(count);GF31 current(1,0);
       for(size_t k=0;k<count;++k){values[k]={current.s0().get(),current.s1().get()};current=current.mul(step);}
       u32 const inv=pfaPowMod(31,radix,(u64(1)<<31)-3);
@@ -1365,8 +1786,8 @@ static vector<double2> genMiddleTrig(FFTConfig fft, u32 smallH, u32 middle, u32 
   }
 
   if (fft.NTT_GF61) {
-    vector<ulong2> tab3 = genMiddleTrigGF61(smallH, middle, width);
-    tab3.resize(MIDDLETRIG_GF61_SIZE(width, middle, smallH));
+    vector<ulong2> tab3 = waveMiddleTrigGF61(smallH, middle, width);
+    tab3.resize(WAVE_MIDDLETRIG_GF61_SIZE(width, middle, smallH));
     // Research tables are present regardless of runtime mode, so the existing
     // shape cache key stays valid. Original table and all field offsets remain.
     if (width==512 && smallH==512 && (middle==7 || middle==6 || middle==9)) {
@@ -1401,34 +1822,10 @@ static vector<double2> genMiddleTrig(FFTConfig fft, u32 smallH, u32 middle, u32 
 }
 
 
-/********************************************************/
-/*        Code to manage a cache of trigBuffers         */
-/********************************************************/
-
-// Each field of the key is one "is this number type in use" flag and that type's TAIL_TRIGS setting.  They
-// need separate bits: added together, as they used to be, a type in use with TAIL_TRIGS=n is indistinguishable
-// from that type unused with TAIL_TRIGS=n+1, and a TAIL_TRIGS of 3 or more carries into the neighbouring
-// field.  Two Gpus in one process can then share a cached table generated for the other one's number type,
-// which is silently wrong twiddles -- caught, if at all, only by the Gerbicz check.
-#define make_key_field(b, tt) (((((b) != 0) << 3) | ((tt) & 7)))
-#define make_key_part(b,tt,b31,tt31,b32,tt32,b61,tt61,tk) \
-  ((((((((make_key_field(b, tt) << 4) | make_key_field(b31, tt31)) << 4) | make_key_field(b32, tt32)) << 4) | make_key_field(b61, tt61)) << 1) | ((tk) != 0))
-
 TrigBufCache::~TrigBufCache() = default;
 
-// -use DD_TRIG=1 appends the low parts of the tabMul twiddles to an FP64-only FFT's small trig tables.  The tail's precomputed trig
-// values (TAIL_TRIGS 0 and 1) would sit at the same place, so DD_TRIG needs the default TAIL_TRIGS=2.  Not for the 256 radix-8 layout.
-static bool ddTrigTable(Args *args, FFTConfig fft, u32 tail_trigs, u32 size, u32 radix) {
-  if (!args->value("DD_TRIG", 0)) { return false; }
-  if (!fft.FFT_FP64 || fft.FFT_FP32 || fft.NTT_GF31 || fft.NTT_GF61 || (size == 256 && radix == 8)) { return false; }
-  if (tail_trigs != 2) {
-    log("DD_TRIG needs TAIL_TRIGS=2\n");
-    throw "DD_TRIG needs TAIL_TRIGS=2";
-  }
-  return true;
-}
-
 TrigPtr TrigBufCache::smallTrig(Args *args, FFTConfig fft, u32 width, u32 nW, u32 middle, u32 height, u32 nH, bool tail_single_wide) {
+  if (args->value("WAVEFRONT_R2", 0)) { return smallTrigCombo(args, fft, width, middle, height, nH, tail_single_wide); }
   std::scoped_lock const lock{mut};
   auto& m = small;
   TrigPtr p{};
@@ -1437,9 +1834,12 @@ TrigPtr TrigBufCache::smallTrig(Args *args, FFTConfig fft, u32 width, u32 nW, u3
   u32 const tail_trigs31 = args->value("TAIL_TRIGS31", 2);             // Default is reading GF31 trigs from memory
   u32 const tail_trigs32 = args->value("TAIL_TRIGS32", 2);             // Default is calculating FP32 trigs from scratch, no memory accesses
   u32 const tail_trigs61 = args->value("TAIL_TRIGS61", 2);             // Default is reading GF61 trigs from memory
-  bool const ddTrig = ddTrigTable(args, fft, tail_trigs, width, nW);
-  u32 const key_part = make_key_part(fft.FFT_FP64, tail_trigs, fft.NTT_GF31, tail_trigs31, fft.FFT_FP32, tail_trigs32, fft.NTT_GF61, tail_trigs61, tail_single_wide)
-                       | (u32(ddTrig) << 17);
+  bool const chain31 = chainTablesGF31(args, false);
+  bool const amd = isAmdGpu(context->deviceId());
+  u32 const fmt61 = fft.NTT_GF61 ? tabFormatGF61(args, amd) : 0, fmt61tail = fft.NTT_GF61 ? tailFormatGF61(args, amd) : 0;
+  u32 const key_part = (u32(args->value("WAVEFRONT_R2", 0) != 0) << 31) | make_key_part(fft.FFT_FP64, tail_trigs, fft.NTT_GF31, tail_trigs31, fft.FFT_FP32, tail_trigs32, fft.NTT_GF61, tail_trigs61, tail_single_wide, chain31)
+                       | fmt61 << 21 | fmt61tail << 24     // How the GF61 width/height twiddles and tail multipliers are stored
+                       | u32(fft.isPfa()) << 20;     // PFA lays out the FP tail trig values differently (a 212 and a 232 FFT64 share the shape)
 
   // See if there is an existing smallTrigCombo that we can return (using only a subset of the data)
   // In theory, we could match any smallTrigCombo where width matches.  However, SMALLTRIG_GF31_SIZE wouldn't be able to figure out the size.
@@ -1456,7 +1856,7 @@ TrigPtr TrigBufCache::smallTrig(Args *args, FFTConfig fft, u32 width, u32 nW, u3
   if (it != m.end() && (p = it->second.lock())) return p;
 
   // Create a new non-combo
-  p = make_shared<TrigBuf>(context, genSmallTrig(fft, width, nW, ddTrig));
+  p = make_shared<TrigBuf>(context, genSmallTrig(fft, width, nW, chain31, fmt61));
   m[key] = p;
   smallCache.add(p);
   return p;
@@ -1467,7 +1867,12 @@ TrigPtr TrigBufCache::smallTrigCombo(Args *args, FFTConfig fft, u32 width, u32 m
   u32 const tail_trigs31 = args->value("TAIL_TRIGS31", 2);             // Default is reading GF31 trigs from memory
   u32 const tail_trigs32 = args->value("TAIL_TRIGS32", 2);             // Default is calculating FP32 trigs from scratch, no memory accesses
   u32 const tail_trigs61 = args->value("TAIL_TRIGS61", 2);             // Default is reading GF61 trigs from memory
-  u32 const key_part = make_key_part(fft.FFT_FP64, tail_trigs, fft.NTT_GF31, tail_trigs31, fft.FFT_FP32, tail_trigs32, fft.NTT_GF61, tail_trigs61, tail_single_wide);
+  bool const chain31 = chainTablesGF31(args, false);
+  bool const amd = isAmdGpu(context->deviceId());
+  u32 const fmt61 = fft.NTT_GF61 ? tabFormatGF61(args, amd) : 0, fmt61tail = fft.NTT_GF61 ? tailFormatGF61(args, amd) : 0;
+  u32 const key_part = (u32(args->value("WAVEFRONT_R2", 0) != 0) << 31) | make_key_part(fft.FFT_FP64, tail_trigs, fft.NTT_GF31, tail_trigs31, fft.FFT_FP32, tail_trigs32, fft.NTT_GF61, tail_trigs61, tail_single_wide, chain31)
+                       | fmt61 << 21 | fmt61tail << 24     // How the GF61 width/height twiddles and tail multipliers are stored
+                       | u32(fft.isPfa()) << 20;     // PFA lays out the FP tail trig values differently (a 212 and a 232 FFT64 share the shape)
 
   // If there are no pre-computed trig values we might be able to share this trig table with fft_WIDTH
   if (((tail_trigs == 2 && fft.FFT_FP64) || (tail_trigs32 == 2 && fft.FFT_FP32)) && !fft.NTT_GF31 && !fft.NTT_GF61)
@@ -1480,23 +1885,28 @@ TrigPtr TrigBufCache::smallTrigCombo(Args *args, FFTConfig fft, u32 width, u32 m
   TrigPtr p{};
   auto it = m.find(key);
   if (it == m.end() || !(p = it->second.lock())) {
-    p = make_shared<TrigBuf>(context, genSmallTrigCombo(args, fft, width, middle, height, nH, tail_single_wide));
+    p = make_shared<TrigBuf>(context, args->value("WAVEFRONT_R2", 0) ? waveSmallTrigCombo(args, fft, width, middle, height, nH, tail_single_wide) : genSmallTrigCombo(args, amd, fft, width, middle, height, nH, tail_single_wide));
     m[key] = p;
     smallCache.add(p);
   }
   return p;
 }
 
-TrigPtr TrigBufCache::middleTrig(Args * /*args*/, FFTConfig fft, u32 SMALL_H, u32 MIDDLE, u32 width) {
+TrigPtr TrigBufCache::middleTrig(Args *args, FFTConfig fft, u32 SMALL_H, u32 MIDDLE, u32 width, u32 msplit) {
   std::scoped_lock const lock{mut};
   auto& m = middle;
-  u32 const key_part = make_key_part(fft.FFT_FP64, 0, fft.NTT_GF31, 0, fft.FFT_FP32, 0, fft.NTT_GF61, 0, fft.isPfa());   // FFT64 may or may not be PFA
+  bool const chain31 = chainTablesGF31(args, true);
+  bool const amd = isAmdGpu(context->deviceId());
+  u32 const fmt61 = fft.NTT_GF61 ? midFormatGF61(args, amd, fft.isPfa()) : 0, fmt61b = fft.NTT_GF61 ? mid2FormatGF61(args, amd) : 0;
+  u32 const key_part = (u32(args->value("WAVEFRONT_R2", 0) != 0) << 31) | make_key_part(fft.FFT_FP64, 0, fft.NTT_GF31, 0, fft.FFT_FP32, 0, fft.NTT_GF61, 0, fft.isPfa(), chain31)   // FFT64 may or may not be PFA
+                       | fmt61 << 20 | fmt61b << 23        // How the GF61 twiddles are stored
+                       | msplit << 27;                      // MSPLIT's tables (see msplitTrig)
   decay_t<decltype(m)>::key_type const key{SMALL_H, MIDDLE, width, key_part};
 
   TrigPtr p{};
   auto it = m.find(key);
   if (it == m.end() || !(p = it->second.lock())) {
-    p = make_shared<TrigBuf>(context, genMiddleTrig(fft, SMALL_H, MIDDLE, width));
+    p = make_shared<TrigBuf>(context, args->value("WAVEFRONT_R2", 0) ? waveMiddleTrig(fft, SMALL_H, MIDDLE, width) : genMiddleTrig(fft, SMALL_H, MIDDLE, width, chain31, fmt61, fmt61b, msplit));
     m[key] = p;
     middleCache.add(p);
   }

@@ -4,6 +4,9 @@
 
 #include "common.h"
 #include <array>
+#include <span>
+#include <string_view>
+#include <type_traits>
 
 template <typename H>
 class Hash {
@@ -25,10 +28,20 @@ public:
   void update(u32 x) { h.update(&x, u32(sizeof(x))); }
   void update(u64 x) { h.update(&x, u32(sizeof(x))); }
 
-  template<typename T>
-  void update(const vector<T>& v) { h.update(v.data(), u32(v.size() * sizeof(T))); }
+  template <typename T>
+  requires std::is_trivially_copyable_v<T>
+  Hash& update(std::span<T> v) {
+    const auto bytes = std::as_bytes(v);
+    h.update(bytes.data(), u32(bytes.size()));
+    return *this;
+  }
 
-  void update(const string& s) {h.update(s.c_str(), u32(s.size())); }
+  template <typename T>
+  void update(const vector<T>& v) {
+    h.update(v.data(), u32(v.size() * sizeof(T)));
+  }
+
+  void update(std::string_view s) { h.update(s.data(), u32(s.size())); }
   
   auto finish() && { return std::move(h).finish(); }
 };

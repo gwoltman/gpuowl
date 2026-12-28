@@ -77,6 +77,7 @@ void OVERLOAD shufl(local T2_GF61 *lds2, T2_GF61 *u, u32 f, u32 r, u32 numWG, u3
   // We're writing 16 bytes at a time, which means groups of 8 must have unique LDS banks.
   if (SBMUL(numWG) * SHUFL_BYTES >= 16) {
     local T2_GF61* lds = LDSsharing_ptr(lds2, numWG);
+#if WAVEFRONT_R2
 #if (WIDE_SHUFFLE & 1) && HAS_PTX && DOING_WIDTH && WG == 64 && RADIX == 8 && LDSMUL == 1 && LDSPAD && SHUFL_BYTES == 16
     // At f=8, overwrite exactly the eight locations read by this
     // lane at the end of f=1. The address sets of lanes are disjoint.
@@ -89,6 +90,7 @@ void OVERLOAD shufl(local T2_GF61 *lds2, T2_GF61 *u, u32 f, u32 r, u32 numWG, u3
     }
 #endif
 
+#endif
 
 #if LDSPAD
     // Special case first RADIX == 8 to eliminate LDS bank conflicts.
@@ -1373,6 +1375,7 @@ void OVERLOAD shufl(local F2_GF31 *lds2, F2_GF31 *u, u32 f, u32 r, u32 numWG, u3
   // We're writing 8 bytes at a time, which means groups of 16 must have unique LDS banks.
   if (SBMUL(numWG) * SHUFL_BYTES >= 8) {
     local F2_GF31* lds = LDSsharing_ptr(lds2, numWG);
+#if WAVEFRONT_R2
 #if (WIDE_SHUFFLE & 6) && HAS_PTX && DOING_WIDTH && WG == 64 && RADIX == 8 && LDSMUL == 1 && LDSPAD && SHUFL_BYTES == 16
     // For eight-byte elements f=1 uses slots 0..525. We can use
     // the unused half for f=8 and omit one barrier. In the compact
@@ -1392,6 +1395,7 @@ void OVERLOAD shufl(local F2_GF31 *lds2, F2_GF31 *u, u32 f, u32 r, u32 numWG, u3
     }
 #endif
 
+#endif
 
 #if LDSPAD
     // Special case first RADIX == 8 to eliminate LDS bank conflicts.

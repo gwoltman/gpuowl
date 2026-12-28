@@ -14,6 +14,7 @@
 #include "Profile.h"
 #include "GpuCommon.h"
 #include "FFTConfig.h"
+#include "Pm1Prp.h"
 
 #include <numbers>
 #include <vector>
@@ -27,6 +28,7 @@ class Task;
 
 class Signal;
 class ProofSet;
+class Gcd;
 
 using TrigBuf = Buffer<double2>;
 using TrigPtr = shared_ptr<TrigBuf>;
@@ -39,11 +41,32 @@ struct PRPResult {
   u32 nErrors = 0;
   fs::path proofPath;
   std::string res2048;
+  bool pm1Factor{};     // the P-1 inside the PRP test found a factor (its result line is written):  the PRP test stopped
 };
+
+// isPrimePRP's repeatable error:  the same wrong residue twice, at the check of iteration k.  Task::execute retries on a more
+// accurate FFT (FFTConfig::nextFit).  nErrors:  the Gerbicz errors so far, for the next Gpu (Gpu::nErrorsBefore).
+struct PrpConsistentError { u64 k; u32 nErrors; };
+// isPrimePRP on the retry FFT passed the check at Gpu::backAfterK or a later one, and its savefile is written:  Task::execute goes
+// back to the original FFT.
+struct PrpPastFailPoint { u64 k; u32 nErrors; };
 
 struct LLResult {
   bool isPrime;
   u64 res64;
+  u32 nJacobi{};      // Jacobi check failures in this process
+};
+
+struct CERTResult {
+  array<u64, 4> hash;   // SHA3-256 of the final residue
+  u32 nErrors{};        // Gerbicz check failures
+  bool checked{};       // false with -use CERT_GEC=0
+};
+
+struct PM1Result {
+  vector<u32> x;      // the stage 1 residue 3^E mod 2^p-1 (see pm1::stage1Exponent)
+  u32 nErrors{};      // Gerbicz check failures
+  u32 nJacobi{};      // Jacobi check failures (-use PM1_JACOBI=1) in this process
 };
 
 struct ZAvg {
@@ -84,7 +107,14 @@ struct Weights {
   vector<double> weightsIF;
 };
 
+// The PRP's verified-check interval for a block size (200, 400, 500 or 1000), without errors; throws for any other block size
+u32 baseCheckStep(u32 blockSize);
+
 class Gpu {
+  friend class Stage2Run;   // P-1 stage 2 (Stage2.cpp) drives the transform kernels directly
+  friend class Pm1Prp;      // P-1 stage 1 inside the PRP test (Pm1Prp)
+  friend class Stage2;      // P-1 stage 2 runs on the stage 1 (or PRP) Gpu itself
+
   GpuCommon shared;
   Background* background;
   // Set by the background thread when a proof residue could not be written (see ProofSet::save).  Every
@@ -93,6 +123,8 @@ class Gpu {
   std::atomic<bool> proofSaveFailed{false};
 
 public:
+  u64 backAfterK = 0;      // PRP on a retry FFT (Task::execute):  stop with PrpPastFailPoint at the first passed check at or after it
+  u32 nErrorsBefore = 0;   // PRP:  the Gerbicz errors on the FFTs before this one (the savefile may hold fewer)
   Args args;     // This Gpu's own copy: the shared args plus the FFT's tune.txt settings (see withFftUses)
 
 private:
@@ -120,6 +152,7 @@ private:
   // TAIL_KERNELS 1 or 3: the tail*Zero kernels run beside tailSquare / tailMul in a queue of their own.  zeroQueues[0] pairs with
   // queue, zeroQueues[1 + i] with auxQueues[i].
   vector<Queue> zeroQueues;
+  Queue copyQueue;        // Reads the check buffer at a log while the squarings go on (see startStageRead)
   Queue* zeroQueueFor(const Queue* q);
   KernelCompiler compiler;
 
@@ -138,6 +171,8 @@ private:
   Kernel ktailMulLowZero;
   Kernel ktailMul;
   Kernel ktailMulLow;
+  Kernel ktailMulDeltaZero;      // P-1 stage 2:  tailMulLow by the difference of two Low buffers (pm1tailmul.cl)
+  Kernel ktailMulDelta;
   Kernel kfftMidOut;
   Kernel kfftW;
 
@@ -150,6 +185,8 @@ private:
   Kernel ktailMulLowZeroGF31;
   Kernel ktailMulGF31;
   Kernel ktailMulLowGF31;
+  Kernel ktailMulDeltaZeroGF31;
+  Kernel ktailMulDeltaGF31;
   Kernel kfftMidOutGF31;
   Kernel kfftWGF31;
 
@@ -162,6 +199,8 @@ private:
   Kernel ktailMulLowZeroGF61;
   Kernel ktailMulGF61;
   Kernel ktailMulLowGF61;
+  Kernel ktailMulDeltaZeroGF61;
+  Kernel ktailMulDeltaGF61;
   Kernel kfftMidOutGF61;
   Kernel kfftWGF61;
 
@@ -179,6 +218,7 @@ private:
   Kernel kCarryFusedLL;
 
   Kernel carryB;
+  Kernel carryNorm;
   Kernel transpIn, transpOut;
   Kernel readResidue;
   Kernel kernIsEqual;
@@ -197,16 +237,16 @@ private:
   // Copy of some -use options needed for Kernel, Trig, and Weights initialization
   bool tail_single_wide;                // TailSquare processes one line at a time
   bool tail_single_kernel;              // TailSquare does not use a separate kernel for line zero
-  u32 in_place;                         // Should GPU perform transform in-place. 1 = nVidia friendly memory layout, 2 = AMD friendly.
+  u32 in_place;                         // Should GPU perform transform in-place. 1 = nVidia friendly memory layout, 2 = AMD friendly, 3 = padded.
+  u32 in_place64, in_place32;           // The in-place layouts of the 64-bit (FP64, GF61) and 32-bit (FP32, GF31) data, INPLACE unless -use INPLACE64 / INPLACE32
   u32 wmul;                             // Number of workgroups carryFused kernel should process ("width multiplier").
   u32 pad_size;                         // Pad size in bytes as specified on the command line or config.txt.  Maximum value is 512.
+                                        // With INPLACE=3 the ROWPAD, BLKPAD and MIDPAD packed by IP3_PADS instead.
   u32 multi_q;                          // MULTI_Q, L2_STRIPING and GRAPHS as adjusted for this FFT and device (see clDefines)
   u32 l2_striping;
-  u32 tail_split[4];                    // TAIL_SPLIT: number of dispatches per tail kernel, by cache group (see replay_one)
-  u32 carry_split;                      // CARRY_SPLIT: number of dispatches per carryFused (see runCarryFused)
   bool graphs;
   bool zero_q;          // TAIL_KERNELS 11 or 13: the tail*Zero kernels run in their own queue(s), see replay_one
-
+  u32 msplit;           // MSPLIT as adjusted for this FFT (see clDefines):  1 when the 64-bit type's middle kernels run split
   // Twiddles: trigonometry constant buffers, used in FFTs.
   // The twiddles depend only on FFT config and do not depend on the exponent.
   // It is important to generate the height trigs before the width trigs because width trigs can be a subset of the height trigs
@@ -224,6 +264,7 @@ private:
   Buffer<Word> bufData;   // Main int buffer with the words.
   Buffer<Word> bufAux;    // Auxiliary int buffer, used in transposing data in/out and in check.
   Buffer<Word> bufCheck;  // Buffers used with the error check.
+  Buffer<Word> bufStage;  // The check buffer at a log, in logical order, while copyQueue reads it (see startStageRead)
 
   // Carry buffers, used in carry and fusedCarry.
   Buffer<i64> bufCarry;  // Carry shuttle.
@@ -232,9 +273,16 @@ private:
   // Small aux buffers.
   Buffer<Word> bufSmallOut;
   Buffer<u64> bufSumOut;
+  Buffer<u64> bufStageSum;
   Buffer<int> bufTrue;
   Buffer<float> bufROE; // The round-off error ("ROE"), one float element per iteration.
   Buffer<float> bufStatsCarry;
+
+  // startStageRead's destination in page-locked host memory, and whether its read is still to be collected by finishStageRead
+  HostBuffer<Word> hostStage;
+  HostBuffer<u64> hostStageSum;
+  EventHolder stageRead;
+  bool stageReadPending{false};
 
   u32 roePos{};   // The next position to write in the ROE stats buffer.
   u32 carryPos{}; // The next position to write in the Carry stats buffer.
@@ -249,14 +297,15 @@ private:
 
   unsigned statsBits;
   TimeInfo* timeBufVect;
+  TimeInfo* timeStageRead;
   ZAvg zAvg;
 
-  enum BOTTOM_HALF_KERNELS {KMIDIN, KFFTHIN, KTAILSQUARE, KTAILMUL, KTAILMULLOW, KMIDOUT, KFFTW};
+  enum BOTTOM_HALF_KERNELS {KMIDIN, KFFTHIN, KTAILSQUARE, KTAILMUL, KTAILMULLOW, KTAILMULDELTA, KMIDOUT, KFFTW};
   vector<enum BOTTOM_HALF_KERNELS> recorded_kernels;
   vector<Buffer<double> *> recorded_kernel_args;
 
   bool use_graphs;
-  Graph graph_square[4];
+  Graph graph_square[8];
 
   const int NUM_CACHE_GROUPS = 3;
   void splitQueue();
@@ -274,12 +323,12 @@ private:
   void tailSquare(Buffer<double>& buf);
   void tailMul(Buffer<double>& buf, Buffer<double>& in2);
   void tailMulLow(Buffer<double>& buf, Buffer<double>& in2);
+  void tailMulDelta(Buffer<double>& buf, Buffer<double>& a, Buffer<double>& b);   // tailMulLow(buf, a - b)
   void fftW(Buffer<double>& out, Buffer<double>& in);
   void carryA(Buffer<double>& out, Buffer<double>& in) { carryA(reinterpret_cast<Buffer<Word>&>(out), in); }
   void carryA(Buffer<Word>& out, Buffer<double>& in);
   void carryM(Buffer<Word>& out, Buffer<double>& in);
   void carryLL(Buffer<Word>& out, Buffer<double>& in);
-  template<typename... A> void runCarryFused(Kernel& k, const A&... args);
   void carryFused(Buffer<double>& buf);
   void carryFusedMul(Buffer<double>& buf);
   void carryFusedLL(Buffer<double>& buf);
@@ -287,7 +336,7 @@ private:
   vector<Word> readWords(Buffer<Word> &buf);
   void writeWords(Buffer<Word>& buf, vector<Word> &words);
 
-  vector<Word> readOut(Buffer<Word> &buf);
+  vector<Word> fromGpuWords(const Word* p, size_t n);
   void writeIn(Buffer<Word>& buf, vector<Word>&& words);
 
   enum LEAD_TYPE {LEAD_NONE = 0, LEAD_WIDTH = 1, LEAD_MIDDLE = 2};
@@ -295,11 +344,13 @@ private:
   void square(Buffer<Word>& out, Buffer<Word>& in, enum LEAD_TYPE leadIn, enum LEAD_TYPE leadOut, bool doMul3 = false, bool doLL = false);
   void square(Buffer<Word>& io) { square(io, io, LEAD_NONE, LEAD_NONE, false, false); }
   void squareCERT(Buffer<Word>& io, enum LEAD_TYPE leadIn, enum LEAD_TYPE leadOut) { square(io, io, leadIn, leadOut, false, false); }
+  bool certVerify(Buffer<Word>& u0, Buffer<Word>& sum1, u32 L, u64 k);
   void squareLL(Buffer<Word>& io, enum LEAD_TYPE leadIn, enum LEAD_TYPE leadOut) { square(io, io, leadIn, leadOut, false, true); }
 
   u64 squareLoop(Buffer<Word>& out, Buffer<Word>& in, u64 from, u64 to, bool doTailMul3);
   u64 squareLoop(Buffer<Word>& io, u64 from, u64 to) { return squareLoop(io, io, from, to, false); }
 
+  void canonicalize(Buffer<Word>& buf);
   bool isEqual(Buffer<Word>& bufCheck, Buffer<Word>& bufAux);
   u64 bufResidue(Buffer<Word>& buf);
   
@@ -321,11 +372,19 @@ private:
   std::pair<RoeInfo, RoeInfo> readROE();
   RoeInfo readCarryStats();
 
-  u32 updateCarryPos(u32 bit);
+  void updateCarryPos(u32 bit);
 
   PRPState loadPRP(Saver<PRPState>& saver);
+  std::optional<PRPState> loadPRPAt(u64 k);     // the savefile of iteration k, checked as loadPRP does; none if it isn't there or fails
+
+  // P-1 stage 1 Gerbicz check of a block of L-iteration sub-blocks (see pm1Stage1)
+  bool pm1Verify(Buffer<Word>& u0, Buffer<Word>& alt, Buffer<Word>& bpow, Buffer<Word>& sum1, u32& bpowL, u32 L, const vector<u32>& C);
 
   vector<Word> readChecked(Buffer<Word>& buf);
+  void startStageRead(Buffer<Word>& buf);
+  vector<Word> finishStageRead();
+  bool stageReadDone();
+  void waitStageRead();
 
   // void measureTransferSpeed();
 
@@ -345,11 +404,22 @@ public:
   // The WMUL this Gpu runs with, after clDefines lowered a requested value the FFT or device cannot use
   [[nodiscard]] u32 effectiveWmul() const { return wmul; }
 
-  PRPResult isPrimePRP(const Task& task);
-  LLResult isPrimeLL(const Task& task);
-  array<u64, 4> isCERT(const Task& task);
+  // Whether the width / height side loses LDSPAD under this device's local-memory limit while still allowing LDSSWIZ
+  // (LDSMUL <= 1 and workgroup >= 64).  Used by -tune so LDSSWIZ_W/H is timed only on entries that actually drop LDSPAD.
+  struct LdsSwizzleEligible { bool w{}, h{}; };
+  static LdsSwizzleEligible ldsSwizzleEligible(const Args& shared, cl_device_id id, FFTConfig fft, const vector<KeyVal>& fftUses = {});
+
+  // pm1Report writes the result line of the P-1 that runs inside the PRP test
+  PRPResult isPrimePRP(const Task& task, const Pm1Report& pm1Report = {});
+  // With the Jacobi check on (-use LL_JACOBI, on by default) gcd computes the symbols; nullptr: no check
+  LLResult isPrimeLL(const Task& task, Gcd* gcd);
+  CERTResult isCERT(const Task& task);
+  // With -use PM1_JACOBI=1, gcd computes the Jacobi symbols that check a loaded savefile and the final residue.
+  PM1Result pm1Stage1(const Task& task, Gcd& gcd);
 
   double timePRP(int quick = 7);
+  // Start compiling the kernels a PRP test runs (squaring, modMul, the check), so that they compile in parallel
+  void prefetchPRPKernels();
 
   // REGxxxx values up to this are an occupancy: minimum blocks per SM (CUDA launch bounds) or waves per SIMD (AMD).  Larger values
   // are a register count.  20 is the most waves per SIMD of any AMD GPU (RDNA1); no kernel runs usefully in so few registers.
@@ -431,9 +501,18 @@ private:
 //    1 + PAD_SIZE/(MIDDLE*IN_WG) + BIG_PAD_SIZE/(MIDDLE*SMALL_HEIGHT*IN_SIZEX)
 // times N, and writeMiddleOutLine the mirror image.  With MIDDLE=2, PAD=512, IN_WG=64 and IN_SIZEX=4 that is 1.5156
 #define PAD_ADJUST(N,W,M,inplace,pad)           ((inplace) ? (N) + 2*(M)*((W)+16) : MID_ADJUST((pad) == 0 ? (N) : (pad) <= 128 ? 9*(N)/8 : (pad) <= 256 ? 5*(N)/4 : 16*(N)/10, M, pad))
-#define FP64_DATA_SIZE(W,M,H,inplace,pad)       PAD_ADJUST((W)*(M)*(H)*2, W, M, inplace, pad)
-#define FP32_DATA_SIZE(W,M,H,inplace,pad)       PAD_ADJUST((W)*(M)*(H)*2, W, M, inplace, pad) * sizeof(float) / sizeof(double)
-#define GF31_DATA_SIZE(W,M,H,inplace,pad)       PAD_ADJUST((W)*(M)*(H)*2, W, M, inplace, pad) * sizeof(uint) / sizeof(double)
-#define GF61_DATA_SIZE(W,M,H,inplace,pad)       PAD_ADJUST((W)*(M)*(H)*2, W, M, inplace, pad) * sizeof(ulong) / sizeof(double)
-#define TOTAL_DATA_SIZE(fft,W,M,H,inplace,pad)  ((int)(fft).FFT_FP64 * FP64_DATA_SIZE(W,M,H,inplace,pad) + (int)(fft).FFT_FP32 * FP32_DATA_SIZE(W,M,H,inplace,pad) + \
-                                                (int)(fft).NTT_GF31 * GF31_DATA_SIZE(W,M,H,inplace,pad) + (int)(fft).NTT_GF61 * GF61_DATA_SIZE(W,M,H,inplace,pad))
+// INPLACE=3 does not use PAD, so its pad holds INPLACE=3's ROWPAD, BLKPAD and MIDPAD (bytes, multiples of 256, see middle.cl) in units
+// of 256 bytes.  Its layout of complex values of eb bytes takes (MIDDLE - 1) * SIZEM + WIDTH / TILE * SIZEW elements, at most the
+// size below (TILE >= 8).
+#define IP3_PADS(row,blk,mid)                   ((row) / 256 | (blk) / 256 << 6 | (mid) / 256 << 12)
+#define IP3_ROWPAD(pad)                         (((pad) & 63) * 256)
+#define IP3_BLKPAD(pad)                         (((pad) >> 6 & 63) * 256)
+#define IP3_MIDPAD(pad)                         (((pad) >> 12) * 256)
+#define IP3_DATA_SIZE(W,M,H,pad,eb)             (u64(M) * (u64(W) * ((H) * (eb) + IP3_ROWPAD(pad)) + (W) / 8 * IP3_BLKPAD(pad) + IP3_MIDPAD(pad)) / sizeof(double))
+#define DATA_SIZE(W,M,H,inplace,pad,eb)         ((inplace) == 3 ? IP3_DATA_SIZE(W,M,H,pad,eb) : u64(PAD_ADJUST((W)*(M)*(H)*2, W, M, inplace, pad)) * (eb) / 16)
+#define FP64_DATA_SIZE(W,M,H,inplace,pad)       DATA_SIZE(W,M,H,inplace,pad,2 * sizeof(double))
+#define FP32_DATA_SIZE(W,M,H,inplace,pad)       DATA_SIZE(W,M,H,inplace,pad,2 * sizeof(float))
+#define GF31_DATA_SIZE(W,M,H,inplace,pad)       DATA_SIZE(W,M,H,inplace,pad,2 * sizeof(uint))
+#define GF61_DATA_SIZE(W,M,H,inplace,pad)       DATA_SIZE(W,M,H,inplace,pad,2 * sizeof(ulong))
+#define TOTAL_DATA_SIZE(fft,W,M,H,ip64,ip32,pad) ((int)(fft).FFT_FP64 * FP64_DATA_SIZE(W,M,H,ip64,pad) + (int)(fft).FFT_FP32 * FP32_DATA_SIZE(W,M,H,ip32,pad) + \
+                                                (int)(fft).NTT_GF31 * GF31_DATA_SIZE(W,M,H,ip32,pad) + (int)(fft).NTT_GF61 * GF61_DATA_SIZE(W,M,H,ip64,pad))

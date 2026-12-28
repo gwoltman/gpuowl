@@ -38,6 +38,7 @@ using cl_command_queue = _cl_command_queue*;
 struct _cl_mem {
   CUdeviceptr ptr;
   size_t size;
+  void* host{};      // CL_MEM_ALLOC_HOST_PTR: page-locked host memory (cuMemHostAlloc), ptr its device address
 };
 using cl_mem = _cl_mem*;
 
@@ -136,6 +137,7 @@ using cl_command_queue_info = unsigned;
 
 using cl_mem_flags = u64;
 using cl_svm_mem_flags = u64;
+using cl_map_flags = u64;
 using cl_device_type = u64;
 using cl_queue_properties = u64;
 
@@ -150,6 +152,7 @@ using cl_queue = cl_command_queue;
 #define CL_DEVICE_MAX_COMPUTE_UNITS     0x1002
 #define CL_DEVICE_MAX_WORK_GROUP_SIZE   0x1004
 #define CL_DEVICE_MAX_CLOCK_FREQUENCY   0x100C
+#define CL_DEVICE_GLOBAL_MEM_CACHE_SIZE 0x101E
 #define CL_DEVICE_GLOBAL_MEM_SIZE       0x101F
 #define CL_DEVICE_LOCAL_MEM_SIZE        0x1023
 #define CL_DEVICE_ERROR_CORRECTION_SUPPORT 0x1024
@@ -177,6 +180,9 @@ using cl_queue = cl_command_queue;
 #define CL_MEM_HOST_NO_ACCESS   (1 << 9)
 #define CL_MEM_SVM_FINE_GRAIN_BUFFER (1 << 10)
 #define CL_MEM_SVM_ATOMICS           (1 << 11)
+
+#define CL_MAP_READ             (1 << 0)
+#define CL_MAP_WRITE            (1 << 1)
 
 #define CL_QUEUE_OUT_OF_ORDER_EXEC_MODE_ENABLE (1 << 0)
 #define CL_QUEUE_PROFILING_ENABLE              (1 << 1)
@@ -315,6 +321,9 @@ int clEnqueueCopyBuffer(cl_command_queue, cl_mem, cl_mem, size_t, size_t, size_t
                          unsigned, const cl_event*, cl_event*);
 int clEnqueueFillBuffer(cl_command_queue, cl_mem, const void*, size_t, size_t, size_t,
                          unsigned, const cl_event*, cl_event*);
+void* clEnqueueMapBuffer(cl_command_queue, cl_mem, cl_bool, cl_map_flags, size_t, size_t,
+                         unsigned, const cl_event*, cl_event*, int*);
+int clEnqueueUnmapMemObject(cl_command_queue, cl_mem, void*, unsigned, const cl_event*, cl_event*);
 
 int clFlush(cl_command_queue);
 int clFinish(cl_command_queue);
@@ -343,6 +352,7 @@ struct _cl_graph {
   CUgraph graph;
   CUgraphExec graphExec;
   cl_command_queue queue;               // Queue to launch the graph on (same as queue that graph was recorded on)
+  unsigned kernels = 0;                 // GPU commands (kernel, memcpy and memset nodes) in the graph, see clGraphKernelCount
   _cl_graph() : graph{}, graphExec{} {}
   ~_cl_graph() { if (graph) cuGraphDestroy(graph); if (graphExec) cuGraphExecDestroy(graphExec); }
 };
@@ -352,4 +362,5 @@ int clGraphBeginRecording(cl_command_queue);
 int clGraphEndRecording(cl_command_queue, cl_graph*);
 int clGraphLaunch(cl_graph);
 int clGraphRepeat(cl_graph, unsigned, int, int, cl_graph*);
+unsigned clGraphKernelCount(cl_graph);   // GPU commands (kernel, memcpy and memset nodes) one launch of the graph enqueues
 int clReleaseGraph(cl_graph);

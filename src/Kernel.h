@@ -25,8 +25,6 @@ class Kernel {
 
   Queue* queue;
   size_t workSizeX;
-  size_t const defaultWorkSizeX;
-  size_t workOffsetX = 0;
   size_t workSizeY;
   u32 groupSize = 0;
   
@@ -45,6 +43,17 @@ public:
 
   void startLoad(KernelCompiler* compiler);
   void finishLoad();
+  // Start compiling (or loading) the kernel now, in the background, if that hasn't started:  its first run then only waits for it.
+  // The CUDA build compiles up to eight kernels at once (see KernelCompiler::load), which loading on first run, one after another,
+  // never does.
+  void prefetch() { if (!kernel && !pendingKernel.valid()) { startLoad(compiler); } }
+
+  // Compile (or load) the kernel now and wait for it, if that isn't done yet
+  void load() {
+    if (kernel) { return; }
+    if (!pendingKernel.valid()) { startLoad(compiler); }
+    finishLoad();
+  }
 
   [[nodiscard]] bool isLoaded() const { return bool(kernel); }
   [[nodiscard]] cl_kernel handle() const { return kernel.get(); }
@@ -57,17 +66,11 @@ public:
   // L2 striping requires the ability to change this setting on-the-fly.  One and two dimensional kernels are supported.
   void setKernelsToExecute(size_t nX, size_t nY = 1);
 
-  // The number of workgroups of the work size set at object creation
-  [[nodiscard]] u32 defaultGroups();
-
-  // Start the next launches at this workgroup (the global work offset; the kernel must add it to its group ids itself)
-  void setGroupOffset(u32 groups);
-
   template<typename... Args> void setFixedArgs(int pos, const Args &...tail) { setArgs(pos, tail...); }
 
   template<typename... Args> void operator()(const Args &...args) {
     if (!kernel) {
-      startLoad(compiler);
+      if (!pendingKernel.valid()) { startLoad(compiler); }
       finishLoad();
     }
     if (!kernel) { throw std::runtime_error("OpenCL kernel "s + name + " not found"); }

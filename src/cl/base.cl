@@ -8,6 +8,7 @@
 #pragma clang diagnostic ignored "-Wpass-failed"
 #endif
 
+#if WAVEFRONT_R2
 /* Tunable paramaters for -ctune :
 
 IN_WG, OUT_WG: 64, 128, 256. Default: 128.
@@ -45,6 +46,42 @@ NWORDS     number of words  == ND * 2
 G_W        "group width"  == WIDTH / NW
 G_H        "group height" == SMALL_HEIGHT / NH
 */
+#else
+/* Tunable parameters:
+
+IN_WG, OUT_WG: 64, 128, 256. Default: 128.
+IN_SIZEX, OUT_SIZEX: 4, 8, 16, 32. Default: 16.
+UNROLL_W: 0, 1.  1 = fully unroll fft_WIDTH's radix loop (variants 0 and 1, FP32, NTTs), 0 = never unroll it.  Default: 1.
+UNROLL_H: 0, 1.  Same for fft_HEIGHT.  Default: 1.
+HOIST_W, HOIST_H: 0..3.  Limits how early the compiler may compute fft_WIDTH's / fft_HEIGHT's per-radix-step LDS addresses, twiddle loads
+  and (variant 0) twiddle power chains.  Hoisting these to the start of the kernel can cost many VGPRs.  0 = compiler decides.
+  1 = not before the start of their radix step (variant 2: their stage, i.e. after the previous shufl).
+  2 = additionally, twiddle loads and power chains not before that step's butterflies (applied in tabMul and chainMul), and
+      variant 2's next-stage preloads not before the point partial_tabMul / finish_tabMul issue them.
+  3 = variant 2 only: additionally, load the cosines after the shufl instead of keeping them live across it.  Default: 0.
+*/
+
+/* List of code-specific macros. These are set by the C++ host code or derived
+EXP        the exponent
+WIDTH
+SMALL_HEIGHT
+MIDDLE
+CARRY_LEN
+NW
+NH
+AMDGPU  : if this is an AMD GPU
+NVIDIAGPU : if this is an nVidia GPU
+HAS_ASM : set if we believe __asm() can be used for AMD GCN -- pretty much deprecated, we use amdgcn_builtins instead
+HAS_PTX : set if we believe __asm() can be used for nVidia PTX
+
+-- Derived from above:
+BIG_HEIGHT == SMALL_HEIGHT * MIDDLE
+ND         number of dwords == WIDTH * MIDDLE * SMALL_HEIGHT
+NWORDS     number of words  == ND * 2
+G_W        "group width"  == WIDTH / NW
+G_H        "group height" == SMALL_HEIGHT / NH
+*/
+#endif
 
 #define STR(x) XSTR(x)
 #define XSTR(x) #x
@@ -121,6 +158,22 @@ G_H        "group height" == SMALL_HEIGHT / NH
 #define INPLACE 0
 #endif
 #endif
+#if !WAVEFRONT_R2
+#if INPLACE < 0 || INPLACE > 3
+#error INPLACE must be 0, 1, 2 or 3
+#endif
+// Hidden, for testing:  the in-place layout (1, 2 or 3) of the 64-bit data types (FP64, GF61) and of the 32-bit ones (FP32, GF31),
+// INPLACE by default (Gpu.cpp passes them only in place).  INPLACE=0 cannot be split.
+#if !defined(INPLACE64)
+#define INPLACE64 INPLACE
+#endif
+#if !defined(INPLACE32)
+#define INPLACE32 INPLACE
+#endif
+#if (INPLACE == 0) != (INPLACE64 == 0) || (INPLACE == 0) != (INPLACE32 == 0) || INPLACE64 > 3 || INPLACE32 > 3
+#error INPLACE64 and INPLACE32 must be 1, 2 or 3 in place, else 0
+#endif
+#endif
 
 // FFT variant is in 3 parts.  One digit for WIDTH, one digit for MIDDLE, one digit for HEIGHT.
 // For WIDTH and HEIGHT there are 3 variants:
@@ -129,19 +182,24 @@ G_H        "group height" == SMALL_HEIGHT / NH
 //     if !TABMUL_CHAIN, read all trigs, no chainmul
 // 2   read all trigs in sin/cos format for more FMA
 // Note: smaller numbers above do more F64 and are less accurate, larger numbers have more memory accesses and are more accurate
-// For MIDDLE there are three variants:
+// For MIDDLE there are two variants:
 // 0   full length chainmul
-// 1   lots of computing trigs, very short chainmul for maximum accuracy
-// 2   FP64: read all trigs but one per thread from tables, no chainmul (FP32: as 1)
-// 3   FP64 with an odd MIDDLE factor: a Good-Thomas (PFA) middle, as the FP part of FFT6431 (the host defines PFA)
+// 1   lots of computing trigs, very short chainmul for maximum accuracy.  FFT64 with a MIDDLE that is not a power of two:  a Good-Thomas
+//     (PFA) middle, as the FP part of FFT6431 (the host defines PFA)
 #define FFT_VARIANT_W    (FFT_VARIANT / 100)
 #define FFT_VARIANT_M    (FFT_VARIANT % 100 / 10)
 #define FFT_VARIANT_H    (FFT_VARIANT % 10)
 #if FFT_VARIANT_W > 2
 #error FFT_VARIANT_W must be between 0 and 2
 #endif
+#if WAVEFRONT_R2
 #if FFT_VARIANT_M > 3
 #error FFT_VARIANT_M must be between 0 and 3
+#endif
+#else
+#if FFT_VARIANT_M > 1
+#error FFT_VARIANT_M must be between 0 and 1
+#endif
 #endif
 #if FFT_VARIANT_H > 2
 #error FFT_VARIANT_H must be between 0 and 2
@@ -202,7 +260,35 @@ G_H        "group height" == SMALL_HEIGHT / NH
 #define TABMUL_CHAIN32 0
 #endif
 #if !defined(TABMUL_CHAIN61)
-#define TABMUL_CHAIN61 0
+#define TABMUL_CHAIN61 0        // 1:  tabMul reads one twiddle and chains the others (raw tables, CMUL61WHERE's ones digit is ignored)
+#endif
+#if !WAVEFRONT_R2
+// GF61 complex multiplies by a twiddle read from a table (cmulTwid in math.cl).  CMUL61 is how the tables store the twiddles:
+//   ones digit, a twiddle read alone:                 0 as is (cmul), 1 times 4 (cmul4)
+//   tens digit, a twiddle read with its Karatsuba terms:  0 as is (cmulPre), 1 b.x and the terms times 8 (cmulPre8),
+//                                                     2 b.x and the terms times 4, the data doubled (cmulPre4, keeps mad64s)
+// CMUL61WHERE picks, per table, whether its twiddles are read alone (digit 0) or with their Karatsuba terms (digit 1):
+//   ones:  tabMul (fft_WIDTH, fft_HEIGHT);  tens:  middleMul, pfaRowMiddle;  hundreds:  middleMul2, pfaTwiddle(Inv).
+// The tail line multipliers (TAIL_TRIGS61 >= 1) are always read alone.
+#if !defined(CMUL61)
+#if AMDGPU
+#define CMUL61 20
+#else
+#define CMUL61 11
+#endif
+#endif
+#if !defined(CMUL61WHERE)
+#if AMDGPU
+#define CMUL61WHERE 1           // Karatsuba terms from the table:  timed faster on AMD (PR #190)
+#else
+#define CMUL61WHERE 0
+#endif
+#endif
+#define CMUL61_ONE (CMUL61 % 10)
+#define CMUL61_K (CMUL61 / 10 % 10)
+#define CMUL61_TAB (TABMUL_CHAIN61 != 1 && CMUL61WHERE % 10 != 0)
+#define CMUL61_MID (!MIDDLE_CHAIN61 && CMUL61WHERE / 10 % 10 != 0)
+#define CMUL61_MID2 (CMUL61WHERE / 100 % 10 != 0)
 #endif
 #if !defined(MODM31)
 #if AMDGPU && WAVEFRONT == 32
@@ -231,6 +317,7 @@ G_H        "group height" == SMALL_HEIGHT / NH
 #if !defined(HOIST_W)
 #define HOIST_W 0
 #endif
+#if WAVEFRONT_R2
 #if !defined(HOIST_H)
 #define HOIST_H 0
 #endif
@@ -240,6 +327,11 @@ G_H        "group height" == SMALL_HEIGHT / NH
 #endif
 #if !defined(BCAST_SLOT_H)
 #define BCAST_SLOT_H 0
+#endif
+#else
+#if !defined(HOIST_H)
+#define HOIST_H 0
+#endif
 #endif
 
 #if !defined(ZEROHACK_W)
@@ -278,7 +370,7 @@ typedef uint u32;
 typedef long i64;
 typedef ulong u64;
 
-// PFA: MIDDLE = PFA * PFA_M2, with PFA = 3, 7, 9, 11, 21 or 33 (also 5, 15 and 25 without GF31) and PFA_M2 a power of two, on an NTT or hybrid type is done as a Good-Thomas
+// PFA: MIDDLE = PFA * PFA_M2, with PFA = 3, 7, 9 or 11 (also 5 and 15 without GF31) and PFA_M2 a power of two, on an NTT or hybrid type is done as a Good-Thomas
 // prime-factor transform.  The ND pairs of words are split into PFA rows of PFA_L pairs by the Chinese remainder theorem: pair p is
 // in row p % PFA at binary index p % PFA_L.  Each row is an ordinary power-of-two transform of WIDTH * PFA_M2 * SMALL_HEIGHT pairs
 // (width, middle radix PFA_M2, height).  The radix-PFA between the rows (fftMiddleIn/Out) uses only a PFA-th root of unity, which
@@ -292,11 +384,23 @@ typedef ulong u64;
 #define PFA 0
 #endif
 #if PFA
+#if WAVEFRONT_R2
 #if (PFA != 3 && PFA != 5 && PFA != 7 && PFA != 9 && PFA != 11 && PFA != 15 && PFA != 21 && PFA != 25 && PFA != 33) || MIDDLE % PFA || ((MIDDLE / PFA) & (MIDDLE / PFA - 1))
 #error PFA needs MIDDLE = 3, 5, 7, 9, 11, 15, 21, 25 or 33 times a power of two
 #endif
 #if NTT_GF31 && (PFA == 5 || PFA == 15 || PFA == 25)
 #error PFA 5, 15 and 25 need a 5th root of unity, which GF(M31^2) does not have
+#endif
+#else
+#if (PFA != 3 && PFA != 5 && PFA != 7 && PFA != 9 && PFA != 11 && PFA != 13 && PFA != 15) || MIDDLE % PFA || ((MIDDLE / PFA) & (MIDDLE / PFA - 1))
+#error PFA needs MIDDLE = 3, 5, 7, 9, 11, 13 or 15 times a power of two
+#endif
+#if PFA == 13 && FFT_TYPE != 0                  // FFT64
+#error PFA 13 is only for FFT64
+#endif
+#if NTT_GF31 && (PFA == 5 || PFA == 15)
+#error PFA 5 and 15 need a 5th root of unity, which GF(M31^2) does not have
+#endif
 #endif
 #define PFA_M2 (MIDDLE / PFA)                   // The power-of-two part of MIDDLE
 #define PFA_BH (SMALL_HEIGHT * PFA_M2)          // The lines (BIG_HEIGHT) of a row
@@ -323,6 +427,7 @@ u32 pfaInIndex(u32 i, u32 y) {
   u32 tc = (m2 * SMALL_HEIGHT + y) % PFA * PFA_BHINV % PFA;
   return m2 + PFA_M2 * (j < tc ? j + PFA - tc : j - tc);
 }
+#if WAVEFRONT_R2
 // PFA_LINEAR puts the rotation in the width-side memory layout.
 // Logical carry order, transform coefficients and the tail layout stay unchanged.
 #if PFA_LINEAR && INPLACE && WIDTH == 512 && SMALL_HEIGHT == 512 && (MIDDLE == 6 || MIDDLE == 7 || MIDDLE == 9)
@@ -332,6 +437,9 @@ u32 pfaPhysicalRow(u32 g) {
   return m2 + PFA_M2 * (g % PFA * PFA_BHINV % PFA);
 }
 #define PFA_PHYSICAL_ROW(g) pfaPhysicalRow(g)
+#else
+#define MIDDLE_IN_INDEX(i, y) pfaInIndex(i, y)
+#endif
 #else
 #define MIDDLE_IN_INDEX(i, y) pfaInIndex(i, y)
 #endif
@@ -364,9 +472,16 @@ u32 pfaFpTailLine(u32 g) {
   g -= PFA_TW / 2 - 1;
   return (1 + g / (PFA_TW - 1)) * PFA_TW + 1 + g % (PFA_TW - 1);
 }
-// The u line of the g-th of all H/2 tail pairs, for the single-kernel FP tail (TAIL_KERNELS 0 or 2): pair 0 is row 0's self-paired
-// lines 0 and PFA_TW/2, then row 0's lines 1..PFA_TW/2-1, then for each k3 = 1..(PFA-1)/2 the lines kx = 0..PFA_TW-1 of row k3.
+// The u line of the g-th of all H/2 tail pairs, for the single-kernel FP tail (TAIL_KERNELS 0 or 2):  the PFA_FP_TAIL_PAIRS pairs of
+// pfaFpTailLine first, numbered as there, then row 0's self-paired lines 0 and PFA_TW/2, then for each k3 = 1..(PFA-1)/2 the kx = 0
+#if WAVEFRONT_R2
 u32 pfaFpTailLineAll(u32 g) { return g < PFA_TW / 2 ? g : (1 + (g - PFA_TW / 2) / PFA_TW) * PFA_TW + (g - PFA_TW / 2) % PFA_TW; }
+#else
+// line of row k3.  With one or two kernels a pair has one group number, which is where its tail trig values are (see pfaTailTrig).
+u32 pfaFpTailLineAll(u32 g) { return g < PFA_FP_TAIL_PAIRS ? pfaFpTailLine(g) : (g - PFA_FP_TAIL_PAIRS) * PFA_TW; }
+// tailSquareZero's line of group which:  0 is line 0, 1..(PFA-1)/2 the kx = 0 lines of rows k3 = which, the last line PFA_TW/2
+u32 pfaFpTailZeroLine(u32 which) { return which == PFA_FP_ZERO_GROUPS - 1 ? PFA_TW / 2 : which * PFA_TW; }
+#endif
 u32 pfaFpTailPartner(u32 line) { return (PFA - line / PFA_TW) % PFA * PFA_TW + (PFA_TW - line % PFA_TW) % PFA_TW; }
 u32 pfaFpTailTrigBase(u32 line) { return (line / PFA_TW * PFA_L + PFA * (line % PFA_TW)) % ND; }
 #else
@@ -376,6 +491,7 @@ u32 pfaFpTailTrigBase(u32 line) { return (line / PFA_TW * PFA_L + PFA * (line % 
 #define TAIL_SELF_PAIRED(line)  (!(line))             // Not "== 0", see above
 #define MIDDLE_IN_INDEX(i, y)   (i)
 #endif
+#if WAVEFRONT_R2
 
 // 2 is a primitive q-th root of unity mod Mq, so the NWORDS-th root of two used by the IBDWT weights is 2^(NWORDS^-1 mod q).
 // For a power-of-two NWORDS that is 2^(2^(q-1) / NWORDS) as 2^(q-1) == 1 mod q.  With PFA, NWORDS is PFA times a power of two
@@ -389,6 +505,7 @@ u32 pfaFpTailTrigBase(u32 line) { return (line / PFA_TW * PFA_L + PFA * (line % 
 #endif
 // log2 of MIDDLE's share of the NTT's output scale.  With PFA the factor PFA is removed in fftMiddleOut, see pfaTwiddleInv, leaving PFA_M2.
 #define LOG2_MIDDLE_NTT (PFA ? (MIDDLE / PFA == 8 ? 3 : MIDDLE / PFA == 4 ? 2 : MIDDLE / PFA == 2 ? 1 : 0) : MIDDLE == 1 ? 0 : MIDDLE == 2 ? 1 : MIDDLE == 4 ? 2 : MIDDLE == 8 ? 3 : 4)
+#endif
 
 // The host sets NO_FP64 for devices without cl_khr_fp64 (e.g. Mesa rusticl on AMD).  Such devices can still run the FFT types
 // that have no FP64 data (M31+M61, M61, and the FP32 hybrids).  All uses of double must then be compiled out.
@@ -426,6 +543,7 @@ typedef ulong2 GF61;        // A complex value using two Z61s.  For a GF(M61^2) 
 #define FFT6431         51
 #define FFT31           52
 #define FFT32           53
+#if WAVEFRONT_R2
 // A radix-six Good-Thomas row permutation never changes the low index bit.
 #if WIDTH == 512 && SMALL_HEIGHT == 512 && FFT_TYPE == FFT323161 && PFA == 3 && MIDDLE == 6
 #define NTT_PARITY_TILE(mode) ((mode) == 5)
@@ -445,6 +563,7 @@ typedef ulong2 GF61;        // A complex value using two Z61s.  For a GF(M61^2) 
 #define NTT_MIDDLE_TRANSPOSE(mode) 0
 #endif
 
+#endif
 #if FFT_TYPE < 0 || (FFT_TYPE > 4 && FFT_TYPE < 50) || FFT_TYPE > 53
 #error - unsupported FFT/NTT
 #endif
@@ -487,9 +606,13 @@ float2 OVERLOAD U2(float a, float b) { return (float2) (a, b); }
 int2 OVERLOAD U2(int a, int b) { return (int2) (a, b); }
 long2 OVERLOAD U2(i64 a, i64 b) { return (long2) (a, b); }
 uint2 OVERLOAD U2(uint a, uint b) { return (uint2) (a, b); }
+#if WAVEFRONT_R2
 ulong2 OVERLOAD U2(unsigned long a, unsigned long b) { return (ulong2) ((ulong)a, (ulong)b); }              // Two versions dealing with longs to handle TAILTGF61 constant
 #if !NO_INT128                // Without 128-bit integers (see KernelCompiler.cpp) there are no long long literals to handle
 ulong2 OVERLOAD U2(unsigned long long a, unsigned long long b) { return (ulong2) ((ulong)a, (ulong)b); }
+#endif
+#else
+ulong2 OVERLOAD U2(ulong a, ulong b) { return (ulong2) (a, b); }
 #endif
 
 // Other handy macros
@@ -498,6 +621,31 @@ ulong2 OVERLOAD U2(unsigned long long a, unsigned long long b) { return (ulong2)
 
 #define P(x) global x * restrict
 #define CP(x) const P(x)
+
+// With INPLACE the host passes the same buffer as out and in of tailMul, fftMiddleIn, fftMiddleOut, tailSquare and carryFused.
+// restrict on both is a lie, and a compiler that believes it (AMD Windows PAL/LC, RX 7700 XT) computes wrong multiplications.
+// fftHin and fftW are launched with distinct buffers even then, so they keep restrict.  INPLACE=0 is unchanged: every pointer stays restrict.
+// Reading and writing through one pointer would let the compiler share the address math, but that saving is tiny and can bloat registers.
+#if INPLACE
+#define PA_TM(x) global x *
+#define PA_MI(x) global x *
+#define PA_MO(x) global x *
+#define PA_TS(x) global x *
+#define PA_CF(x) global x *
+#else
+#define PA_TM(x) P(x)
+#define PA_MI(x) P(x)
+#define PA_MO(x) P(x)
+#define PA_TS(x) P(x)
+#define PA_CF(x) P(x)
+#endif
+#define CPA_TM(x) const PA_TM(x)
+#define CPA_MI(x) const PA_MI(x)
+#define CPA_MO(x) const PA_MO(x)
+#define CPA_TS(x) const PA_TS(x)
+#define CPA_CF(x) const PA_CF(x)
+#define PA_HW(x) P(x)
+#define CPA_HW(x) const PA_HW(x)
 
 #define KERNEL(x) kernel __attribute__((reqd_work_group_size(x, 1, 1))) void
 
@@ -551,11 +699,17 @@ typedef constant const float2* TABLE_RESTRICT ConstBigTabFP32;
 typedef constant const double2* TABLE_RESTRICT BigTab;
 #endif
 typedef constant const float2* TABLE_RESTRICT BigTabFP32;
+#if !WAVEFRONT_R2
+typedef constant const u32* TABLE_RESTRICT NttWtTab;     // NTT_WEIGHT_TABLE, which the FP hybrids append to their BigTab
+#endif
 #else
 #if !NO_FP64
 typedef global const double2* TABLE_RESTRICT BigTab;
 #endif
 typedef global const float2* TABLE_RESTRICT BigTabFP32;
+#if !WAVEFRONT_R2
+typedef global const u32* TABLE_RESTRICT NttWtTab;
+#endif
 #endif
 
 //
@@ -875,6 +1029,7 @@ GF31 OVERLOAD CALOAD(TrigGF31 mem) {
 // Routines for loading/storing FFT data.  Lots of data, kernels read it once, write it once.  If possible, data should not be written to L1 cache.
 // If L2 cache is "small", we should look for ways to prioritize keeping data that is re-used in the L2 cache.
 
+#if WAVEFRONT_R2
 // Research: independently choose existing coherent load helpers for each
 // single-field branch. Mixed carry and every store/root/carry load are unchanged.
 #if (FIELD_LOAD31 && (FIELD_LOAD31 < 2 || FIELD_LOAD31 > 4)) || (FIELD_LOAD61 && (FIELD_LOAD61 < 2 || FIELD_LOAD61 > 4))
@@ -884,6 +1039,9 @@ GF31 OVERLOAD CALOAD(TrigGF31 mem) {
 #define FFTLOAD_TYPE     FIELD_LOAD31
 #elif !FFT_FP64 && !FFT_FP32 && NTT_GF61 && !NTT_GF31 && FIELD_LOAD61
 #define FFTLOAD_TYPE     FIELD_LOAD61
+#else
+#define FFTLOAD_TYPE     LOADS % 10
+#endif
 #else
 #define FFTLOAD_TYPE     LOADS % 10
 #endif
@@ -909,6 +1067,17 @@ GF31 OVERLOAD CALOAD(TrigGF31 mem) {
 #define FFTLOAD    LOAD
 #endif
 
+#if WAVEFRONT_R2
+#if FFTSTORE_TYPE == 1
+#define FFTSTORE   NTSTORE
+#elif FFTSTORE_TYPE == 2
+#define FFTSTORE   L2STORE
+#elif FFTSTORE_TYPE == 3
+#define FFTSTORE   EFSTORE
+#else
+#define FFTSTORE   STORE
+#endif
+#else
 #if FFTSTORE_TYPE == 1
 #define FFTSTORE   NTSTORE
 #elif FFTSTORE_TYPE == 2
@@ -919,7 +1088,25 @@ GF31 OVERLOAD CALOAD(TrigGF31 mem) {
 #define FFTSTORE   STORE
 #endif
 
-// Routines for loading/storing carryShuttle data.  CarryFused writes it once, and reads it once.  The data is never used again.
+// Routine for loading read-only FFT data that is read once per use (tailMul multipliers and P-1 stage 2's table operands).
+// For now, this is not -tune'd.  These loads ought to behave identically to use once carry shuttle loads, thus the use of CSLOAD_TYPE below.
+
+#if CSLOAD_TYPE == 1
+#define FFT_RO_LOAD    NTLOAD
+#elif CSLOAD_TYPE == 2
+#define FFT_RO_LOAD    L2LOAD
+#elif CSLOAD_TYPE == 3
+#define FFT_RO_LOAD    EFLOAD
+#elif CSLOAD_TYPE == 4
+#define FFT_RO_LOAD    LULOAD
+#elif CSLOAD_TYPE == 5
+#define FFT_RO_LOAD    NCLOAD
+#else
+#define FFT_RO_LOAD    LOAD
+#endif
+#endif
+
+// Routines for loading and storing carryShuttle data.  CarryFused writes the carryShuttle once, and reads it once.  The data is never used again.
 // If possible, data should not be written to L1 cache and not written to memory after it is read.
 
 #if CSLOAD_TYPE == 1
@@ -1080,6 +1267,7 @@ void OVERLOAD barFence(void) {
 // makes ptxas reserve all 16 hardware barriers, which on sm_120 leaves room for one block per SM (why register bar.sync was "horribly slow
 // on an RTX 5070Ti"), and a branch per id splits the code into basic blocks.  nVidia's OpenCL hangs on the predicated form (TITAN V,
 // driver 580) and miscompiled the branch form, so OpenCL keeps the id in a register.
+#if WAVEFRONT_R2
 #if GROUP_SYNC && CUDA_BACKEND && HAS_PTX>=1200 && WIDTH==512 && SMALL_HEIGHT==512 && (MIDDLE==6 || MIDDLE==7 || MIDDLE==9)
   #undef ENABLE_SUBBARRIER
   #if (NTT_GF61 && FFT_FP32 && (GROUP_SYNC&1)) || (NTT_GF61 && !FFT_FP32 && (GROUP_SYNC&2)) || (!NTT_GF61 && (GROUP_SYNC&4))
@@ -1088,12 +1276,14 @@ void OVERLOAD barFence(void) {
     #define ENABLE_SUBBARRIER 0
   #endif
 #endif
+#endif
 #if HAS_PTX >= 200         // bar.sync with thread count requires sm_20 support or higher
 void subBarrier(const u32 numWG, const u32 WG) {
   u32 const grp = get_local_id(0) / WG;
 #if !CUDA_BACKEND
   __asm volatile("bar.sync %0, %1;" : : "r"(grp + 1), "n"(WG) : "memory");
 #else
+#if WAVEFRONT_R2
   // CUDA PTX bar.sync implies .aligned. Each warp participates
   // in just one numbered barrier here. Use barrier.sync without
   // .aligned at the literal IDs to allow independently arriving
@@ -1108,6 +1298,13 @@ void subBarrier(const u32 numWG, const u32 WG) {
                    " setp.eq.u32 %%p, %0, 0;\n\t"
                    " @%%p " PRPLL_SUB_SYNC " 1, %1;\n\t"
                    " @!%%p " PRPLL_SUB_SYNC " 2, %1;}"
+#else
+  if (numWG <= 2) {
+    __asm volatile("{.reg .pred %%p;\n\t"
+                   " setp.eq.u32 %%p, %0, 0;\n\t"
+                   " @%%p bar.sync 1, %1;\n\t"
+                   " @!%%p bar.sync 2, %1;}"
+#endif
                    : : "r"(grp), "n"(WG) : "memory");
   } else {
     __asm volatile("{.reg .pred %%p0, %%p1, %%p2, %%p3;\n\t"
@@ -1115,6 +1312,7 @@ void subBarrier(const u32 numWG, const u32 WG) {
                    " setp.eq.u32 %%p1, %0, 1;\n\t"
                    " setp.eq.u32 %%p2, %0, 2;\n\t"
                    " setp.eq.u32 %%p3, %0, 3;\n\t"
+#if WAVEFRONT_R2
                    " @%%p0 " PRPLL_SUB_SYNC " 1, %1;\n\t"
                    " @%%p1 " PRPLL_SUB_SYNC " 2, %1;\n\t"
                    " @%%p2 " PRPLL_SUB_SYNC " 3, %1;\n\t"
@@ -1122,6 +1320,14 @@ void subBarrier(const u32 numWG, const u32 WG) {
                    : : "r"(grp), "n"(WG) : "memory");
   }
 #undef PRPLL_SUB_SYNC
+#else
+                   " @%%p0 bar.sync 1, %1;\n\t"
+                   " @%%p1 bar.sync 2, %1;\n\t"
+                   " @%%p2 bar.sync 3, %1;\n\t"
+                   " @%%p3 bar.sync 4, %1;}"
+                   : : "r"(grp), "n"(WG) : "memory");
+  }
+#endif
 #endif
 }
 #endif
@@ -1209,7 +1415,8 @@ void barsync(const u32 numWG, const u32 WG) {
 
 // OPAQUE(x) hides x's value from the optimizer, forcing expressions that use x afterwards to be recomputed rather than
 // reused from registers.  The asm constraint letter is backend-specific, and the other backend's is a compile error.
-// OPAQUE takes a 32-bit integer, OPAQUE_F64 a double (PTX needs a different constraint letter for each).
+// OPAQUE takes a 32-bit integer, OPAQUE_F64 a double, OPAQUE_U64 a 64-bit integer (PTX needs a different constraint letter for each).
+#if WAVEFRONT_R2
 #if HAS_ASM
 #define OPAQUE(x) __asm volatile("" : "+v"(x))
 #define OPAQUE_F64(x) __asm volatile("" : "+v"(x))
@@ -1219,6 +1426,30 @@ void barsync(const u32 numWG, const u32 WG) {
 #else
 #define OPAQUE(x)
 #define OPAQUE_F64(x)
+#endif
+#else
+#if HAS_ASM
+#define OPAQUE(x) __asm volatile("" : "+v"(x))
+#define OPAQUE_F64(x) __asm volatile("" : "+v"(x))
+#define OPAQUE_U64(x) __asm volatile("" : "+v"(x))
+#elif HAS_PTX
+#define OPAQUE(x) __asm volatile("" : "+r"(x))
+#define OPAQUE_F64(x) __asm volatile("" : "+d"(x))
+#define OPAQUE_U64(x) __asm volatile("" : "+l"(x))
+#else
+#define OPAQUE(x)
+#define OPAQUE_F64(x)
+#define OPAQUE_U64(x)
+#endif
+
+// NVRTC_ZERO_FIX (set by the CUDA backend for NVRTC below 13.1 on Blackwell): NVRTC's own PTX-to-CUBIN compiler generates wrong
+// code for carryFused when a weight-shift constant it can see is 0 (EXP % NWORDS a multiple of 61 with PFA).  HIDE_ZERO(x) makes
+// x opaque when it is 0, so the compiler cannot fold it.  Nothing changes for any other value of x.
+#if NVRTC_ZERO_FIX
+#define HIDE_ZERO(x) do { if ((x) == 0) { OPAQUE(x); } } while (0)
+#else
+#define HIDE_ZERO(x)
+#endif
 #endif
 
 // nVidia GPUs (Hopper architecture sm 9.0 and later) support Programatic Dependent Launch where the tail end execution of one kernel can overlap
@@ -1242,18 +1473,25 @@ void dependentLaunch() {
 
 void dependentLaunchWait() {
 #if CUDA_BACKEND && HAS_PTX >= 900 && PDL
-  // The compiler must not hoist dependent loads above the grid wait. A volatile
-  // asm without a memory clobber only preserves the instruction itself.
+  // The "memory" clobber keeps the compiler from moving loads of the previous kernel's output above the wait (volatile alone only
+  // keeps the asm itself in place).  CUDA's own cudaGridDependencySynchronize() is this asm with the same clobber.
+#if WAVEFRONT_R2
   __asm volatile("griddepcontrol.wait;" ::: "memory");  // cudaGridDependencySynchronize()
 #if PDL_EARLY
   // Data reads still follow the full predecessor wait. Only the notification
   // allowing the next kernel's independent setup is moved earlier.
   __asm volatile("griddepcontrol.launch_dependents;");
 #endif
+#else
+  // Read no global data before the wait, not even data written two or more kernels back: carryFused reading its first half
+  // early gave Gerbicz errors on an RTX 5080 (types 1 and 2).
+  __asm volatile("griddepcontrol.wait;" ::: "memory");     // same as cudaGridDependencySynchronize();
+#endif
 #endif
 }
 
-
+// carryFused of the NTT types (all but FFT64 and FFT32) reads its weight shifts and big-word flags from a table (see weight.cl):
+#if WAVEFRONT_R2
 #ifndef INPLACE_TILE
 #define INPLACE_TILE 16
 #endif
@@ -1282,4 +1520,54 @@ void dependentLaunchWait() {
 #endif
 #if INPLACE_TILE61 != 16 && L2_STRIPING
 #error Smaller field tiles do not support L2 striping
+#endif
+#else
+// 1 = one table of NWORDS / 2 entries kept in registers between the two weight loops, 2 = the same table reloaded for the second
+// loop.  Both loops use the same shifts (see weight.cl).
+#ifndef NTT_WEIGHT_TABLE
+#define NTT_WEIGHT_TABLE 0
+#endif
+#if NTT_WEIGHT_TABLE == 3                // Was a second table for the second loop, which no longer needs one:  taken as 2
+#undef NTT_WEIGHT_TABLE
+#define NTT_WEIGHT_TABLE 2
+#endif
+#if NTT_WEIGHT_TABLE < 0 || NTT_WEIGHT_TABLE > 2
+#error NTT_WEIGHT_TABLE must be 0, 1 or 2
+#endif
+
+// With INPLACE the middle kernels transpose TILE x TILE tiles, and the in-place memory layout (see middle.cl) is built from them.
+// The layout is shared by element size, so one tile serves both data types of a size: TILE64 is FP64's and GF61's, TILE32
+// FP32's and GF31's.
+// TILE64 is 16 on AMD (256-byte runs): on a Radeon Pro VII at 512:16:512 8x8 tiles doubled both middle kernels (INPLACE=1 and 3).
+// 8 elsewhere: 8 was as fast or faster than 16 on TITAN V and RTX 5080.  TILE32 16 was faster on the 5080.  Gpu.cpp and tune.cpp
+// have the same defaults.
+#ifndef TILE64
+#define TILE64 (AMDGPU ? 16 : 8)
+#endif
+#ifndef TILE32
+#define TILE32 16
+#endif
+#if (TILE64 != 8 && TILE64 != 16) || (TILE32 != 8 && TILE32 != 16)
+#error TILE64 and TILE32 must be 8 or 16
+#endif
+#if (TILE64 != 16 || TILE32 != 16) && L2_STRIPING
+#error L2_STRIPING needs 16x16 tiles (-use TILE64=16)
+#endif
+
+// INPLACE=3's pads in bytes (see middle.cl).  Gpu.cpp sizes the buffers and passes the values it used, these are only for completeness.
+#ifndef ROWPAD
+#define ROWPAD 256
+#endif
+#ifndef BLKPAD
+#define BLKPAD 256
+#endif
+#ifndef MIDPAD
+#define MIDPAD 2048
+#endif
+
+// carryFused processes WMUL lines per workgroup.  Increasing WMUL to 2 reduces carryShuttle activity.  This led to a 1% speedup on
+// Titan V.  Testing on other GPUs is needed.  (Here rather than in carryfused.cl as middle.cl's INPLACE=3 carryFused helpers use it.)
+#ifndef WMUL
+#define WMUL 2
+#endif
 #endif

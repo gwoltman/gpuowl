@@ -10,17 +10,36 @@
 #include "Primes.h"
 #include "FFTConfig.h"
 
+#include <algorithm>
 #include <cassert>
 #include <string>
 #include <optional>
 #include <charconv>
 #include <cinttypes>
+#include <cmath>
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
 
 namespace {
+
+// A non-negative number written as an integer or as a float ("1000000", "1e6"), as Prime95 reads its bounds.
+bool parseNumber(const string& s, double& x) {
+  if (s.empty()) { return false; }
+  char *end = nullptr;
+  x = strtod(s.c_str(), &end);
+  return end == s.c_str() + s.size() && std::isfinite(x) && x >= 0 && x < 9e15;
+}
+
+bool equalsIgnoreCase(const string& a, const char *b) {
+  size_t const n = strlen(b);
+  if (a.size() != n) { return false; }
+  for (size_t i = 0; i < n; ++i) {
+    if (tolower(static_cast<unsigned char>(a[i])) != b[i]) { return false; }
+  }
+  return true;
+}
 
 bool isHex(const string& s) {
   u32 dummy{};
@@ -33,15 +52,17 @@ bool isHex(const string& s) {
 // PRP=FEEE9DCD59A0855711265C1165C4C693,1,2,124647911,-1,77,0
 // DoubleCheck=E0F583710728343C61643028FBDBA0FB,70198703,75,1
 // Cert=B2EE67DC0A514753E488794C9DD6F6BD,1,2,82997591,-1,162105
-std::optional<Task> parse(const std::string& line) {
-  if (line.empty() || line[0] == '#') { return {}; }
-
-  // The line keeps its "\n" (or "\r\n"); strip it so that a last field such as the exponent parses.
-  vector<string> topParts = split(rstripNewline(line), '=');
+// Pminus1=B2EE67DC0A514753E488794C9DD6F6BD,1,2,82997591,-1,1000000,30000000
+// Pfactor=B2EE67DC0A514753E488794C9DD6F6BD,1,2,82997591,-1,76,1.3
+// The line is the verbatim worktodo line (task.line); body is the line without its "\n" (parse).
+std::optional<Task> parseBody(const std::string& line, const std::string& body) {
+  vector<string> topParts = split(body, '=');
 
   bool isPRP = false;
   bool isLL = false;
   bool isCERT = false;
+  bool isPM1 = false;
+  bool isPFACTOR = false;
 
   if (topParts.size() == 2) {
     const string& kind = topParts.front();
@@ -51,6 +72,67 @@ std::optional<Task> parse(const std::string& line) {
       isLL = true;
     } else if (kind == "Cert") {
       isCERT = true;
+    } else if (equalsIgnoreCase(kind, "pminus1")) {
+      isPM1 = true;
+    } else if (equalsIgnoreCase(kind, "pfactor")) {
+      isPFACTOR = true;
+    }
+  }
+
+  if (isPM1 || isPFACTOR) {
+    vector<string> parts = split(topParts.back(), ',');
+    if (!parts.empty() && (parts.front() == "N/A" || parts.front().empty())) {
+      parts.erase(parts.begin()); // skip empty AID
+    }
+
+    string AID;
+    if (!parts.empty() && parts.front().size() == 32 && isHex(parts.front())) {
+      AID = parts.front();
+      parts.erase(parts.begin());
+    }
+
+    // "k,b,n,c," then B1,B2 (Pminus1) or the trial factoring depth and the number of tests saved (Pfactor), optionally followed
+    // (Pminus1) by the trial factoring depth and B2_start, and by a quoted list of known factors, which is not used.  Only 2^n-1 is ours.
+    if (parts.size() >= 6 && parts[0] == "1" && parts[1] == "2" && parts[3] == "-1") {
+      u64 exp{};
+      const char *end = parts[2].c_str() + parts[2].size();
+      auto [ptr, ec] = from_chars(parts[2].c_str(), end, exp, 10);
+      double x{}, y{};
+      if (ptr == end && ec == std::errc{} && exp > 1000 && parseNumber(parts[4], x) && parseNumber(parts[5], y)) {
+        if (!Primes{}.isPrime(exp)) {
+          log("worktodo.txt line ignored, exponent %" PRIu64 " is not prime: \"%s\"\n", exp, rstripNewline(line).c_str());
+          return {};
+        }
+        Task task{};
+        task.kind = Task::PM1;
+        task.exponent = exp;
+        task.AID = AID;
+        task.line = line;
+        if (isPM1) {
+          if (x >= 2) {    // B1 = 0 or 1 is not a bound; B2 = 0 means no stage 2
+            task.B1 = u64(x);
+            task.B2 = u64(y);
+            // B2_start (a stage 2 over (B2_start, B2] only) is not supported, and running the whole of (B1, B2] instead would not be
+            // what the line asks for.  It is found as Prime95 finds it (commonc.c, parseWorkToDoLine):  the field after B2, unless it
+            // is the quoted factor list, is always the trial factoring depth, B2_start is the field after that one, and a B2_start
+            // that is not above B1 is no start bound.
+            auto const unquoted = [&](size_t i) { return parts.size() > i && !parts[i].empty() && parts[i].front() != '"'; };
+            double start{};
+            if (unquoted(6) && unquoted(7) && parseNumber(parts[7], start) && u64(start) > task.B1) {
+              log("worktodo.txt line ignored, B2_start (%" PRIu64 ") is not supported: PRPLL runs stage 2 from B1 only; remove the "
+                  "field to run B1=%" PRIu64 " B2=%" PRIu64 ": \"%s\"\n", u64(start), task.B1, task.B2, rstripNewline(line).c_str());
+              return {};
+            }
+            return task;
+          }
+        } else if (x >= 0 && x < 100 && y >= 0) {
+          // The bounds are chosen when the line runs (Task::executePM1).  testsSaved is capped at 100, as Prime95 caps it.
+          task.pfactor = true;
+          task.tfBits = x;
+          task.testsSaved = std::min(y, 100.0);
+          return task;
+        }
+      }
     }
   }
 
@@ -84,7 +166,17 @@ std::optional<Task> parse(const std::string& line) {
       log("worktodo.txt line ignored, exponent %" PRIu64 " is not prime: \"%s\"\n", exp, rstripNewline(line).c_str());
       return {};
     }
-    if (exp > 1000) { return {{.kind=isPRP ? Task::PRP : Task::LL, .exponent=exp, .AID=AID, .line=line, .squarings=0}}; }
+    if (exp > 1000) {
+      Task task{.kind=isPRP ? Task::PRP : Task::LL, .exponent=exp, .AID=AID, .line=line, .squarings=0};
+      // PRP=k,b,n,c,how_far_factored,tests_saved,...:  the trial factoring depth and whether P-1 is wanted (prpPm1Bounds)
+      double tf{}, saved{};
+      if (isPRP && mersenne && parts.size() >= 6 && parseNumber(parts[4], tf) && tf < 100 && parseNumber(parts[5], saved)) {
+        task.pm1Fields = true;
+        task.tfBits = tf;
+        task.testsSaved = std::min(saved, 100.0);
+      }
+      return task;
+    }
   }
   if (isCERT) {
     vector<string> parts = split(topParts.back(), ',');
@@ -111,6 +203,15 @@ std::optional<Task> parse(const std::string& line) {
   return {};
 }
 
+std::optional<Task> parse(const std::string& line) {
+  if (line.empty() || line[0] == '#') { return {}; }
+  // The line keeps its "\n" (or "\r\n"); strip it so that a last field such as the exponent parses.
+  string const body = rstripNewline(line);
+  // Blank (or whitespace-only) lines are skipped silently
+  if (body.find_first_not_of(" \t\r") == string::npos) { return {}; }
+  return parseBody(line, body);
+}
+
 // Whether Task::execute can run exponent E: FFTConfig::bestFit throws "No FFT" when E is above every FFT's maxExp,
 // and the Gpu constructor throws "FFT size too large" when E gives fewer bits/word than the chosen FFT's minimum.
 static bool fftFits(const Args& args, u64 E, bool errorChecked) {
@@ -129,6 +230,7 @@ static std::optional<Task> bestTask(const Args& args, const fs::path& fileName) 
   bool const smallest = args.smallest;
   optional<Task> best;
   File fi = File::openRead(fileName);
+  fi.waitForUnterminatedLastLine();
   // A missing file means no work; any other failure to open it (permissions, I/O error) must not look like an empty
   // queue, which ends the run with exit code 0 as if all the work were done.
   if (!fi && errno != ENOENT) {
@@ -148,7 +250,7 @@ static std::optional<Task> bestTask(const Args& args, const fs::path& fileName) 
                  || ((best->kind != Task::CERT || task->kind == Task::CERT) && smallest && task->exponent < best->exponent))) {
       // A PRP/LL exponent that no FFT can run would throw in Task::execute and end the worker; the line is never
       // deleted, so every restart would pick it and die again, and the work behind it would never run.  Skip it.
-      if (task->kind != Task::CERT && !fftFits(args, task->exponent, task->kind == Task::PRP)) {
+      if (task->kind != Task::CERT && !fftFits(args, task->exponent, task->kind == Task::PRP || task->kind == Task::PM1)) {
         log("No FFT can run exponent %" PRIu64 "; skipping worktodo line \"%s\"\n", task->exponent, rstripNewline(task->line).c_str());
         continue;
       }
@@ -213,7 +315,7 @@ optional<Task> getWork(Args& args, i32 instance) {
     if (!task) { return {}; }
 
     string const workLine = task->line;
-    File::append(localWork, workLine);
+    appendLine(localWork, workLine);
 
     if (deleteLine(worktodo, workLine, initialSize)) {
       return task;
@@ -249,6 +351,8 @@ std::optional<Task> Worktodo::getTask(Args &args, i32 instance) {
       return Task{.kind=Task::VERIFY, .verifyPath=path};
     }
   }
+  // -prp, -ll, -verify:  those tasks only (above), then exit;  worktodo.txt is not read (and there is one worker, Args::setDefaults)
+  if (args.singleRun) { return {}; }
   return getWork(args, instance);
 }
 

@@ -16,6 +16,7 @@
 #include <array>
 #include <map>
 #include <cinttypes>
+#include <optional>
 
 using namespace std;
 
@@ -38,18 +39,24 @@ u32 parseInt(const string& s) {
   return u32(strtod(s.c_str(), nullptr) * multiple);
 }
 
-// The middles above 16 are offered (by allShapes(): -tune, a size range in -fft, the -h list) only in the shapes whose BPW has been
-// checked.  For the pure NTTs (FFT3161, FFT61) the interpolated BPW (see the FFTShape constructor) is within 0.05 of, or below, a
-// closed-form model of the CRT wrap at every width and height; they are offered up to 1K:M:1K, the sizes that have been run.  Not
-// at MIDDLE=33: their GF61 middle spills, and on a 7900 XTX they were 26-52% slower than the next larger FFT.
-// The other types have roundoff that interpolation can only guess at, so only their shapes with a measured fftbpw.h row are
-// offered (FP64 rows are stored as W >= H and cover the mirrored shape too), and 2:256:25:512, whose interpolated 34.22 was
-// validated (50000 iterations at the worst-ROE options of the FFT3261 rows: ROEmax .312).
-bool checkedAbove16(enum FFT_TYPES t, u32 w, u32 m, u32 h) {
-  if (t == FFT3161 || t == FFT61) { return (m == 21 || m == 25) && w <= 1024 && h <= 1024; }
-  if (t == FFT3261 && w == 256 && m == 25 && h == 512) { return true; }
-  auto const spec = [&](u32 a, u32 b) { return (t ? to_string(t) + ':' : "") + numberK(a) + ':' + numberK(m) + ':' + numberK(b); };
-  return BPW.contains(spec(w, h)) || (t == FFT64 && h > w && BPW.contains(spec(h, w)));
+// The max bpw of an FFT32 shape fftbpw.h does not list, from the rows it does list:  FFT32's limit depends mostly on the size.
+// Interpolates in log2(size) between the nearest smaller and larger listed sizes, taking the lowest row of each size.  Checked
+// against the listed rows with a non power of two middle:  53:256:3:256, :5:256 and :6:256 come within 0.02 of the interpolation
+// from the power of two sizes around them, 53:256:7:256 0.08 below it.  Returns false if the size is outside the listed range.
+bool fft32TableBpw(u32 size, float* bpw) {
+  float loBpw = 0, hiBpw = 0;
+  u32 loSize = 0, hiSize = 0;
+  for (const auto& [spec, b] : BPW) {
+    vector<string> const v = split(spec, ':');
+    if (v.size() != 4 || parseInt(v[0]) != 53) { continue; }
+    u32 const n = parseInt(v[1]) * parseInt(v[2]) * parseInt(v[3]) * 2;
+    if (n <= size && (n > loSize || (n == loSize && b[0] < loBpw))) { loSize = n; loBpw = b[0]; }
+    if (n >= size && (!hiSize || n < hiSize || (n == hiSize && b[0] < hiBpw))) { hiSize = n; hiBpw = b[0]; }
+  }
+  if (!loSize || !hiSize) { return false; }
+  float const f = hiSize == loSize ? 0.0f : float(log2(double(size) / loSize) / log2(double(hiSize) / loSize));
+  *bpw = loBpw + f * (hiBpw - loBpw);
+  return true;
 }
 
 } // namespace
@@ -101,16 +108,16 @@ vector<FFTShape> FFTShape::multiSpec(const string& iniSpec) {
   return ret;
 }
 
-vector<FFTShape> FFTShape::allShapes(u32 sizeFrom, u32 sizeTo) {
+vector<FFTShape> FFTShape::allShapes(u32 sizeFrom, u32 sizeTo, bool withFp32M31) {
   vector<FFTShape> configs;
-  for (enum FFT_TYPES const type : {FFT64, FFT6431, FFT3161, FFT3261, FFT61, FFT323161}) {
+  vector<FFT_TYPES> types{FFT64, FFT6431, FFT3161, FFT3261, FFT61, FFT323161};
+  if (withFp32M31) { types.push_back(FFT3231); }
+  for (enum FFT_TYPES const type : types) {
     for (u32 const width : {256, 512, 1024, 2048, 4096}) {
       for (u32 const height : {256, 512, 1024, 2048}) {
-        for (u32 middle = 1; middle <= 33; ++middle) {
-          if (!validMiddle(middle)) continue;
+        for (u32 const middle : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}) {
           if (middle == 1 && (width != 256 || height != 256)) continue;  // MIDDLE=1 only for the 128K FFT; larger sizes are better with MIDDLE > 1
           if (type != FFT64 && type != FFT32 && (middle & (middle - 1)) && !(pfaMiddle(middle, type) && pfaType(type))) continue;  // Reject unsupported middles in NTTs and hybrid FFTs
-          if (middle > 16 && !checkedAbove16(type, width, middle, height)) continue;
           u32 const sz = width * height * middle * 2;
           if (sizeFrom <= sz && sz <= sizeTo) {
             configs.emplace_back(type, width, middle, height);
@@ -157,8 +164,8 @@ FFTShape::FFTShape(enum FFT_TYPES t, u32 w, u32 m, u32 h) :
 
   // Same limits FFTConfig applies to a full spec.  Shapes can also arrive here from -tune / -info / size ranges, and a
   // too-small one (e.g. 128:2:128) drives middle to 0 in the fallback below and then loops forever.
-  if ((w != 256 && w != 512 && w != 1024 && w != 2048 && w != 4096) || !validMiddle(m) || (h != 256 && h != 512 && h != 1024 && h != 2048)) {
-    log("Invalid FFT shape %u:%u:%u (width 256/512/1024/2048/4096, middle 1..16, 17, 19, 21, 25 or 33, height 256/512/1024/2048)\n", w, m, h);
+  if ((w != 256 && w != 512 && w != 1024 && w != 2048 && w != 4096) || m < 1 || m > 16 || (h != 256 && h != 512 && h != 1024 && h != 2048)) {
+    log("Invalid FFT shape %u:%u:%u (width 256/512/1024/2048/4096, middle 1..16, height 256/512/1024/2048)\n", w, m, h);
     throw "Invalid FFT shape";
   }
 
@@ -177,30 +184,20 @@ FFTShape::FFTShape(enum FFT_TYPES t, u32 w, u32 m, u32 h) :
       }
     }
   } else if (isPfa()) {
-    // An NTT has no roundoff, so its BPW depends only on its size.  Interpolate in log2(size) between the W:M0:H and
-    // W:2*M0:H shapes of the same type, M0 the largest power of two below MIDDLE.  Above MIDDLE=16 the twice-as-large shape is
-    // 2W:M0:H (W:M0:2H at the largest width), the same word count.
+    // Interpolate in log2(size) between the W:M0:H and W:2*M0:H shapes of the same type, M0 the largest power of two below MIDDLE.
     u32 m0 = 1;
-    while (2 * m0 < m && m0 < 16) m0 *= 2;     // MIDDLE=33 interpolates from the 16 and 32 word counts
-    FFTShape const lo{t, w, m0, h};
-    FFTShape const hi = 2 * m0 <= 16 ? FFTShape{t, w, 2 * m0, h} : w < 4096 ? FFTShape{t, 2 * w, m0, h} : FFTShape{t, w, m0, 2 * h};
+    while (2 * m0 < m) m0 *= 2;
+    FFTShape const lo{t, w, m0, h}, hi{t, w, 2 * m0, h};
     float const f = float(log2(double(m) / m0));
     for (u32 j = 0; j < NUM_BPW_ENTRIES; ++j) bpw[j] = lo.bpw[j] + f * (hi.bpw[j] - lo.bpw[j]);
+  } else if (float b; t == FFT32 && fft32TableBpw(size(), &b)) {
+    // Assume this fft spec is worse than measured fft specs (as below), an odd middle more so (53:256:7:256 above)
+    b -= (middle % 2) ? 0.10f : 0.05f;
+    bpw = {b, b, b, b, b, b};
+    log("BPW info for %s not found, using %.2f from the listed sizes around it.\n", s.c_str(), double(b));
   } else {
     if (height > width) {
       bpw = FFTShape{t, h, m, w}.bpw;
-    } else if (m > 16) {
-      // A shape above MIDDLE=16 without a row of its own.  Interpolate in log2(size) between W:16:H and the twice-as-large 2W:16:H
-      // (W:16:2H at the largest width), as the PFA rule above, less the margin the fallback below takes.  At 512:21:512 this gives
-      // 17.78..18.08, 0.08..0.16 below what -ztune measured for its row, but at 512:25:512 up to 0.14 above.
-      FFTShape const lo{t, w, 16, h}, hi = w < 4096 ? FFTShape{t, 2 * w, 16, h} : FFTShape{t, w, 16, 2 * h};
-      float const f = float(log2(m / 16.0));
-      for (u32 j = 0; j < NUM_BPW_ENTRIES; ++j) bpw[j] = lo.bpw[j] + f * (hi.bpw[j] - lo.bpw[j]) - 0.05f;
-      if (this->isFavoredShape()) {
-        printf("BPW info for %s not found, defaults={", s.c_str());
-        for (u32 j = 0; j < NUM_BPW_ENTRIES; ++j) printf("%s%.2f", j ? ", " : "", (double) bpw[j]);
-        printf("}\n");
-      }
     } else {
       // Manipulate the shape into something that was likely pre-computed
       u32 const orig_w = w;
@@ -213,7 +210,15 @@ FFTShape::FFTShape(enum FFT_TYPES t, u32 w, u32 m, u32 h) :
       if (m < 2) m = 2;
 
       // Make up some defaults (should only happen for experimental FFT types (t >= 52)
-      if (w == orig_w && m == orig_m && h == orig_h) {
+      if (w == orig_w && m == orig_m && h == orig_h && (t == FFT31 || t == FFT32)) {
+        // At or below the measured rows of fftbpw.h, which depend mostly on the size.  FFT31's limit drops by ~0.28 bpw per
+        // doubling, FFT32's (zero-mean words) by ~0.3, from 5.54 at 128K words to 2.35 at 256M (odd middles a little lower).
+        double const log2N = log2(double(size()));
+        float const b = t == FFT31 ? float(9.9 - 0.28 * (log2N - 18))
+                      : std::max(minBpw(), float(5.40 - 0.31 * (log2N - 17)));
+        bpw = {b, b, b, b, b, b};
+        log("BPW info for %s not found, using an estimate of %.2f.\n", s.c_str(), double(b));
+      } else if (w == orig_w && m == orig_m && h == orig_h) {
         bpw = {18.1f, 18.1f, 18.1f, 18.1f, 18.1f, 18.1f};
         log("ERROR: BPW info for %s not found, using default of 18.1.\n", s.c_str());
       }
@@ -307,8 +312,8 @@ FFTConfig::FFTConfig(const string& spec) {
       log("Width must be 256, 512, 1024, 2048, or 4096.\n");
       throw "Invalid FFT spec";
     }
-    if (!FFTShape::validMiddle(m)) {
-      log("Middle must be between 1 and 16, or 17, 19, 21, 25 or 33.\n");
+    if (m < 1 || m > 16) {
+      log("Middle must be between 1 and 16.\n");
       throw "Invalid FFT spec";
     }
     if (h != 256 && h != 512 && h != 1024 && h != 2048) {
@@ -316,7 +321,7 @@ FFTConfig::FFTConfig(const string& spec) {
       throw "Invalid FFT spec";
     }
     if (fft_type != FFT64 && fft_type != FFT32 && (m & (m - 1)) && !(FFTShape::pfaMiddle(m, fft_type) && FFTShape::pfaType(fft_type))) {
-      log("NTT and hybrid FFT middle must be 1, 2, 3, 4, 6, 7, 8, 9, 11, 12, 14, 16, 21 or 33 (also 5, 10, 15 and 25 for the types with GF61 but no GF31).\n");
+      log("NTT and hybrid FFT middle must be 1, 2, 3, 4, 6, 7, 8, 9, 11, 12, 14 or 16 (also 5, 10 and 15 for the types with GF61 but no GF31).\n");
       throw "Invalid FFT spec";
     }
   }
@@ -330,9 +335,9 @@ FFTConfig::FFTConfig(const string& spec) {
       log("No FFT of type %d with size '%s'\n", int(fft_type), v[0].c_str());
       throw "Invalid FFT spec";
     }
-    *this = {shapes.front(), DEFAULT_VARIANT, CARRY_AUTO};
+    *this = {shapes.front(), LAST_VARIANT, CARRY_AUTO};
   } else if (v.size() == 3) {
-    *this = {FFTShape{fft_type, v[0], v[1], v[2]}, DEFAULT_VARIANT, CARRY_AUTO};
+    *this = {FFTShape{fft_type, v[0], v[1], v[2]}, LAST_VARIANT, CARRY_AUTO};
   } else if (v.size() == 4) {
     *this = {FFTShape{fft_type, v[0], v[1], v[2]}, parseInt(v[3]), CARRY_AUTO};
   } else if (v.size() == 5) {
@@ -377,16 +382,15 @@ float FFTConfig::maxBpw() const {
   float b;
   // Look up the pre-computed maximum bpw.  The lookup table contains data for variants 000, 101, 202, 010, 111, 212.
   // For 4K width, the lookup table contains data for variants 100, 101, 202, 110, 111, 212 since BCAST only works for width <= 1024.
-  // Middle variant 2 has no entries of its own:  it gets middle variant 1's.
-  u32 const m = variant_M(variant) == 3 ? 0 : std::min(variant_M(variant), 1u);
+  // For FFT64 a MIDDLE that is not a power of two is a Good-Thomas (PFA) middle in middle variant 1, see FFTShape::hasPfa64.
   if (variant_W(variant) == variant_H(variant) ||
       (shape.width > 1024 && variant_W(variant) == 1 && variant_H(variant) == 0)) {
-    b = shape.bpw[m * 3 + variant_H(variant)];
+    b = shape.bpw[variant_M(variant) * 3 + variant_H(variant)];
   }
   // Interpolate for the maximum bpw.  This might could be improved upon.  However, I doubt people will use these variants often.
   else {
-    float const b1 = shape.bpw[m * 3 + variant_W(variant)];
-    float const b2 = shape.bpw[m * 3 + variant_H(variant)];
+    float const b1 = shape.bpw[variant_M(variant) * 3 + variant_W(variant)];
+    float const b2 = shape.bpw[variant_M(variant) * 3 + variant_H(variant)];
     b = (b1 + b2) / 2.0f;
   }
   // Only some FFTs support both 32 and 64 bit carries.
@@ -407,7 +411,7 @@ static vector<FFTConfig> specFfts(const string& spec) {
     if (s.find('-') == string::npos) { ret.emplace_back(s); continue; }
     auto shapes = FFTShape::multiSpec(s);
     if (split(s, ':').size() == 1) { std::erase_if(shapes, [](const FFTShape& sh) { return sh.fft_type != FFT64; }); }
-    for (const FFTShape& shape : shapes) { ret.emplace_back(shape, DEFAULT_VARIANT, CARRY_AUTO); }
+    for (const FFTShape& shape : shapes) { ret.emplace_back(shape, LAST_VARIANT, CARRY_AUTO); }
   }
   return ret;
 }
@@ -455,16 +459,25 @@ vector<FFTConfig> FFTConfig::bestFits(const Args& args, u64 E, const string& spe
 
   log("No FFTs found in tune.txt that can handle %" PRIu64 ". Consider tuning with -tune\n", E);
 
+  vector<FFTConfig> candidates = untunedFits(args, E);
+  if (!candidates.empty()) { return candidates; }
+
+  log("No FFT found for %" PRIu64 "\n", E);
+  throw "No FFT";
+}
+
+vector<FFTConfig> FFTConfig::untunedFits(const Args& args, u64 E) {
+  auto const tooSmall = [&](const FFTConfig& fft) { return fft.maxExp() * args.fftOverdrive < E; };
+  auto const tooLarge = [&](const FFTConfig& fft) { return E / float(fft.size()) < fft.minBpw(); };
+  auto const fits = [&](const FFTConfig& fft) { return !tooSmall(fft) && !tooLarge(fft); };
+  bool const fp64 = hasFP64(getDevice(args.device));
+
   // Untuned:  the smallest FFT of any type that can handle E, FP64 then M31+M61 then the others at equal size.  The FP32 hybrids are
   // often the smallest (e.g. FP32+M31+M61 2M against M31+M61 2.25M) and usually the fastest on consumer GPUs, but some OpenCL compilers
   // can't build the FP32 code, so the smallest fitting FFT of up to six types is returned in this order:  Task::execute moves on to the next when
   // a GPU can't be built for one.
   auto const rank = [](const FFTShape& s) { return s.fft_type == FFT64 ? 0 : s.fft_type == FFT3161 ? 1 : 2; };
-  // The middles above 16 are left out here.  Whether one is faster than the next larger power-of-two-times-small-radix FFT depends
-  // on the GPU (on a Radeon VII the MIDDLE=21 FP64 middle kernels run at a lower occupancy than MIDDLE=11's), so they are chosen
-  // only when -tune has timed them into tune.txt, or when asked for with -fft.
   vector<FFTShape> shapes = FFTShape::allShapes();
-  std::erase_if(shapes, [](const FFTShape& s) { return s.middle > 16; });
   std::ranges::stable_sort(shapes, [&](const FFTShape& a, const FFTShape& b) {
     if (a.size() != b.size()) { return a.size() < b.size(); }
     return rank(a) < rank(b);
@@ -477,12 +490,58 @@ vector<FFTConfig> FFTConfig::bestFits(const Args& args, u64 E, const string& spe
     }
     if (candidates.size() == 6) { break; }     // enough fallbacks
   }
-  if (!candidates.empty()) { return candidates; }
-
-  log("No FFT found for %" PRIu64 "\n", E);
-  throw "No FFT";
+  return candidates;
 }
 
+
+vector<Pm1Fft> pm1Ffts(const Args& args, u64 E) {
+  auto const tooLarge = [&](const FFTConfig& fft) { return E / float(fft.size()) < fft.minBpw(); };
+  auto const limit = [&](const FFTConfig& fft) { return fft.maxExp() * args.fftOverdrive; };
+  auto const fits = [&](const FFTConfig& fft) { return !tooLarge(fft) && limit(fft) >= double(E); };
+
+  vector<Pm1Fft> ret;
+  if (!args.fftSpec.empty()) {
+    string why;
+    for (const FFTConfig& fft : specFfts(args.fftSpec)) {
+      if (fits(fft)) {
+        ret.push_back({fft, TuneEntry::usesFor(args, fft), Pm1Fft::SPEC});
+      } else {
+        char buf[200];
+        if (tooLarge(fft)) {
+          snprintf(buf, sizeof(buf), "%s%s is too large (%.2f bits per word, at least %.1f)", why.empty() ? "" : "; ", fft.spec().c_str(),
+                   E / double(fft.size()), fft.minBpw());
+        } else {
+          snprintf(buf, sizeof(buf), "%s%s handles up to %.0f", why.empty() ? "" : "; ", fft.spec().c_str(), limit(fft));
+        }
+        why += buf;
+      }
+    }
+    if (ret.empty()) {
+      log("P-1 of %" PRIu64 " can't run on the -fft given, and P-1 does not replace it: %s\n", E, why.c_str());
+      throw "P-1: the -fft given can't handle the exponent";
+    }
+    return ret;
+  }
+
+  bool const fp64 = hasFP64(getDevice(args.device));
+  auto const has = [&](const FFTConfig& fft) { return std::ranges::any_of(ret, [&](const Pm1Fft& r) { return r.fft.spec() == fft.spec(); }); };
+  for (const TuneEntry& e : TuneEntry::readTuneFile(args)) {
+    if (fits(e.fft) && (fp64 || !e.fft.FFT_FP64)) {
+      ret.push_back({e.fft, e.uses, Pm1Fft::TUNED});
+      break;
+    }
+  }
+
+  // Untuned:  PRP's untuned choice (FFTConfig::untunedFits, the smallest fitting FFTs)
+  for (const FFTConfig& fft : FFTConfig::untunedFits(args, E)) {
+    if (fits(fft) && !has(fft)) { ret.push_back({fft, {}, Pm1Fft::UNTUNED}); }
+  }
+  if (ret.empty()) {
+    log("No FFT can run P-1 of %" PRIu64 "\n", E);
+    throw "No FFT";
+  }
+  return ret;
+}
 
 string numberK(u64 n) {
   u32 const K = 1024;
@@ -500,4 +559,31 @@ string numberK(u64 n) {
   } 
     return to_string(n);
  
+}
+
+std::optional<Pm1Fft> nextFit(const Args& args, u64 E, const FFTConfig& cur) {
+  if (!args.fftSpec.empty()) { return {}; }
+  auto const fits = [&](const FFTConfig& fft) {
+    return fft.maxExp() * args.fftOverdrive >= E && E / float(fft.size()) >= fft.minBpw() && fft.maxExp() > cur.maxExp()
+        && (hasFP64(getDevice(args.device)) || !fft.FFT_FP64);
+  };
+
+  vector<TuneEntry> const tunes = TuneEntry::readTuneFile(args);
+  auto it = std::ranges::find_if(tunes, [&](const TuneEntry& e) { return e.fft.spec() == cur.spec(); });
+  if (it != tunes.end()) {
+    for (++it; it != tunes.end(); ++it) {
+      if (fits(it->fft)) { return Pm1Fft{it->fft, it->uses, Pm1Fft::TUNED}; }
+    }
+  }
+
+  std::optional<FFTConfig> best;
+  for (const FFTShape& shape : FFTShape::allShapes()) {
+    if (shape.fft_type != cur.shape.fft_type) { continue; }
+    for (u32 const v : {101, 202}) {
+      FFTConfig const fft{shape, v, CARRY_AUTO};
+      if (fits(fft) && (!best || fft.size() < best->size() || (fft.size() == best->size() && fft.maxExp() > best->maxExp()))) { best = fft; }
+    }
+  }
+  if (best) { return Pm1Fft{*best, TuneEntry::usesFor(args, *best), Pm1Fft::UNTUNED}; }
+  return {};
 }

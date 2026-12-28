@@ -4,6 +4,8 @@
 
 #ifdef CUDA_BACKEND
 #include "tinycuda.h"
+#elif defined(METAL_BACKEND)
+#include "tinymetal.h"
 #else
 #include "tinycl.h"
 #endif
@@ -54,8 +56,8 @@ std::string getUUID(int seqId);
 std::string errMes(int err);
 void check(int err, const char *file, int line, const char *func, string_view mes);
 
-#define CHECK1(err) check(err, __FILE__, __LINE__, __func__, #err)
-#define CHECK2(err, mes) check(err, __FILE__, __LINE__, __func__, mes)
+#define CHECK1(err) do { int _e = (err); if (_e != CL_SUCCESS) [[unlikely]] { check(_e, __FILE__, __LINE__, __func__, #err); } } while (0)
+#define CHECK2(err, mes) do { int _e = (err); if (_e != CL_SUCCESS) [[unlikely]] { check(_e, __FILE__, __LINE__, __func__, mes); } } while (0)
 
 vector<cl_device_id> getAllDeviceIDs();
 string getShortInfo(cl_device_id device);
@@ -74,6 +76,8 @@ bool isRusticl(cl_device_id id);
 u32 getNvidiaComputeCapability(cl_device_id id);
 u32 getMaxWorkGroupSize(cl_device_id id);
 u64 getLocalMemSize(cl_device_id id);
+// The global memory cache (the L2) in bytes; 0 if the device does not say, or reports less than 1MB (an L1, as ROCm does).
+u64 getL2CacheSize(cl_device_id id);
 // AMD only (cl_amd_device_attribute_query); 0 when not available (e.g. not AMD, or an older driver).
 u32 getAmdSimdPerComputeUnit(cl_device_id id);
 u32 getAmdWavefrontWidth(cl_device_id id);
@@ -112,13 +116,16 @@ void setArg<int>(cl_kernel k, int pos, const int &value, const string& name);
 */
 
 cl_mem makeBuf_(cl_context context, unsigned kind, size_t size, const void *ptr = nullptr);
+// Map, for reading and writing, a CL_MEM_ALLOC_HOST_PTR buffer's host memory, waiting for the map to complete; and unmap it
+void* mapBuf(cl_queue q, cl_mem buf, size_t size);
+void unmapBuf(cl_queue q, cl_mem buf, void* ptr);
 cl_queue makeQueue(cl_device_id d, cl_context c, bool enableProfile);
 
 void flush( cl_queue q);
 void finish(cl_queue q);
 
 EventHolder run(cl_queue queue, cl_kernel kernel, size_t groupSizeX, size_t workSizeX, size_t workSizeY,
-                vector<cl_event>&& waits, const string &name, bool genEvent, size_t offsetX = 0);
+                vector<cl_event>&& waits, const string &name, bool genEvent);
 
 EventHolder read(cl_queue queue, vector<cl_event>&& waits,
                  bool blocking, cl_mem buf, size_t size, void *data, bool genEvent);
@@ -166,6 +173,8 @@ struct KernelResources {
 KernelResources amdKernelResources(cl_kernel k, cl_device_id id);
 // Whether the runtime has clGetKernelInfoAMD
 bool amdHasKernelInfo(cl_device_id id);
+// Whether the OpenCL compiler applies amdgpu_waves_per_eu, with which Gpu::amdRegisterOption caps a kernel's VGPRs (probed once)
+bool amdHonorsRegisterLimits(cl_context context, cl_device_id id);
 
 // AMD: what limits the waves per SIMD (EU) that a kernel's VGPRs and LDS allow
 struct AmdSimdLimits {
@@ -194,7 +203,6 @@ void cudaSetL2Persistent(cl_command_queue q, const std::vector<cl_mem>& buffers,
 // Without this call the driver uses its own (usually small) default, which limits how much of an
 // access-policy window's "persisting" hint actually takes effect.
 void cudaSetL2PersistLimit(int pct);
-// Clear persistence left by the preceding tuning candidate, before its warmup.
 void cudaResetL2ForTune();
 
 // Limit the registers of one kernel of a built program: maxRegs > 0 is a maximum register count, otherwise minBlocks > 0 is the
@@ -212,6 +220,7 @@ struct CudaSmLimits {
   int maxBlocksPerSM;
   int sharedPerSM;
   int reservedSharedPerBlock;
+  int maxPersistingL2;          // bytes, 0 if the device has no persisting L2 (before sm_80)
 };
 CudaSmLimits cudaSmLimits();
 #endif

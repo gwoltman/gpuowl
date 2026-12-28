@@ -17,7 +17,7 @@
 // Carry propagation with optional MUL-3, over CARRY_LEN words.
 // Input arrives with real and imaginary values swapped and weighted.
 
-KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, BigTab THREAD_WEIGHTS, P(uint) bufROE) {
+KERNEL(G_W) carry(P(Word2) out, CP(T2) in, P(CarryABM) carryOut, BigTab THREAD_WEIGHTS, P(uint) bufROE) {
   u32 g  = get_group_id(0);
   u32 me = get_local_id(0);
   u32 gx = g % NW;
@@ -56,10 +56,10 @@ KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, Big
 
 #if ROE
   local u32 lds[G_W];
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, roundMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, roundMax);
 #elif (STATS & (1 << (2 + MUL3)))
   local u32 lds[G_W];
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, carryMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, carryMax);
 #endif
 }
 
@@ -73,7 +73,7 @@ KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, Big
 // Carry propagation with optional MUL-3, over CARRY_LEN words.
 // Input arrives with real and imaginary values swapped and weighted.
 
-KERNEL(G_W) carry(P(Word2) out, CP(F2) in, u32 posROE, P(CarryABM) carryOut, BigTabFP32 THREAD_WEIGHTS, P(uint) bufROE) {
+KERNEL(G_W) carry(P(Word2) out, CP(F2) in, P(CarryABM) carryOut, BigTabFP32 THREAD_WEIGHTS, P(uint) bufROE) {
   u32 g  = get_group_id(0);
   u32 me = get_local_id(0);
   u32 gx = g % NW;
@@ -107,7 +107,7 @@ KERNEL(G_W) carry(P(Word2) out, CP(F2) in, u32 posROE, P(CarryABM) carryOut, Big
     frac_bits += FRAC_BPW_HI;
     bool biglit0 = frac_bits <= FRAC_BPW_HI;
     bool biglit1 = frac_bits >= -FRAC_BPW_HI;   // Same as frac_bits + FRAC_BPW_HI <= FRAC_BPW_HI;
-    out[p] = weightAndCarryPair(SWAP_XY(in[p]), U2(w1, w2), carry, biglit0, biglit1, &carry, &roundMax, &carryMax);
+    out[p] = weightAndCarryPair(SWAP_XY(in[p]), U2(w1, w2), carry, biglit0, biglit1, &carry, &roundMax, &carryMax, word_index + 2 * i);
     // Generate frac_bits for next pair
     frac_bits += FRAC_BPW_HI;
   }
@@ -115,10 +115,10 @@ KERNEL(G_W) carry(P(Word2) out, CP(F2) in, u32 posROE, P(CarryABM) carryOut, Big
 
 #if ROE
   local u32 lds[G_W];
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, roundMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, roundMax);
 #elif (STATS & (1 << (2 + MUL3)))
   local u32 lds[G_W];
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, carryMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, carryMax);
 #endif
 }
 
@@ -129,7 +129,7 @@ KERNEL(G_W) carry(P(Word2) out, CP(F2) in, u32 posROE, P(CarryABM) carryOut, Big
 
 #elif FFT_TYPE == FFT31
 
-KERNEL(G_W) carry(P(Word2) out, CP(GF31) in, u32 posROE, P(CarryABM) carryOut, P(uint) bufROE) {
+KERNEL(G_W) carry(P(Word2) out, CP(GF31) in, P(CarryABM) carryOut, P(uint) bufROE) {
   u32 g  = get_group_id(0);
   u32 me = get_local_id(0);
   u32 gx = g % NW;
@@ -165,12 +165,7 @@ KERNEL(G_W) carry(P(Word2) out, CP(GF31) in, u32 posROE, P(CarryABM) carryOut, P
 
   const u64 combo_step = make_u64(bigword_weight_shift_minus1, FRAC_BPW_HI);
   combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1, 0xFFFFFFFF);
-
-  // We also adjust shift amount for the fact that NTT returns results multiplied by 2*NWORDS.
-  const u32 log2_NWORDS = (WIDTH == 256 ? 8 : WIDTH == 512 ? 9 : WIDTH == 1024 ? 10 : WIDTH == 2048 ? 11 : 12) +
-                          LOG2_MIDDLE_NTT +
-                          (SMALL_HEIGHT == 256 ? 8 : SMALL_HEIGHT == 512 ? 9 : SMALL_HEIGHT == 1024 ? 10 : SMALL_HEIGHT == 2048 ? 11 : 12) + 1;
-  weight_shift = (weight_shift + log2_NWORDS + 1) % 31;
+  weight_shift = (weight_shift + NTT_INV_SHIFT(31)) % 31;     // See NTT_INV_SHIFT
 
   for (i32 i = 0; i < CARRY_LEN; ++i) {
     u32 p = G_W * gx + WIDTH * (CARRY_LEN * gy + i) + me;
@@ -196,10 +191,10 @@ KERNEL(G_W) carry(P(Word2) out, CP(GF31) in, u32 posROE, P(CarryABM) carryOut, P
 #if ROE
   local u32 lds[G_W];
   float fltRoundMax = (float) roundMax / (float) M31;      // For speed, roundoff was computed as 32-bit integer.  Convert to float.
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, fltRoundMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, fltRoundMax);
 #elif (STATS & (1 << (2 + MUL3)))
   local u32 lds[G_W];
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, carryMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, carryMax);
 #endif
 }
 
@@ -210,7 +205,7 @@ KERNEL(G_W) carry(P(Word2) out, CP(GF31) in, u32 posROE, P(CarryABM) carryOut, P
 
 #elif FFT_TYPE == FFT61
 
-KERNEL(G_W) carry(P(Word2) out, CP(GF61) in, u32 posROE, P(CarryABM) carryOut, P(uint) bufROE) {
+KERNEL(G_W) carry(P(Word2) out, CP(GF61) in, P(CarryABM) carryOut, P(uint) bufROE) {
   u32 g  = get_group_id(0);
   u32 me = get_local_id(0);
   u32 gx = g % NW;
@@ -247,12 +242,7 @@ KERNEL(G_W) carry(P(Word2) out, CP(GF61) in, u32 posROE, P(CarryABM) carryOut, P
   const u64 combo_step = make_u64(bigword_weight_shift_minus1, FRAC_BPW_HI);
   // word_index spans the whole FFT here (up to NWORDS-2), so reduce it mod 61 first: word_index * shift could exceed 2^32 and wrap.
   combo_counter = comboFracBits(word_index) + make_u64(word_index % 61 * bigword_weight_shift_minus1, 0xFFFFFFFF);
-
-  // We also adjust shift amount for the fact that NTT returns results multiplied by 2*NWORDS.
-  const u32 log2_NWORDS = (WIDTH == 256 ? 8 : WIDTH == 512 ? 9 : WIDTH == 1024 ? 10 : WIDTH == 2048 ? 11 : 12) +
-                          LOG2_MIDDLE_NTT +
-                          (SMALL_HEIGHT == 256 ? 8 : SMALL_HEIGHT == 512 ? 9 : SMALL_HEIGHT == 1024 ? 10 : SMALL_HEIGHT == 2048 ? 11 : 12) + 1;
-  weight_shift = (weight_shift + log2_NWORDS + 1) % 61;
+  weight_shift = (weight_shift + NTT_INV_SHIFT(61)) % 61;     // See NTT_INV_SHIFT
 
   for (i32 i = 0; i < CARRY_LEN; ++i) {
     u32 p = G_W * gx + WIDTH * (CARRY_LEN * gy + i) + me;
@@ -278,10 +268,10 @@ KERNEL(G_W) carry(P(Word2) out, CP(GF61) in, u32 posROE, P(CarryABM) carryOut, P
 #if ROE
   local u32 lds[G_W];
   float fltRoundMax = (float) roundMax / (float) (M61 >> 32);      // For speed, roundoff was computed as 32-bit integer.  Convert to float.
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, fltRoundMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, fltRoundMax);
 #elif (STATS & (1 << (2 + MUL3)))
   local u32 lds[G_W];
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, carryMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, carryMax);
 #endif
 }
 
@@ -292,7 +282,7 @@ KERNEL(G_W) carry(P(Word2) out, CP(GF61) in, u32 posROE, P(CarryABM) carryOut, P
 
 #elif FFT_TYPE == FFT6431
 
-KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, BigTab THREAD_WEIGHTS, P(uint) bufROE) {
+KERNEL(G_W) carry(P(Word2) out, CP(T2) in, P(CarryABM) carryOut, BigTab THREAD_WEIGHTS, P(uint) bufROE) {
   u32 g  = get_group_id(0);
   u32 me = get_local_id(0);
   u32 gx = g % NW;
@@ -329,12 +319,7 @@ KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, Big
 
   const u64 combo_step = make_u64(bigword_weight_shift_minus1, FRAC_BPW_HI);
   combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1, 0xFFFFFFFF);
-
-  // We also adjust shift amount for the fact that NTT returns results multiplied by 2*NWORDS.
-  const u32 log2_NWORDS = (WIDTH == 256 ? 8 : WIDTH == 512 ? 9 : WIDTH == 1024 ? 10 : WIDTH == 2048 ? 11 : 12) +
-                          LOG2_MIDDLE_NTT +
-                          (SMALL_HEIGHT == 256 ? 8 : SMALL_HEIGHT == 512 ? 9 : SMALL_HEIGHT == 1024 ? 10 : SMALL_HEIGHT == 2048 ? 11 : 12) + 1;
-  weight_shift = (weight_shift + log2_NWORDS + 1) % 31;
+  weight_shift = (weight_shift + NTT_INV_SHIFT(31)) % 31;     // See NTT_INV_SHIFT
 
   for (i32 i = 0; i < CARRY_LEN; ++i) {
     u32 p = G_W * gx + WIDTH * (CARRY_LEN * gy + i) + me;
@@ -366,10 +351,10 @@ KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, Big
 
 #if ROE
   local u32 lds[G_W];
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, roundMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, roundMax);
 #elif (STATS & (1 << (2 + MUL3)))
   local u32 lds[G_W];
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, carryMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, carryMax);
 #endif
 }
 
@@ -380,7 +365,7 @@ KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, Big
 
 #elif FFT_TYPE == FFT3231
 
-KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, BigTabFP32 THREAD_WEIGHTS, P(uint) bufROE) {
+KERNEL(G_W) carry(P(Word2) out, CP(T2) in, P(CarryABM) carryOut, BigTabFP32 THREAD_WEIGHTS, P(uint) bufROE) {
   u32 g  = get_group_id(0);
   u32 me = get_local_id(0);
   u32 gx = g % NW;
@@ -422,12 +407,7 @@ KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, Big
 
   const u64 combo_step = make_u64(bigword_weight_shift_minus1, FRAC_BPW_HI);
   combo_counter = comboFracBits(word_index) + make_u64(word_index * bigword_weight_shift_minus1, 0xFFFFFFFF);
-
-  // We also adjust shift amount for the fact that NTT returns results multiplied by 2*NWORDS.
-  const u32 log2_NWORDS = (WIDTH == 256 ? 8 : WIDTH == 512 ? 9 : WIDTH == 1024 ? 10 : WIDTH == 2048 ? 11 : 12) +
-                          LOG2_MIDDLE_NTT +
-                          (SMALL_HEIGHT == 256 ? 8 : SMALL_HEIGHT == 512 ? 9 : SMALL_HEIGHT == 1024 ? 10 : SMALL_HEIGHT == 2048 ? 11 : 12) + 1;
-  weight_shift = (weight_shift + log2_NWORDS + 1) % 31;
+  weight_shift = (weight_shift + NTT_INV_SHIFT(31)) % 31;     // See NTT_INV_SHIFT
 
   for (i32 i = 0; i < CARRY_LEN; ++i) {
     u32 p = G_W * gx + WIDTH * (line + i) + me;
@@ -449,7 +429,7 @@ KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, Big
 
     // Compute result
     out[p] = weightAndCarryPair(SWAP_XY(inF2[p]), SWAP_XY(in31[p]), w1, w2, weight_shift0, weight_shift1,
-                                carry, biglit0, biglit1, &carry, &roundMax, &carryMax);
+                                carry, biglit0, biglit1, &carry, &roundMax, &carryMax, word_index + 2 * i);
 
     // Generate weight shifts and frac_bits for next pair
     combo_counter += combo_step;
@@ -459,10 +439,10 @@ KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, Big
 
 #if ROE
   local u32 lds[G_W];
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, roundMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, roundMax);
 #elif (STATS & (1 << (2 + MUL3)))
   local u32 lds[G_W];
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, carryMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, carryMax);
 #endif
 }
 
@@ -473,7 +453,7 @@ KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, Big
 
 #elif FFT_TYPE == FFT3261
 
-KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, BigTabFP32 THREAD_WEIGHTS, P(uint) bufROE) {
+KERNEL(G_W) carry(P(Word2) out, CP(T2) in, P(CarryABM) carryOut, BigTabFP32 THREAD_WEIGHTS, P(uint) bufROE) {
   u32 g  = get_group_id(0);
   u32 me = get_local_id(0);
   u32 gx = g % NW;
@@ -516,12 +496,7 @@ KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, Big
   const u64 combo_step = make_u64(bigword_weight_shift_minus1, FRAC_BPW_HI);
   // word_index spans the whole FFT here (up to NWORDS-2), so reduce it mod 61 first: word_index * shift could exceed 2^32 and wrap.
   combo_counter = comboFracBits(word_index) + make_u64(word_index % 61 * bigword_weight_shift_minus1, 0xFFFFFFFF);
-
-  // We also adjust shift amount for the fact that NTT returns results multiplied by 2*NWORDS.
-  const u32 log2_NWORDS = (WIDTH == 256 ? 8 : WIDTH == 512 ? 9 : WIDTH == 1024 ? 10 : WIDTH == 2048 ? 11 : 12) +
-                          LOG2_MIDDLE_NTT +
-                          (SMALL_HEIGHT == 256 ? 8 : SMALL_HEIGHT == 512 ? 9 : SMALL_HEIGHT == 1024 ? 10 : SMALL_HEIGHT == 2048 ? 11 : 12) + 1;
-  weight_shift = (weight_shift + log2_NWORDS + 1) % 61;
+  weight_shift = (weight_shift + NTT_INV_SHIFT(61)) % 61;     // See NTT_INV_SHIFT
 
   for (i32 i = 0; i < CARRY_LEN; ++i) {
     u32 p = G_W * gx + WIDTH * (line + i) + me;
@@ -543,7 +518,7 @@ KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, Big
 
     // Compute result
     out[p] = weightAndCarryPair(SWAP_XY(inF2[p]), SWAP_XY(in61[p]), w1, w2, weight_shift0, weight_shift1,
-                                LL != 0 || i != 0, carry, biglit0, biglit1, &carry, &roundMax, &carryMax);
+                                LL != 0 || i != 0, carry, biglit0, biglit1, &carry, &roundMax, &carryMax, word_index + 2 * i);
 
     // Generate weight shifts and frac_bits for next pair
     combo_counter += combo_step;
@@ -553,10 +528,10 @@ KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, Big
 
 #if ROE
   local u32 lds[G_W];
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, roundMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, roundMax);
 #elif (STATS & (1 << (2 + MUL3)))
   local u32 lds[G_W];
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, carryMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, carryMax);
 #endif
 }
 
@@ -567,7 +542,7 @@ KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, Big
 
 #elif FFT_TYPE == FFT3161
 
-KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, P(uint) bufROE) {
+KERNEL(G_W) carry(P(Word2) out, CP(T2) in, P(CarryABM) carryOut, P(uint) bufROE) {
   u32 g  = get_group_id(0);
   u32 me = get_local_id(0);
   u32 gx = g % NW;
@@ -612,13 +587,8 @@ KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, P(u
   const u64 m61_combo_step = make_u64(m61_bigword_weight_shift_minus1, FRAC_BPW_HI);
   // word_index spans the whole FFT here (up to NWORDS-2), so reduce it mod 61 first: word_index * shift could exceed 2^32 and wrap.
   m61_combo_counter = comboFracBits(word_index) + make_u64(word_index % 61 * m61_bigword_weight_shift_minus1, 0xFFFFFFFF);
-
-  // We also adjust shift amount for the fact that NTT returns results multiplied by 2*NWORDS.
-  const u32 log2_NWORDS = (WIDTH == 256 ? 8 : WIDTH == 512 ? 9 : WIDTH == 1024 ? 10 : WIDTH == 2048 ? 11 : 12) +
-                          LOG2_MIDDLE_NTT +
-                          (SMALL_HEIGHT == 256 ? 8 : SMALL_HEIGHT == 512 ? 9 : SMALL_HEIGHT == 1024 ? 10 : SMALL_HEIGHT == 2048 ? 11 : 12) + 1;
-  m31_weight_shift = (m31_weight_shift + log2_NWORDS + 1) % 31;
-  m61_weight_shift = (m61_weight_shift + log2_NWORDS + 1) % 61;
+  m31_weight_shift = (m31_weight_shift + NTT_INV_SHIFT(31)) % 31;     // See NTT_INV_SHIFT
+  m61_weight_shift = (m61_weight_shift + NTT_INV_SHIFT(61)) % 61;     // See NTT_INV_SHIFT
 
   for (i32 i = 0; i < CARRY_LEN; ++i) {
     u32 p = G_W * gx + WIDTH * (CARRY_LEN * gy + i) + me;
@@ -652,10 +622,10 @@ KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, P(u
 #if ROE
   local u32 lds[G_W];
   float fltRoundMax = (float) roundMax / (float) 0x1FFFFFFF;      // For speed, roundoff was computed as 32-bit integer.  Convert to float.
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, fltRoundMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, fltRoundMax);
 #elif (STATS & (1 << (2 + MUL3)))
   local u32 lds[G_W];
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, carryMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, carryMax);
 #endif
 }
 
@@ -666,7 +636,7 @@ KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, P(u
 
 #elif FFT_TYPE == FFT323161
 
-KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, BigTabFP32 THREAD_WEIGHTS, P(uint) bufROE) {
+KERNEL(G_W) carry(P(Word2) out, CP(T2) in, P(CarryABM) carryOut, BigTabFP32 THREAD_WEIGHTS, P(uint) bufROE) {
   u32 g  = get_group_id(0);
   u32 me = get_local_id(0);
   u32 gx = g % NW;
@@ -718,13 +688,8 @@ KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, Big
   const u64 m61_combo_step = ((u64) m61_bigword_weight_shift_minus1 << 32) + FRAC_BPW_HI;
   // word_index spans the whole FFT here (up to NWORDS-2), so reduce it mod 61 first: word_index * shift could exceed 2^32 and wrap.
   m61_combo_counter = comboFracBits(word_index) + make_u64(word_index % 61 * m61_bigword_weight_shift_minus1, 0xFFFFFFFF);
-
-  // We also adjust shift amount for the fact that NTT returns results multiplied by 2*NWORDS.
-  const u32 log2_NWORDS = (WIDTH == 256 ? 8 : WIDTH == 512 ? 9 : WIDTH == 1024 ? 10 : WIDTH == 2048 ? 11 : 12) +
-                          LOG2_MIDDLE_NTT +
-                          (SMALL_HEIGHT == 256 ? 8 : SMALL_HEIGHT == 512 ? 9 : SMALL_HEIGHT == 1024 ? 10 : SMALL_HEIGHT == 2048 ? 11 : 12) + 1;
-  m31_weight_shift = (m31_weight_shift + log2_NWORDS + 1) % 31;
-  m61_weight_shift = (m61_weight_shift + log2_NWORDS + 1) % 61;
+  m31_weight_shift = (m31_weight_shift + NTT_INV_SHIFT(31)) % 31;     // See NTT_INV_SHIFT
+  m61_weight_shift = (m61_weight_shift + NTT_INV_SHIFT(61)) % 61;     // See NTT_INV_SHIFT
 
   for (i32 i = 0; i < CARRY_LEN; ++i) {
     u32 p = G_W * gx + WIDTH * (CARRY_LEN * gy + i) + me;
@@ -750,7 +715,7 @@ KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, Big
 
     // Compute result
     out[p] = weightAndCarryPair(SWAP_XY(inF2[p]), SWAP_XY(in31[p]), SWAP_XY(in61[p]), w1, w2, m31_weight_shift0, m31_weight_shift1, m61_weight_shift0, m61_weight_shift1,
-                                LL != 0 || i != 0, carry, biglit0, biglit1, &carry, &roundMax, &carryMax);
+                                LL != 0 || i != 0, carry, biglit0, biglit1, &carry, &roundMax, &carryMax, word_index + 2 * i);
 
     // Generate weight shifts and frac_bits for next pair
     m31_combo_counter += m31_combo_step;
@@ -762,10 +727,10 @@ KERNEL(G_W) carry(P(Word2) out, CP(T2) in, u32 posROE, P(CarryABM) carryOut, Big
 
 #if ROE
   local u32 lds[G_W];
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, roundMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, roundMax);
 #elif (STATS & (1 << (2 + MUL3)))
   local u32 lds[G_W];
-  updateStats(lds, G_W, CARRY_GROUPS, bufROE, posROE, carryMax);
+  updateStats(lds, G_W, CARRY_GROUPS, bufROE, carryMax);
 #endif
 }
 

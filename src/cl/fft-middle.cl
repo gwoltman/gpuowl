@@ -32,16 +32,6 @@
 #include "fft15.cl"
 #elif MIDDLE == 16
 #include "fft16.cl"
-#elif MIDDLE == 17
-#include "fft17.cl"
-#elif MIDDLE == 19
-#include "fft19.cl"
-#elif MIDDLE == 21
-#include "fft21.cl"
-#elif MIDDLE == 25
-#include "fft25.cl"
-#elif MIDDLE == 33
-#include "fft33.cl"
 #endif
 
 #if !defined(MM_CHAIN) && !defined(MM2_CHAIN) && FFT_VARIANT_M == 0
@@ -49,6 +39,7 @@
 #define MM2_CHAIN 0
 #endif
 
+#if WAVEFRONT_R2
 #if !defined(MM_CHAIN) && !defined(MM2_CHAIN) && (FFT_VARIANT_M == 1 || FFT_VARIANT_M == 3)     // 3 is PFA, which uses neither
 #define MM_CHAIN 1
 #define MM2_CHAIN 2
@@ -60,6 +51,12 @@
 #define MM_CHAIN 2
 #define MM2_CHAIN 3
 #else
+#define MM_CHAIN 1
+#define MM2_CHAIN 2
+#endif
+#endif
+#else
+#if !defined(MM_CHAIN) && !defined(MM2_CHAIN) && FFT_VARIANT_M == 1
 #define MM_CHAIN 1
 #define MM2_CHAIN 2
 #endif
@@ -79,8 +76,12 @@
 // order is larger, "outer" is whichever of row/col has the smaller range, and k is 1 (square) or 2 (2:1 ratio), moves the same values
 // without bank conflicts, for 4-byte as well as whole 8-byte elements (verified by simulation).  Other ratios fall back to the plain
 // transpose.
+#if WAVEFRONT_R2
 void middleShuffleIdx(u32 workgroupSize, u32 blockSize, u32 *p1idx, u32 *p2idx) {
   u32 me = get_local_id(0);
+#else
+void middleShuffleIdxMe(u32 me, u32 workgroupSize, u32 blockSize, u32 *p1idx, u32 *p2idx) {
+#endif
   u32 ROWS = workgroupSize / blockSize;
   u32 row = me / blockSize, col = me % blockSize;
   u32 row_w = me % ROWS, col_w = me / ROWS;
@@ -97,6 +98,12 @@ void middleShuffleIdx(u32 workgroupSize, u32 blockSize, u32 *p1idx, u32 *p2idx) 
     *p1idx = col * ROWS + row;
     *p2idx = me;
   }
+#if !WAVEFRONT_R2
+}
+
+void middleShuffleIdx(u32 workgroupSize, u32 blockSize, u32 *p1idx, u32 *p2idx) {
+  middleShuffleIdxMe(get_local_id(0), workgroupSize, blockSize, p1idx, p2idx);
+#endif
 }
 
 // The LDS row that middleShuffle writes u[i] to.  PFA fftMiddleOut passes pfaRows: pfaMiddleOut leaves out its rotation of the rows
@@ -108,6 +115,7 @@ void middleShuffleIdx(u32 workgroupSize, u32 blockSize, u32 *p1idx, u32 *p2idx) 
 void OVERLOAD fft2(T2* u) { X2(u[0], u[1]); }
 
 void OVERLOAD fft_MIDDLE(T2 *u) {
+#if WAVEFRONT_R2
 #if MIDDLE == 1
   // Do nothing
 #elif MIDDLE == 2
@@ -153,6 +161,43 @@ void OVERLOAD fft_MIDDLE(T2 *u) {
 #else
 #error UNRECOGNIZED MIDDLE
 #endif
+#else
+#if MIDDLE == 1
+  // Do nothing
+#elif MIDDLE == 2
+  fft2(u);
+#elif MIDDLE == 3
+  fft3(u);
+#elif MIDDLE == 4
+  fft4(u);
+#elif MIDDLE == 5
+  fft5(u);
+#elif MIDDLE == 6
+  fft6(u);
+#elif MIDDLE == 7
+  fft7(u);
+#elif MIDDLE == 8
+  fft8(u);
+#elif MIDDLE == 9
+  fft9(u);
+#elif MIDDLE == 10
+  fft10(u);
+#elif MIDDLE == 11
+  fft11(u);
+#elif MIDDLE == 12
+  fft12(u);
+#elif MIDDLE == 13
+  fft13(u);
+#elif MIDDLE == 14
+  fft14(u);
+#elif MIDDLE == 15
+  fft15(u);
+#elif MIDDLE == 16
+  fft16(u);
+#else
+#error UNRECOGNIZED MIDDLE
+#endif
+#endif
 }
 
 // Keep in sync with TrigBufCache.cpp, see comment there.
@@ -165,6 +210,7 @@ void OVERLOAD middleMul(T2 *u, u32 s, Trig trig) {
   if (WIDTH == SMALL_HEIGHT) trig += SMALL_HEIGHT;     // In this case we can share the MiddleMul2 trig table.  Skip over the MiddleMul trig table.
   T2 w = TFLOAD(&trig[s]);           // s / BIG_HEIGHT
 
+#if WAVEFRONT_R2
 #if MM_CHAIN == 2
   // Every twiddle is one correctly rounded table value:  w^k for 1 < k < MIDDLE is at tab[(k - 2) * SMALL_HEIGHT + s], see genMiddleTrigFP64
   Trig tab = trig + (WIDTH == SMALL_HEIGHT ? SMALL_HEIGHT : 2 * SMALL_HEIGHT) + WIDTH;
@@ -250,6 +296,86 @@ void OVERLOAD middleMul(T2 *u, u32 s, Trig trig) {
 #endif
   }
 #endif
+#else
+  if (MIDDLE < SHARP_MIDDLE) {
+    WADD(1, w);
+#if MM_CHAIN == 0
+    T2 base = csqTrig(w);
+    for (u32 k = 2; k < MIDDLE; ++k) {
+      WADD(k, base);
+      base = cmul(base, w);
+    }
+#elif MM_CHAIN == 1
+    for (u32 k = 2; k < MIDDLE; ++k) { WADD(k, slowTrig_N(WIDTH * k * s, WIDTH * k * SMALL_HEIGHT)); }
+#else
+#error MM_CHAIN must be 0 or 1
+#endif
+
+  } else { // MIDDLE >= 5
+
+#if MM_CHAIN == 0
+    WADDF(1, w);
+    T2 base;
+    base = csqTrigFancy(w);
+    WADDF(2, base);
+    base = ccubeTrigFancy(base, w);
+    WADDF(3, base);
+    base.x += 1;
+
+    for (u32 k = 4; k < MIDDLE; ++k) {
+      base = cmulFancy(base, w);
+      WADD(k, base);
+    }
+
+#elif 0 && MM_CHAIN == 1        // This is fewer F64 ops, but may be slower on Radeon 7 -- probably the optimizer being weird.  It also has somewhat worse Z.
+    for (u32 k = 3 + (MIDDLE - 2) % 3; k < MIDDLE; k += 3) {
+      T2 base, base_minus1, base_plus1;
+      base = slowTrig_N(WIDTH * k * s, WIDTH * SMALL_HEIGHT * k);
+      cmul_a_by_fancyb_and_conjfancyb(&base_plus1, &base_minus1, base, w);
+      WADD(k-1, base_minus1);
+      WADD(k,   base);
+      WADD(k+1, base_plus1);
+    }
+
+    WADDF(1, w);
+
+    T2 w2;
+    if ((MIDDLE - 2) % 3 > 0) {
+      w2 = csqTrigFancy(w);
+      WADDF(2, w2);
+    }
+
+    if ((MIDDLE - 2) % 3 == 2) {
+      T2 w3 = ccubeTrigFancy(w2, w);
+      WADDF(3, w3);
+    }
+
+#elif MM_CHAIN == 1
+    for (u32 k = 3 + (MIDDLE - 2) % 3; k < MIDDLE; k += 3) {
+      T2 base, base_minus1, base_plus1;
+      base = slowTrig_N(WIDTH * k * s, WIDTH * SMALL_HEIGHT * k);
+      cmul_a_by_fancyb_and_conjfancyb(&base_plus1, &base_minus1, base, w);
+      WADD(k-1, base_minus1);
+      WADD(k,   base);
+      WADD(k+1, base_plus1);
+    }
+
+    WADDF(1, w);
+
+    if ((MIDDLE - 2) % 3 > 0) {
+      WADDF(2, w);
+      WADDF(2, w);
+    }
+
+    if ((MIDDLE - 2) % 3 == 2) {
+      WADDF(3, w);
+      WADDF(3, csqTrigFancy(w));
+    }
+#else
+#error MM_CHAIN must be 0 or 1.
+#endif
+  }
+#endif
 }
 
 void OVERLOAD middleMul2(T2 *u, u32 x, u32 y, double factor, Trig trig) {
@@ -264,6 +390,7 @@ void OVERLOAD middleMul2(T2 *u, u32 x, u32 y, double factor, Trig trig) {
   trig += SMALL_HEIGHT;          // Skip over the MiddleMul trig table
   T2 w = TFLOAD(&trig[x]);       // x / (MIDDLE * WIDTH)
 
+#if WAVEFRONT_R2
 #if MM2_CHAIN == 3
   // One slowTrig for x * y / ND, times correctly rounded table values for the x * SMALL_HEIGHT * k / ND part:  w^k for 1 < k < MIDDLE
   // is at tab[(k - 2) * WIDTH + x], see genMiddleTrigFP64
@@ -378,6 +505,112 @@ void OVERLOAD middleMul2(T2 *u, u32 x, u32 y, double factor, Trig trig) {
 #endif
   }
 #endif
+#else
+  if (MIDDLE < SHARP_MIDDLE) {
+    T2 base = slowTrig_N(x * y + x * SMALL_HEIGHT, ND / MIDDLE * 2) * factor;
+    for (u32 k = 0; k < MIDDLE; ++k) { WADD(k, base); }
+    WSUB(0, w);
+    if (MIDDLE > 2) { WADD(2, w); }
+    if (MIDDLE > 3) { WADD(3, w); WADD(3, w); }
+
+  } else { // MIDDLE >= 5
+    // T2 w = slowTrig_N(x * SMALL_HEIGHT, ND / MIDDLE);
+
+#if 0                                   // Slower on Radeon 7, but proves the concept for use in GF61.  Might be worthwhile on poor FP64 GPUs
+
+    Trig trig2 = trig + WIDTH;          // Skip over the first MiddleMul2 trig table
+    u32 desired_root = x * y;
+    T2 base = cmulFancy(TFLOAD(&trig2[desired_root % SMALL_HEIGHT]), TFLOAD(&trig[desired_root / SMALL_HEIGHT])) * factor;   //Optimization to do: put multiply by factor in trig2 table
+
+    WADD(0, base);
+    for (u32 k = 1; k < MIDDLE; ++k) {
+      base = cmulFancy(base, w);
+      WADD(k, base);
+    }
+
+#elif AMDGPU && MM2_CHAIN == 0          // Oddly, Radeon 7 is faster with this version that uses more F64 ops
+
+    T2 base = slowTrig_N(x * y + x * SMALL_HEIGHT, ND / MIDDLE * 2) * factor;
+    WADD(0, base);
+    WADD(1, base);
+
+    for (u32 k = 2; k < MIDDLE; ++k) {
+      base = cmulFancy(base, w);
+      WADD(k, base);
+    }
+    WSUBF(0, w);
+
+#elif MM2_CHAIN == 0
+
+    u32 mid = MIDDLE / 2;
+    T2 base = slowTrig_N(x * y + x * SMALL_HEIGHT * mid, ND / MIDDLE * (mid + 1)) * factor;
+    WADD(mid, base);
+
+    T2 basehi, baselo;
+    cmul_a_by_fancyb_and_conjfancyb(&basehi, &baselo, base, w);
+    WADD(mid-1, baselo);
+    WADD(mid+1, basehi);
+
+    for (int i = mid-2; i >= 0; --i) {
+      baselo = cmulFancy(baselo, conjugate(w));
+      WADD(i, baselo);
+    }
+
+    for (int i = mid+2; i < MIDDLE; ++i) {
+      basehi = cmulFancy(basehi, w);
+      WADD(i, basehi);
+    }
+
+#elif MM2_CHAIN == 1
+    u32 cnt = 1;
+    for (u32 start = 0, sz = (MIDDLE - start + cnt - 1) / cnt; cnt > 0; --cnt, start += sz) {
+      if (start + sz > MIDDLE) { --sz; }
+      u32 n = (sz - 1) / 2;
+      u32 mid = start + n;
+
+      T2 base1 = slowTrig_N(x * y + x * SMALL_HEIGHT * mid, ND / MIDDLE * (mid + 1)) * factor;
+      WADD(mid, base1);
+
+      T2 base2 = base1;
+      for (u32 i = 1; i <= n; ++i) {
+        base1 = cmulFancy(base1, conjugate(w));
+        WADD(mid - i, base1);
+
+        base2 = cmulFancy(base2, w);
+        WADD(mid + i, base2);
+      }
+      if (!(sz & 1)) {
+        base2 = cmulFancy(base2, w);
+        WADD(mid + n + 1, base2);
+      }
+    }
+
+#elif MM2_CHAIN == 2
+    // A loop with a compile-time trip count (not an endless loop left with break): the compiler must unroll it fully to index u[]
+    // with constants.  Otherwise u[] goes to local memory -- at MIDDLE=8 that made fftMiddleIn/Out 2.8x slower on a TITAN V.
+    T2 base, base_minus1, base_plus1;
+    for (u32 i = 1; i <= MIDDLE; i += 3) {
+      if (i-1 == MIDDLE-1) {
+        base_minus1 = slowTrig_N(x * y + x * SMALL_HEIGHT * (i - 1), ND / MIDDLE * i) * factor;
+        WADD(i-1, base_minus1);
+      } else if (i == MIDDLE-1) {
+        base_minus1 = slowTrig_N(x * y + x * SMALL_HEIGHT * (i - 1), ND / MIDDLE * i) * factor;
+        base = cmulFancy(base_minus1, w);
+        WADD(i-1, base_minus1);
+        WADD(i,   base);
+      } else {
+        base = slowTrig_N(x * y + x * SMALL_HEIGHT * i, ND / MIDDLE * (i + 1)) * factor;
+        cmul_a_by_fancyb_and_conjfancyb(&base_plus1, &base_minus1, base, w);
+        WADD(i-1, base_minus1);
+        WADD(i,   base);
+        WADD(i+1, base_plus1);
+      }
+    }
+#else
+#error MM2_CHAIN must be 0, 1 or 2.
+#endif
+  }
+#endif
 }
 
 // Do a partial transpose during fftMiddleIn/Out
@@ -429,9 +662,10 @@ void OVERLOAD middleShuffleWrite(global T2 *out, T2 *u, u32 workgroupSize, u32 b
   for (int i = 0; i < MIDDLE; ++i) { out[i * workgroupSize] = u[i]; }
 }
 
-// Do an in-place 16x16 transpose during fftMiddleIn/Out
+// Do an in-place TILE64 x TILE64 transpose during fftMiddleIn/Out
 void OVERLOAD middleShuffle(local T2 *lds, T2 *u) {
   u32 me = get_local_id(0);
+#if WAVEFRONT_R2
   u32 y = me / INPLACE_TILE;
   u32 x = me % INPLACE_TILE;
 
@@ -443,6 +677,19 @@ void OVERLOAD middleShuffle(local T2 *lds, T2 *u) {
     lds[y * INPLACE_TILE + x ^ y] = u[i];
     bar();
     u[i] = lds[x * INPLACE_TILE + y ^ x];
+#else
+  u32 y = me / TILE64;
+  u32 x = me % TILE64;
+
+  for (int i = 0; i < MIDDLE; ++i) {
+    lds[x * TILE64 + y ^ x] = u[i];         // Swizzling with XOR should reduce LDS bank conflicts, formerly "lds[x * TILE64 + y] = u[i];"
+    bar();
+    u[i] = lds[y * TILE64 + x ^ y];         // Formerly "u[i] = lds[me];"
+    if (++i == MIDDLE) break;
+    lds[y * TILE64 + x ^ y] = u[i];
+    bar();
+    u[i] = lds[x * TILE64 + y ^ x];
+#endif
   }
 }
 
@@ -454,6 +701,7 @@ void OVERLOAD middleShuffle(local T2 *lds, T2 *u) {
 // binary parts of the transform.
 // Forward PFA-point DFT, y_j = sum_k a_k w^(jk) in natural order: the hand-tuned fftN, which all use w = e^(2*pi*i/N)
 void OVERLOAD pfaDftR(T2 *a) {
+#if WAVEFRONT_R2
 #if PFA == 3
   fft3(a);
 #elif PFA == 5
@@ -475,6 +723,25 @@ void OVERLOAD pfaDftR(T2 *a) {
 #else
 #error PFA
 #endif
+#else
+#if PFA == 3
+  fft3(a);
+#elif PFA == 5
+  fft5(a);
+#elif PFA == 7
+  fft7(a);
+#elif PFA == 9
+  fft9(a);
+#elif PFA == 11
+  fft11(a);
+#elif PFA == 13
+  fft13(a);
+#elif PFA == 15
+  fft15(a);
+#else
+#error PFA
+#endif
+#endif
 }
 
 // Rotate a[0..PFA-1] by a run-time amount t < PFA: right (a[i] = a[i - t]) or left (a[i] = a[i + t]), one select per bit of t
@@ -492,9 +759,10 @@ T2 OVERLOAD pfaTwiddle(u32 x, u32 b, Trig trig) {
 }
 
 // The middle step of a row: radix-PFA_M2 and the twiddles w^(WIDTH*y*k), see pfaRowMiddle for GF61
-// The row twiddles w^(WIDTH*y*k) for 0 < k < PFA_M2, each made just before its multiply (fewer live values than computing them all
-// first).  PFA_M2 > 2 chains them from one load, t, t^2, t^3..., as non-PFA middleMul.
+// The row twiddles w^(WIDTH*y*k) for 0 < k < PFA_M2, each loaded from the table just before its multiply.  Not chained (t, t^2, t^3
+// from one load as middleMul):  at MIDDLE 12 that cost ROEavg 0.116 vs 0.110.
 void OVERLOAD pfaRowTwiddles(T2 *u, u32 y, Trig mm) {
+#if WAVEFRONT_R2
 #if PFA_M2 > 2
   T2 t = TFLOAD(&mm[y]);
   u[1] = cmul(u[1], t);
@@ -503,6 +771,9 @@ void OVERLOAD pfaRowTwiddles(T2 *u, u32 y, Trig mm) {
     u[k] = cmul(u[k], tk);
     if (k + 1 < PFA_M2) { tk = cmul(tk, t); }
   }
+#else
+  for (u32 k = 1; k < PFA_M2; ++k) { u[k] = cmul(u[k], TFLOAD(&mm[(k - 1) * SMALL_HEIGHT + y])); }
+#endif
 #else
   for (u32 k = 1; k < PFA_M2; ++k) { u[k] = cmul(u[k], TFLOAD(&mm[(k - 1) * SMALL_HEIGHT + y])); }
 #endif
@@ -523,6 +794,7 @@ void OVERLOAD pfaRowMiddle(T2 *u, u32 y, Trig trig, bool inverse) {
 
 // fftMiddleIn for PFA, see pfaMiddleIn for GF61
 void OVERLOAD pfaMiddleIn(T2 *u, u32 x, u32 y, Trig trig) {
+#if WAVEFRONT_R2
 #if PFA_M2 > 2                                   // Chained, w0 * s^m2 with s = w^(x * SMALL_HEIGHT):  2 slowTrig_N instead of PFA_M2
   T2 w = pfaTwiddle(x, y, trig);
   for (u32 j = 0; j < PFA; ++j) { u[PFA_M2 * j] = cmul(u[PFA_M2 * j], w); }
@@ -531,6 +803,12 @@ void OVERLOAD pfaMiddleIn(T2 *u, u32 x, u32 y, Trig trig) {
     w = cmul(w, s);
     for (u32 j = 0; j < PFA; ++j) { u[m2 + PFA_M2 * j] = cmul(u[m2 + PFA_M2 * j], w); }
   }
+#else
+  for (u32 m2 = 0; m2 < PFA_M2; ++m2) {
+    T2 w = pfaTwiddle(x, y + SMALL_HEIGHT * m2, trig);
+    for (u32 j = 0; j < PFA; ++j) { u[m2 + PFA_M2 * j] = cmul(u[m2 + PFA_M2 * j], w); }
+  }
+#endif
 #else
   for (u32 m2 = 0; m2 < PFA_M2; ++m2) {
     T2 w = pfaTwiddle(x, y + SMALL_HEIGHT * m2, trig);
@@ -558,6 +836,7 @@ void OVERLOAD pfaMiddleOut(T2 *u, u32 x, u32 y, T factor, Trig trig, bool rotate
     if (rotate) { pfaRotate(a, t, false); }       // Else middleShuffle does it (see SHUFFLE_ROW)
     for (u32 j = 0; j < PFA; ++j) { u[m2 + PFA_M2 * j] = a[j * (PFA_BH % PFA) % PFA]; }
   }
+#if WAVEFRONT_R2
 #if PFA_M2 > 2                                   // Chained, as pfaMiddleIn
   T2 w = pfaTwiddle(x, y, trig) * factor;
   for (u32 j = 0; j < PFA; ++j) { u[PFA_M2 * j] = cmul(u[PFA_M2 * j], w); }
@@ -566,6 +845,12 @@ void OVERLOAD pfaMiddleOut(T2 *u, u32 x, u32 y, T factor, Trig trig, bool rotate
     w = cmul(w, s);
     for (u32 j = 0; j < PFA; ++j) { u[m2 + PFA_M2 * j] = cmul(u[m2 + PFA_M2 * j], w); }
   }
+#else
+  for (u32 m2 = 0; m2 < PFA_M2; ++m2) {
+    T2 w = pfaTwiddle(x, y + SMALL_HEIGHT * m2, trig) * factor;
+    for (u32 j = 0; j < PFA; ++j) { u[m2 + PFA_M2 * j] = cmul(u[m2 + PFA_M2 * j], w); }
+  }
+#endif
 #else
   for (u32 m2 = 0; m2 < PFA_M2; ++m2) {
     T2 w = pfaTwiddle(x, y + SMALL_HEIGHT * m2, trig) * factor;
@@ -588,6 +873,7 @@ void OVERLOAD pfaMiddleOut(T2 *u, u32 x, u32 y, T factor, Trig trig, bool rotate
 void OVERLOAD fft2(F2* u) { X2(u[0], u[1]); }
 
 void OVERLOAD fft_MIDDLE(F2 *u) {
+#if WAVEFRONT_R2
 #if MIDDLE == 1
   // Do nothing
 #elif MIDDLE == 2
@@ -632,6 +918,43 @@ void OVERLOAD fft_MIDDLE(F2 *u) {
   fft33(u);
 #else
 #error UNRECOGNIZED MIDDLE
+#endif
+#else
+#if MIDDLE == 1
+  // Do nothing
+#elif MIDDLE == 2
+  fft2(u);
+#elif MIDDLE == 3
+  fft3(u);
+#elif MIDDLE == 4
+  fft4(u);
+#elif MIDDLE == 5
+  fft5(u);
+#elif MIDDLE == 6
+  fft6(u);
+#elif MIDDLE == 7
+  fft7(u);
+#elif MIDDLE == 8
+  fft8(u);
+#elif MIDDLE == 9
+  fft9(u);
+#elif MIDDLE == 10
+  fft10(u);
+#elif MIDDLE == 11
+  fft11(u);
+#elif MIDDLE == 12
+  fft12(u);
+#elif MIDDLE == 13
+  fft13(u);
+#elif MIDDLE == 14
+  fft14(u);
+#elif MIDDLE == 15
+  fft15(u);
+#elif MIDDLE == 16
+  fft16(u);
+#else
+#error UNRECOGNIZED MIDDLE
+#endif
 #endif
 }
 
@@ -854,6 +1177,7 @@ void OVERLOAD middleShuffle(local F *lds, F2 *u, u32 workgroupSize, u32 blockSiz
     for (int i = 0; i < MIDDLE; ++i) { p1[SHUFFLE_ROW(i) * workgroupSize] = u[i].x; }
     bar();
     for (int i = 0; i < MIDDLE; ++i) { u[i].x = p2[workgroupSize * i]; }
+#if WAVEFRONT_R2
 #if INPLACE && H7_X32 == 2
     // The second source column equals this thread's first destination.
     // Each thread alone owns all MIDDLE rows there. Swapping p1 and p2
@@ -889,6 +1213,12 @@ void OVERLOAD middleShuffle(local F *lds, F2 *u, u32 workgroupSize, u32 blockSiz
     for (int i = nh; i < MIDDLE; ++i) { p1[(i - nh) * workgroupSize] = u[i].y; }
     bar();
     for (int i = nh; i < MIDDLE; ++i) { u[i].y = p2[workgroupSize * (i - nh)]; }
+#else
+    bar();
+    for (int i = 0; i < MIDDLE; ++i) { p1[SHUFFLE_ROW(i) * workgroupSize] = u[i].y; }
+    bar();
+    for (int i = 0; i < MIDDLE; ++i) { u[i].y = p2[workgroupSize * i]; }
+#endif
   }
 }
 
@@ -899,7 +1229,8 @@ void OVERLOAD middleShuffleWrite(global F2 *out, F2 *u, u32 workgroupSize, u32 b
   for (int i = 0; i < MIDDLE; ++i) { out[i * workgroupSize] = u[i]; }
 }
 
-// Do an in-place 16x16 transpose during fftMiddleIn/Out
+// Do an in-place TILE32 x TILE32 transpose during fftMiddleIn/Out
+#if WAVEFRONT_R2
 #ifndef XBUF32
 #define XBUF32 1
 #endif
@@ -934,6 +1265,21 @@ void OVERLOAD middleShuffle(local F2 *lds, F2 *u) {
     u[i] = lds[x * INPLACE_TILE + y ^ x];
   }
 #endif
+#else
+void OVERLOAD middleShuffle(local F2 *lds, F2 *u) {
+  u32 me = get_local_id(0);
+  u32 y = me / TILE32;
+  u32 x = me % TILE32;
+  for (int i = 0; i < MIDDLE; ++i) {
+    lds[x * TILE32 + y ^ x] = u[i];         // Swizzling with XOR should reduce LDS bank conflicts, formerly "lds[x * TILE32 + y] = u[i];"
+    bar();
+    u[i] = lds[y * TILE32 + x ^ y];         // Formerly "u[i] = lds[me];"
+    if (++i == MIDDLE) break;
+    lds[y * TILE32 + x ^ y] = u[i];
+    bar();
+    u[i] = lds[x * TILE32 + y ^ x];
+  }
+#endif
 }
 
 #if PFA
@@ -943,6 +1289,7 @@ void OVERLOAD middleShuffle(local F2 *lds, F2 *u) {
 // binary parts of the transform.
 // Forward PFA-point DFT, y_j = sum_k a_k w^(jk) in natural order: the hand-tuned fftN, which all use w = e^(2*pi*i/N)
 void OVERLOAD pfaDftR(F2 *a) {
+#if WAVEFRONT_R2
 #if PFA == 3
   fft3(a);
 #elif PFA == 5
@@ -964,6 +1311,23 @@ void OVERLOAD pfaDftR(F2 *a) {
 #else
 #error PFA
 #endif
+#else
+#if PFA == 3
+  fft3(a);
+#elif PFA == 5
+  fft5(a);
+#elif PFA == 7
+  fft7(a);
+#elif PFA == 9
+  fft9(a);
+#elif PFA == 11
+  fft11(a);
+#elif PFA == 15
+  fft15(a);
+#else
+#error PFA
+#endif
+#endif
 }
 
 // Rotate a[0..PFA-1] by a run-time amount t < PFA: right (a[i] = a[i - t]) or left (a[i] = a[i + t]), one select per bit of t
@@ -981,9 +1345,10 @@ F2 OVERLOAD pfaTwiddle(u32 x, u32 b, TrigFP32 trig) {
 }
 
 // The middle step of a row: radix-PFA_M2 and the twiddles w^(WIDTH*y*k), see pfaRowMiddle for GF61
-// The row twiddles w^(WIDTH*y*k) for 0 < k < PFA_M2, each made just before its multiply (fewer live values than computing them all
-// first).  PFA_M2 > 2 chains them from one load, t, t^2, t^3..., as non-PFA middleMul.
+// The row twiddles w^(WIDTH*y*k) for 0 < k < PFA_M2, each loaded from the table just before its multiply.  Not chained (t, t^2, t^3...
+// from one load), which costs round-off for no measurable gain in speed.
 void OVERLOAD pfaRowTwiddles(F2 *u, u32 y, TrigFP32 mm) {
+#if WAVEFRONT_R2
 #if PFA_M2 > 2
   F2 t = TFLOAD(&mm[y]);
   u[1] = cmul(u[1], t);
@@ -992,6 +1357,9 @@ void OVERLOAD pfaRowTwiddles(F2 *u, u32 y, TrigFP32 mm) {
     u[k] = cmul(u[k], tk);
     if (k + 1 < PFA_M2) { tk = cmul(tk, t); }
   }
+#else
+  for (u32 k = 1; k < PFA_M2; ++k) { u[k] = cmul(u[k], TFLOAD(&mm[(k - 1) * SMALL_HEIGHT + y])); }
+#endif
 #else
   for (u32 k = 1; k < PFA_M2; ++k) { u[k] = cmul(u[k], TFLOAD(&mm[(k - 1) * SMALL_HEIGHT + y])); }
 #endif
@@ -1012,6 +1380,7 @@ void OVERLOAD pfaRowMiddle(F2 *u, u32 y, TrigFP32 trig, bool inverse) {
 
 // fftMiddleIn for PFA, see pfaMiddleIn for GF61
 void OVERLOAD pfaMiddleIn(F2 *u, u32 x, u32 y, TrigFP32 trig) {
+#if WAVEFRONT_R2
 #if PFA_M2 > 2                                   // Chained, w0 * s^m2 with s = w^(x * SMALL_HEIGHT):  2 slowTrig_N instead of PFA_M2
   F2 w = pfaTwiddle(x, y, trig);
   for (u32 j = 0; j < PFA; ++j) { u[PFA_M2 * j] = cmul(u[PFA_M2 * j], w); }
@@ -1020,6 +1389,12 @@ void OVERLOAD pfaMiddleIn(F2 *u, u32 x, u32 y, TrigFP32 trig) {
     w = cmul(w, s);
     for (u32 j = 0; j < PFA; ++j) { u[m2 + PFA_M2 * j] = cmul(u[m2 + PFA_M2 * j], w); }
   }
+#else
+  for (u32 m2 = 0; m2 < PFA_M2; ++m2) {
+    F2 w = pfaTwiddle(x, y + SMALL_HEIGHT * m2, trig);
+    for (u32 j = 0; j < PFA; ++j) { u[m2 + PFA_M2 * j] = cmul(u[m2 + PFA_M2 * j], w); }
+  }
+#endif
 #else
   for (u32 m2 = 0; m2 < PFA_M2; ++m2) {
     F2 w = pfaTwiddle(x, y + SMALL_HEIGHT * m2, trig);
@@ -1047,6 +1422,7 @@ void OVERLOAD pfaMiddleOut(F2 *u, u32 x, u32 y, F factor, TrigFP32 trig, bool ro
     if (rotate) { pfaRotate(a, t, false); }       // Else middleShuffle does it (see SHUFFLE_ROW)
     for (u32 j = 0; j < PFA; ++j) { u[m2 + PFA_M2 * j] = a[j * (PFA_BH % PFA) % PFA]; }
   }
+#if WAVEFRONT_R2
 #if PFA_M2 > 2                                   // Chained, as pfaMiddleIn
   F2 w = pfaTwiddle(x, y, trig) * factor;
   for (u32 j = 0; j < PFA; ++j) { u[PFA_M2 * j] = cmul(u[PFA_M2 * j], w); }
@@ -1055,6 +1431,12 @@ void OVERLOAD pfaMiddleOut(F2 *u, u32 x, u32 y, F factor, TrigFP32 trig, bool ro
     w = cmul(w, s);
     for (u32 j = 0; j < PFA; ++j) { u[m2 + PFA_M2 * j] = cmul(u[m2 + PFA_M2 * j], w); }
   }
+#else
+  for (u32 m2 = 0; m2 < PFA_M2; ++m2) {
+    F2 w = pfaTwiddle(x, y + SMALL_HEIGHT * m2, trig) * factor;
+    for (u32 j = 0; j < PFA; ++j) { u[m2 + PFA_M2 * j] = cmul(u[m2 + PFA_M2 * j], w); }
+  }
+#endif
 #else
   for (u32 m2 = 0; m2 < PFA_M2; ++m2) {
     F2 w = pfaTwiddle(x, y + SMALL_HEIGHT * m2, trig) * factor;
@@ -1073,6 +1455,7 @@ void OVERLOAD pfaMiddleOut(F2 *u, u32 x, u32 y, F factor, TrigFP32 trig, bool ro
 /**************************************************************************/
 
 #if NTT_GF31
+#if WAVEFRONT_R2
 
 #if QR25 && NTT_GF31
 // In middle-out, reverse the two nonconstant ternary rows.  We
@@ -1127,6 +1510,7 @@ DUAL_FN void runQMiddle(GF31* u,u32 x,u32 y,TrigGF31 t,bool inverse) {
 }
 #endif
 
+#endif
 
 void OVERLOAD fft2(GF31* u) { X2(u[0], u[1]); }
 
@@ -1148,8 +1532,12 @@ void OVERLOAD fft_MIDDLE(GF31 *u) {
 #endif
 }
 
-// Where genMiddleTrigGF31 stores the middleMul and middleMul2 twiddles times 2 (not PFA):  the entry of trig[k] is at trig[MIDDLE_TRIG31_SCALED + k]
+// GF31 twiddles in the middle trig table are stored times 2 unless MIDDLE_CHAIN31 is set, see cmulScaled and genMiddleTrigGF31
+#if WAVEFRONT_R2
 #define MIDDLE_TRIG31_SCALED (SMALL_HEIGHT * MIDDLE + WIDTH)
+#else
+#define WADDS(i, w2) u[i] = cmulScaled(u[i], w2)
+#endif
 
 void OVERLOAD middleMul(GF31 *u, u32 s, TrigGF31 trig) {
   assert(s < SMALL_HEIGHT);
@@ -1158,10 +1546,14 @@ void OVERLOAD middleMul(GF31 *u, u32 s, TrigGF31 trig) {
 #if !MIDDLE_CHAIN31           // Read all trig values from memory
 
   for (u32 k = 1; k < MIDDLE; ++k) {
+#if WAVEFRONT_R2
 #if AMDGPU
     u[k] = cmulScaled(u[k], TFLOAD(&trig[MIDDLE_TRIG31_SCALED + s]));
 #else
     WADD(k, TFLOAD(&trig[s]));
+#endif
+#else
+    WADDS(k, TFLOAD(&trig[s]));
 #endif
     s += SMALL_HEIGHT;
   }
@@ -1201,6 +1593,7 @@ void OVERLOAD middleMul(GF31 *u, u32 s, TrigGF31 trig) {
 
 // Forward PFA-point DFT, y_j = sum_k a_k w^(jk) in natural order: the hand-tuned fftN (GF31 section), w = the root of pfaRootOfUnity
 void OVERLOAD pfaDftR(GF31 *a) {
+#if WAVEFRONT_R2
 #if PFA == 3
   fft3(a);
 #elif PFA == 7
@@ -1215,6 +1608,19 @@ void OVERLOAD pfaDftR(GF31 *a) {
   fft33(a);
 #else
 #error PFA
+#endif
+#else
+#if PFA == 3
+  fft3(a);
+#elif PFA == 7
+  fft7(a);
+#elif PFA == 9
+  fft9(a);
+#elif PFA == 11
+  fft11(a);
+#else
+#error PFA
+#endif
 #endif
 }
 
@@ -1239,6 +1645,7 @@ void OVERLOAD pfaRotate(GF31 *a, u32 t, bool right) {
 //   at SMALL_HEIGHT * (2*PFA_M2 - 1): trig2[k] / PFA for k < PFA_BH (GF31, GF61:  fftMiddleOut's normalization, see pfaTwiddleInv)
 //   at SMALL_HEIGHT * (MIDDLE - 1):  trig1[k] = w^(PFA_BH*k) for k < WIDTH
 // The twiddle w^(x*b) between the width step and the middle step of a row:
+#if WAVEFRONT_R2
 #ifndef PFA_TABLE_IN
 #define PFA_TABLE_IN 1
 #endif
@@ -1279,10 +1686,24 @@ GF31 OVERLOAD pfaTwiddleInv(u32 x, u32 b, TrigGF31 trig) {
   u32 desired_root = x * b;
   return cmul(TFLOAD(&trig2inv[desired_root % PFA_BH]), TFLOAD(&trig1[desired_root / PFA_BH]));
 #endif
+#else
+GF31 OVERLOAD pfaTwiddle(u32 x, u32 b, TrigGF31 trig) {
+  TrigGF31 trig1 = trig + SMALL_HEIGHT * (MIDDLE - 1);
+  u32 desired_root = x * b;
+  return cmul(TFLOAD(&trig[desired_root % PFA_BH]), TFLOAD(&trig1[desired_root / PFA_BH]));
+}
+// pfaTwiddle times 1/PFA (fftMiddleOut's normalization) from the copy of trig2 times 1/PFA at SMALL_HEIGHT * (2 * PFA_M2 - 1)
+GF31 OVERLOAD pfaTwiddleInv(u32 x, u32 b, TrigGF31 trig) {
+  TrigGF31 trig1 = trig + SMALL_HEIGHT * (MIDDLE - 1);
+  TrigGF31 trig2inv = trig + SMALL_HEIGHT * (2 * PFA_M2 - 1);
+  u32 desired_root = x * b;
+  return cmul(TFLOAD(&trig2inv[desired_root % PFA_BH]), TFLOAD(&trig1[desired_root / PFA_BH]));
+#endif
 }
 
 // The middle step of a row: radix-PFA_M2 on u[0..PFA_M2-1], then the twiddles w^(WIDTH*y*k), as fft_MIDDLE + middleMul of a
 // stock MIDDLE=PFA_M2 transform.  On SWAP_XY'd data (fftMiddleOut) the same code computes the inverse, in reverse order.
+#if WAVEFRONT_R2
 
 #if SIX31 && CUDA_BACKEND && HAS_PTX>=1200 && PFA==3 && PFA_M2==2 && WIDTH==512 && SMALL_HEIGHT==512 && (PFA_BH%3)==1
 #define SIX31_ON 1
@@ -1424,6 +1845,7 @@ void row31Row6(GF31 *u,u32 x,u32 y,TrigGF31 trig,bool inverse,bool rotate) {
   }
 }
 #endif
+#endif
 void OVERLOAD pfaRowMiddle(GF31 *u, u32 y, TrigGF31 trig, bool inverse) {
 #if PFA_M2 > 1
   TrigGF31 mm = trig + PFA_BH;
@@ -1439,6 +1861,7 @@ void OVERLOAD pfaRowMiddle(GF31 *u, u32 y, TrigGF31 trig, bool inverse) {
 
 // fftMiddleIn for PFA: x is the width frequency, y the height position.  u[m] holds line pfaInIndex(m, y)*SMALL_HEIGHT + y
 // (binary middle index m % PFA_M2), see pfaInIndex.  On output u[km + PFA_M2*k3] is row frequency k3, middle frequency km.
+#if WAVEFRONT_R2
 #if SCALE31_PFA && (PFA_TABLE31 != 1 || !PFA_TABLE_IN || !PFA_TABLE_OUT)
 #error Scaled GF31 PFA requires the canonical full forward/inverse tables
 #endif
@@ -1470,6 +1893,21 @@ void OVERLOAD pfaMiddleIn(GF31 *u, u32 x, u32 y, TrigGF31 trig) {
   }
   for (u32 k3 = 0; k3 < PFA; ++k3) { pfaRowMiddle(u + PFA_M2 * k3, y, trig, false); }
 #endif
+#else
+void OVERLOAD pfaMiddleIn(GF31 *u, u32 x, u32 y, TrigGF31 trig) {
+  for (u32 m2 = 0; m2 < PFA_M2; ++m2) {
+    GF31 w = pfaTwiddle(x, y + SMALL_HEIGHT * m2, trig);                 // The same for all rows
+    for (u32 j = 0; j < PFA; ++j) { u[m2 + PFA_M2 * j] = cmul(u[m2 + PFA_M2 * j], w); }
+  }
+  for (u32 m2 = 0; m2 < PFA_M2; ++m2) {
+    // Put the rows in order: a fixed permutation (readMiddleInLine did the rotation by t = (m2*SMALL_HEIGHT + y) % PFA, see pfaInIndex)
+    GF31 a[PFA];
+    for (u32 j = 0; j < PFA; ++j) { a[j * (PFA_BH % PFA) % PFA] = u[m2 + PFA_M2 * j]; }
+    pfaDftR(a);
+    for (u32 k3 = 0; k3 < PFA; ++k3) { u[m2 + PFA_M2 * k3] = a[k3]; }
+  }
+  for (u32 k3 = 0; k3 < PFA; ++k3) { pfaRowMiddle(u + PFA_M2 * k3, y, trig, false); }
+#endif
 }
 
 // fftMiddleOut for PFA, the inverse of pfaMiddleIn on the SWAP_XY'd data of the inverse transform.  The binary parts of the
@@ -1477,6 +1915,7 @@ void OVERLOAD pfaMiddleIn(GF31 *u, u32 x, u32 y, TrigGF31 trig) {
 // and is its own conjugate, so the inverse radix-PFA is an explicit inverse DFT.  1/PFA is folded into the row twiddle
 // (multiplying by an element of Z/pZ commutes with SWAP_XY), which leaves a power-of-two scale for the carry step to shift out.
 void OVERLOAD pfaMiddleOut(GF31 *u, u32 x, u32 y, TrigGF31 trig, bool rotate) {
+#if WAVEFRONT_R2
 #if SIX31_ON && (SIX31 & 2)
   row31Row6(u,x,y,trig,true,rotate);
 #else
@@ -1505,6 +1944,21 @@ void OVERLOAD pfaMiddleOut(GF31 *u, u32 x, u32 y, TrigGF31 trig, bool rotate) {
 #endif
   }
 #endif
+#else
+  for (u32 k3 = 0; k3 < PFA; ++k3) { pfaRowMiddle(u + PFA_M2 * k3, y, trig, true); }
+  for (u32 m2 = 0; m2 < PFA_M2; ++m2) {
+    u32 t = (m2 * SMALL_HEIGHT + y) % PFA;
+    GF31 a[PFA];
+    for (u32 k3 = 0; k3 < PFA; ++k3) { a[k3] = u[m2 + PFA_M2 * k3]; }
+    pfaIdftR(a);
+    if (rotate) { pfaRotate(a, t, false); }       // Else middleShuffle does it (see SHUFFLE_ROW)
+    for (u32 j = 0; j < PFA; ++j) { u[m2 + PFA_M2 * j] = a[j * (PFA_BH % PFA) % PFA]; }
+  }
+  for (u32 m2 = 0; m2 < PFA_M2; ++m2) {
+    GF31 w = pfaTwiddleInv(x, y + SMALL_HEIGHT * m2, trig);
+    for (u32 j = 0; j < PFA; ++j) { u[m2 + PFA_M2 * j] = cmul(u[m2 + PFA_M2 * j], w); }
+  }
+#endif
 }
 
 #endif
@@ -1519,6 +1973,7 @@ void OVERLOAD middleMul2(GF31 *u, u32 x, u32 y, TrigGF31 trig) {
   // The first trig table can be shared with MiddleMul trig table if WIDTH = HEIGHT.
   if (WIDTH == SMALL_HEIGHT) trig1 = trig;
 
+#if WAVEFRONT_R2
 #if AMDGPU
   // The chain's table twiddles times 2 (see genMiddleTrigGF31 and cmulScaled)
   GF31 w2 = TFLOAD(&trig1[MIDDLE_TRIG31_SCALED + x]);         // x / (MIDDLE * WIDTH)
@@ -1537,6 +1992,16 @@ void OVERLOAD middleMul2(GF31 *u, u32 x, u32 y, TrigGF31 trig) {
 #else
     base = cmul(base, w);
 #endif
+#else
+  GF31 w = TFLOAD(&trig1[x]);         // x / (MIDDLE * WIDTH), times 2 unless MIDDLE_CHAIN31.  trig2 is not scaled
+  u32 desired_root = x * y;
+  GF31 base = MIDDLE_CHAIN31 ? cmul(TFLOAD(&trig2[desired_root % SMALL_HEIGHT]), TFLOAD(&trig1[desired_root / SMALL_HEIGHT])) :
+                               cmulScaled(TFLOAD(&trig2[desired_root % SMALL_HEIGHT]), TFLOAD(&trig1[desired_root / SMALL_HEIGHT]));
+
+  WADD(0, base);
+  for (u32 k = 1; k < MIDDLE; ++k) {
+    base = MIDDLE_CHAIN31 ? cmul(base, w) : cmulScaled(base, w);
+#endif
     WADD(k, base);
   }
 }
@@ -1553,6 +2018,7 @@ void OVERLOAD middleShuffle(local Z31 *lds, GF31 *u, u32 workgroupSize, u32 bloc
     for (int i = 0; i < MIDDLE; ++i) { p1[SHUFFLE_ROW(i) * workgroupSize] = u[i].x; }
     bar();
     for (int i = 0; i < MIDDLE; ++i) { u[i].x = p2[workgroupSize * i]; }
+#if WAVEFRONT_R2
 #if INPLACE && H7_X31
     // The second source column equals this thread's first destination.
     // Each thread alone owns all MIDDLE rows there. Swapping p1 and p2
@@ -1588,6 +2054,12 @@ void OVERLOAD middleShuffle(local Z31 *lds, GF31 *u, u32 workgroupSize, u32 bloc
     for (int i = nh; i < MIDDLE; ++i) { p1[(i - nh) * workgroupSize] = u[i].y; }
     bar();
     for (int i = nh; i < MIDDLE; ++i) { u[i].y = p2[workgroupSize * (i - nh)]; }
+#else
+    bar();
+    for (int i = 0; i < MIDDLE; ++i) { p1[SHUFFLE_ROW(i) * workgroupSize] = u[i].y; }
+    bar();
+    for (int i = 0; i < MIDDLE; ++i) { u[i].y = p2[workgroupSize * i]; }
+#endif
   }
 }
 
@@ -1598,7 +2070,8 @@ void OVERLOAD middleShuffleWrite(global GF31 *out, GF31 *u, u32 workgroupSize, u
   for (int i = 0; i < MIDDLE; ++i) { out[i * workgroupSize] = u[i]; }
 }
 
-// Do an in-place 16x16 transpose during fftMiddleIn/Out
+// Do an in-place TILE32 x TILE32 transpose during fftMiddleIn/Out
+#if WAVEFRONT_R2
 
 // All middle rows are written before the barrier, so a row permutation
 // can be encoded in LDS addresses instead of a register select network.
@@ -1664,6 +2137,21 @@ void OVERLOAD middleShuffle(local GF31 *lds, GF31 *u) {
     u[i] = lds[x * INPLACE_TILE31 + y ^ x];
   }
 #endif
+#else
+void OVERLOAD middleShuffle(local GF31 *lds, GF31 *u) {
+  u32 me = get_local_id(0);
+  u32 y = me / TILE32;
+  u32 x = me % TILE32;
+  for (int i = 0; i < MIDDLE; ++i) {
+    lds[x * TILE32 + y ^ x] = u[i];         // Swizzling with XOR should reduce LDS bank conflicts, formerly "lds[x * TILE32 + y] = u[i];"
+    bar();
+    u[i] = lds[y * TILE32 + x ^ y];         // Formerly "u[i] = lds[me];"
+    if (++i == MIDDLE) break;
+    lds[y * TILE32 + x ^ y] = u[i];
+    bar();
+    u[i] = lds[x * TILE32 + y ^ x];
+  }
+#endif
 }
 
 #endif
@@ -1695,12 +2183,16 @@ void OVERLOAD fft_MIDDLE(GF61 *u) {
 #endif
 }
 
-// Where genMiddleTrigGF61 stores the scaled Karatsuba terms of the middleMul and middleMul2 twiddles (not PFA):  the entry of trig[k] is at
-// trig[MIDDLE_TRIG61_SCALED + k]
+// The Karatsuba terms of the middle table's twiddle trig[k] are at trig[MIDDLE_PRE61 + k], read where CMUL61WHERE says so (see
+// genMiddleTrigGF61)
+#if WAVEFRONT_R2
 #define MIDDLE_TRIG61_SCALED (SMALL_HEIGHT * MIDDLE + WIDTH)
 #define MIDDLE_TRIG61_B4 (MIDDLE_TRIG61_SCALED + SMALL_HEIGHT * (MIDDLE - 1) + WIDTH)
 // Not at MIDDLE >= 16 with INPLACE=0:  there the larger table costs more than the shorter cmuls save (RX 7900 XTX); in place it pays
 #define MIDDLE_SCALED61 (AMDGPU && !(MIDDLE_KERNEL && MIDDLE >= 16 && INPLACE == 0))
+#else
+#define MIDDLE_PRE61 (SMALL_HEIGHT * MIDDLE + WIDTH)
+#endif
 
 void OVERLOAD middleMul(GF61 *u, u32 s, TrigGF61 trig) {
   assert(s < SMALL_HEIGHT);
@@ -1711,10 +2203,14 @@ void OVERLOAD middleMul(GF61 *u, u32 s, TrigGF61 trig) {
   // Left to itself ROCm keeps this loop and the one in middleMul2 rolled at MIDDLE=16, which puts u[] in scratch
   #pragma unroll
   for (u32 k = 1; k < MIDDLE; ++k) {
+#if WAVEFRONT_R2
 #if MIDDLE_SCALED61
     u[k] = cmulScaled(u[k], TFLOAD(&trig[MIDDLE_TRIG61_B4 + s]), TFLOAD(&trig[MIDDLE_TRIG61_SCALED + s]));
 #else
     WADD(k, TFLOAD(&trig[s]));
+#endif
+#else
+    u[k] = cmulTwid(u[k], trig, s, MIDDLE_PRE61, CMUL61_MID);
 #endif
     s += SMALL_HEIGHT;
   }
@@ -1754,6 +2250,7 @@ void OVERLOAD middleMul(GF61 *u, u32 s, TrigGF61 trig) {
 
 // Forward PFA-point DFT, y_j = sum_k a_k w^(jk) in natural order: the hand-tuned fftN (GF61 section), w = the root of pfaRootOfUnity
 void OVERLOAD pfaDftR(GF61 *a) {
+#if WAVEFRONT_R2
 #if PFA == 3
   fft3(a);
 #elif PFA == 5
@@ -1774,6 +2271,23 @@ void OVERLOAD pfaDftR(GF61 *a) {
   fft33(a);
 #else
 #error PFA
+#endif
+#else
+#if PFA == 3
+  fft3(a);
+#elif PFA == 5
+  fft5(a);
+#elif PFA == 7
+  fft7(a);
+#elif PFA == 9
+  fft9(a);
+#elif PFA == 11
+  fft11(a);
+#elif PFA == 15
+  fft15(a);
+#else
+#error PFA
+#endif
 #endif
 }
 
@@ -1801,6 +2315,7 @@ void OVERLOAD pfaRotate(GF61 *a, u32 t, bool right) {
 //   at SMALL_HEIGHT * (2*PFA_M2 - 1): trig2[k] / PFA for k < PFA_BH (GF31, GF61:  fftMiddleOut's normalization, see pfaTwiddleInv)
 //   at SMALL_HEIGHT * (MIDDLE - 1):  trig1[k] = w^(PFA_BH*k) for k < WIDTH
 // The twiddle w^(x*b) between the width step and the middle step of a row:
+#if WAVEFRONT_R2
 #ifndef PFA_TABLE_IN
 #define PFA_TABLE_IN 1
 #endif
@@ -1951,6 +2466,19 @@ GF61 OVERLOAD pfaTwiddleInv(u32 x, u32 b, TrigGF61 trig) {
   u32 desired_root = x * b;
   return cmul(TFLOAD(&trig2inv[desired_root % PFA_BH]), TFLOAD(&trig1[desired_root / PFA_BH]));
 #endif
+#else
+GF61 OVERLOAD pfaTwiddle(u32 x, u32 b, TrigGF61 trig) {
+  TrigGF61 trig1 = trig + SMALL_HEIGHT * (MIDDLE - 1);
+  u32 desired_root = x * b;
+  return cmulTwid(TFLOAD(&trig[desired_root % PFA_BH]), trig1, desired_root / PFA_BH, MIDDLE_PRE61, CMUL61_MID2);
+}
+// pfaTwiddle times 1/PFA (fftMiddleOut's normalization) from the copy of trig2 times 1/PFA at SMALL_HEIGHT * (2 * PFA_M2 - 1)
+GF61 OVERLOAD pfaTwiddleInv(u32 x, u32 b, TrigGF61 trig) {
+  TrigGF61 trig1 = trig + SMALL_HEIGHT * (MIDDLE - 1);
+  TrigGF61 trig2inv = trig + SMALL_HEIGHT * (2 * PFA_M2 - 1);
+  u32 desired_root = x * b;
+  return cmulTwid(TFLOAD(&trig2inv[desired_root % PFA_BH]), trig1, desired_root / PFA_BH, MIDDLE_PRE61, CMUL61_MID2);
+#endif
 }
 
 // The middle step of a row: radix-PFA_M2 on u[0..PFA_M2-1], then the twiddles w^(WIDTH*y*k), as fft_MIDDLE + middleMul of a
@@ -1958,13 +2486,21 @@ GF61 OVERLOAD pfaTwiddleInv(u32 x, u32 b, TrigGF61 trig) {
 void OVERLOAD pfaRowMiddle(GF61 *u, u32 y, TrigGF61 trig, bool inverse) {
 #if PFA_M2 > 1
   TrigGF61 mm = trig + PFA_BH;
+#if WAVEFRONT_R2
   if (inverse) { for (u32 k = 1; k < PFA_M2; ++k) { u[k] = cmul(u[k], TFLOAD(&mm[(k - 1) * SMALL_HEIGHT + y])); } }
+#else
+  if (inverse) { for (u32 k = 1; k < PFA_M2; ++k) { u[k] = cmulTwid(u[k], mm, (k - 1) * SMALL_HEIGHT + y, MIDDLE_PRE61, CMUL61_MID); } }
+#endif
 #if PFA_M2 == 2
   X2(u[0], u[1]);
 #else
   fft4(u);
 #endif
+#if WAVEFRONT_R2
   if (!inverse) { for (u32 k = 1; k < PFA_M2; ++k) { u[k] = cmul(u[k], TFLOAD(&mm[(k - 1) * SMALL_HEIGHT + y])); } }
+#else
+  if (!inverse) { for (u32 k = 1; k < PFA_M2; ++k) { u[k] = cmulTwid(u[k], mm, (k - 1) * SMALL_HEIGHT + y, MIDDLE_PRE61, CMUL61_MID); } }
+#endif
 #endif
 }
 
@@ -1973,6 +2509,7 @@ void OVERLOAD pfaRowMiddle(GF61 *u, u32 y, TrigGF61 trig, bool inverse) {
 // needs up to 2.5x the registers (gfx1100 MIDDLE 14: 98 -> 244 VGPRs), and so does fftMiddleIn at MIDDLE 14 on gfx906 (past the 128-VGPR
 // cliff).  There each column applies its twiddle in the radix-PFA pass, and PFA_FENCE at the start of each column (and before the rows)
 // keeps the columns apart; y passes through it so that the column's twiddle loads stay after it.  Elsewhere the fence costs about 1 %.
+#if WAVEFRONT_R2
 #define PFA_M2_UNROLL (HAS_ASM && PFA_M2 > 1 && MIDDLE > 8)
 #if PFA_M2_UNROLL
 #define PFA_UNROLL _Pragma("unroll")
@@ -2066,11 +2603,40 @@ void OVERLOAD pfaMiddleIn(GF61 *u, u32 x, u32 y, TrigGF61 trig) {
 
 }
 #endif
+#else
+#if (HAS_ASM && PFA_M2 > 1 && MIDDLE > 8)
+#define PFA_FENCE(b) do { for (u32 i = 0; i < MIDDLE; ++i) { OPAQUE(u[i].x); OPAQUE(u[i].y); } OPAQUE(b); } while (0)
+#else
+#define PFA_FENCE(b)
+#endif
+
+// fftMiddleIn for PFA: x is the width frequency, y the height position.  u[m] holds line pfaInIndex(m, y)*SMALL_HEIGHT + y
+// (binary middle index m % PFA_M2), see pfaInIndex.  On output u[km + PFA_M2*k3] is row frequency k3, middle frequency km.
+void OVERLOAD pfaMiddleIn(GF61 *u, u32 x, u32 y, TrigGF61 trig) {
+  #pragma unroll
+  for (u32 m2 = 0; m2 < PFA_M2; ++m2) {
+    u32 yf = y;
+    PFA_FENCE(yf);
+    GF61 w = pfaTwiddle(x, yf + SMALL_HEIGHT * m2, trig);                // The same for all rows
+    // Put the rows in order: a fixed permutation (readMiddleInLine did the rotation by t = (m2*SMALL_HEIGHT + y) % PFA, see pfaInIndex)
+    GF61 a[PFA];
+    #pragma unroll
+    for (u32 j = 0; j < PFA; ++j) { a[j * (PFA_BH % PFA) % PFA] = cmul(u[m2 + PFA_M2 * j], w); }
+    pfaDftR(a);
+    #pragma unroll
+    for (u32 k3 = 0; k3 < PFA; ++k3) { u[m2 + PFA_M2 * k3] = a[k3]; }
+  }
+  PFA_FENCE(y);
+  #pragma unroll
+  for (u32 k3 = 0; k3 < PFA; ++k3) { pfaRowMiddle(u + PFA_M2 * k3, y, trig, false); }
+}
+#endif
 
 // fftMiddleOut for PFA, the inverse of pfaMiddleIn on the SWAP_XY'd data of the inverse transform.  The binary parts of the
 // inverse are forward transforms (conjugating a unit-circle root inverts it), but the root of unity of the radix-PFA is in Z/pZ
 // and is its own conjugate, so the inverse radix-PFA is an explicit inverse DFT.  1/PFA is folded into the row twiddle
 // (multiplying by an element of Z/pZ commutes with SWAP_XY), which leaves a power-of-two scale for the carry step to shift out.
+#if WAVEFRONT_R2
 #if PFA_M2_UNROLL
 void OVERLOAD pfaMiddleOut(GF61 *u, u32 x, u32 y, TrigGF61 trig, bool rotate) {
   #pragma unroll
@@ -2132,6 +2698,26 @@ void OVERLOAD pfaMiddleOut(GF61 *u, u32 x, u32 y, TrigGF61 trig, bool rotate) {
   }
 }
 #endif
+#else
+void OVERLOAD pfaMiddleOut(GF61 *u, u32 x, u32 y, TrigGF61 trig, bool rotate) {
+  #pragma unroll
+  for (u32 k3 = 0; k3 < PFA; ++k3) { pfaRowMiddle(u + PFA_M2 * k3, y, trig, true); }
+  #pragma unroll
+  for (u32 m2 = 0; m2 < PFA_M2; ++m2) {
+    u32 yf = y;
+    PFA_FENCE(yf);
+    u32 t = (m2 * SMALL_HEIGHT + y) % PFA;
+    GF61 a[PFA];
+    #pragma unroll
+    for (u32 k3 = 0; k3 < PFA; ++k3) { a[k3] = u[m2 + PFA_M2 * k3]; }
+    pfaIdftR(a);
+    if (rotate) { pfaRotate(a, t, false); }       // Else middleShuffle does it (see SHUFFLE_ROW)
+    GF61 w = pfaTwiddleInv(x, yf + SMALL_HEIGHT * m2, trig);
+    #pragma unroll
+    for (u32 j = 0; j < PFA; ++j) { u[m2 + PFA_M2 * j] = cmul(a[j * (PFA_BH % PFA) % PFA], w); }
+  }
+}
+#endif
 
 #endif
 
@@ -2142,7 +2728,8 @@ void OVERLOAD middleMul2(GF61 *u, u32 x, u32 y, TrigGF61 trig) {
   // First trig table comes after the MiddleMul trig table.  Second trig table comes after the first MiddleMul2 trig table.
   TrigGF61 trig1 = trig + SMALL_HEIGHT * (MIDDLE - 1);
   TrigGF61 trig2 = trig1 + WIDTH;
-  // The first trig table can be shared with MiddleMul trig table if WIDTH = HEIGHT.
+  // The first trig table can be shared with MiddleMul trig table if WIDTH = HEIGHT and both are stored alike (see genMiddleTrigGF61).
+#if WAVEFRONT_R2
   if (WIDTH == SMALL_HEIGHT) trig1 = trig;
 
   GF61 w = TFLOAD(&trig1[x]);                      // x / (MIDDLE * WIDTH)
@@ -2155,14 +2742,26 @@ void OVERLOAD middleMul2(GF61 *u, u32 x, u32 y, TrigGF61 trig) {
 #else
   GF61 base = cmul(TFLOAD(&trig2[desired_root % SMALL_HEIGHT]), TFLOAD(&trig1[desired_root / SMALL_HEIGHT]));
 #endif
+#else
+  if (WIDTH == SMALL_HEIGHT && !MIDDLE_CHAIN61 && CMUL61_MID == CMUL61_MID2) trig1 = trig;
+
+  GF61 w = TFLOAD(&trig1[x]);                      // x / (MIDDLE * WIDTH)
+  GF61 wpre = CMUL61_MID2 ? TFLOAD(&trig1[MIDDLE_PRE61 + x]) : U2((Z61) 0, (Z61) 0);
+  u32 desired_root = x * y;
+  GF61 base = cmulTwid(TFLOAD(&trig2[desired_root % SMALL_HEIGHT]), trig1, desired_root / SMALL_HEIGHT, MIDDLE_PRE61, CMUL61_MID2);
+#endif
 
   WADD(0, base);
   #pragma unroll
   for (u32 k = 1; k < MIDDLE; ++k) {
+#if WAVEFRONT_R2
 #if MIDDLE_SCALED61
     base = cmulScaled(base, wB4, wK4);
 #else
     base = cmul(base, w);
+#endif
+#else
+    base = CMUL61_MID2 ? cmulTwid(base, w, wpre) : cmulTwid(base, w);
 #endif
     WADD(k, base);
   }
@@ -2171,8 +2770,12 @@ void OVERLOAD middleMul2(GF61 *u, u32 x, u32 y, TrigGF61 trig) {
 // Do a partial transpose during fftMiddleIn/Out
 void OVERLOAD middleShuffle(local Z61 *lds, GF61 *u, u32 workgroupSize, u32 blockSize, bool pfaRows, u32 y) {
   u32 me = get_local_id(0);
+#if WAVEFRONT_R2
 #if INPLACE && H7_X61 && MIDDLE == 9
   if (true) {
+#else
+  if (MIDDLE <= 8) {
+#endif
 #else
   if (MIDDLE <= 8) {
 #endif
@@ -2183,6 +2786,7 @@ void OVERLOAD middleShuffle(local Z61 *lds, GF61 *u, u32 workgroupSize, u32 bloc
     for (int i = 0; i < MIDDLE; ++i) { p1[SHUFFLE_ROW(i) * workgroupSize] = u[i].x; }
     bar();
     for (int i = 0; i < MIDDLE; ++i) { u[i].x = p2[workgroupSize * i]; }
+#if WAVEFRONT_R2
 #if INPLACE && H7_X61
     // The second source column equals this thread's first destination.
     // Each thread alone owns all MIDDLE rows there. Swapping p1 and p2
@@ -2190,6 +2794,12 @@ void OVERLOAD middleShuffle(local Z61 *lds, GF61 *u, u32 workgroupSize, u32 bloc
     for (int i = 0; i < MIDDLE; ++i) { p2[SHUFFLE_ROW(i) * workgroupSize] = u[i].y; }
     bar();
     for (int i = 0; i < MIDDLE; ++i) { u[i].y = p1[workgroupSize * i]; }
+#else
+    bar();
+    for (int i = 0; i < MIDDLE; ++i) { p1[SHUFFLE_ROW(i) * workgroupSize] = u[i].y; }
+    bar();
+    for (int i = 0; i < MIDDLE; ++i) { u[i].y = p2[workgroupSize * i]; }
+#endif
 #else
     bar();
     for (int i = 0; i < MIDDLE; ++i) { p1[SHUFFLE_ROW(i) * workgroupSize] = u[i].y; }
@@ -2230,7 +2840,8 @@ void OVERLOAD middleShuffleWrite(global GF61 *out, GF61 *u, u32 workgroupSize, u
   for (int i = 0; i < MIDDLE; ++i) { out[i * workgroupSize] = u[i]; }
 }
 
-// Do an in-place 16x16 transpose during fftMiddleIn/Out
+// Do an in-place TILE64 x TILE64 transpose during fftMiddleIn/Out
+#if WAVEFRONT_R2
 
 // All middle rows are written before the barrier, so a row permutation
 // can be encoded in LDS addresses instead of a register select network.
@@ -2294,6 +2905,21 @@ void OVERLOAD middleShuffle(local GF61 *lds, GF61 *u) {
     lds[y * INPLACE_TILE61 + x ^ y] = u[i];
     bar();
     u[i] = lds[x * INPLACE_TILE61 + y ^ x];
+  }
+#endif
+#else
+void OVERLOAD middleShuffle(local GF61 *lds, GF61 *u) {
+  u32 me = get_local_id(0);
+  u32 y = me / TILE64;
+  u32 x = me % TILE64;
+  for (int i = 0; i < MIDDLE; ++i) {
+    lds[x * TILE64 + y ^ x] = u[i];         // Swizzling with XOR should reduce LDS bank conflicts, formerly "lds[x * TILE64 + y] = u[i];"
+    bar();
+    u[i] = lds[y * TILE64 + x ^ y];         // Formerly "u[i] = lds[me];"
+    if (++i == MIDDLE) break;
+    lds[y * TILE64 + x ^ y] = u[i];
+    bar();
+    u[i] = lds[x * TILE64 + y ^ x];
   }
 #endif
 }

@@ -20,7 +20,7 @@
 
 PRPLL implements two primality tests for Mersenne numbers: PRP ("PRobable Prime") and LL ("Lucas-Lehmer") as the name suggests.
 
-PRPLL is an OpenCL (GPU) and CUDA program for primality testing Mersenne numbers.
+PRPLL is an OpenCL (GPU), Metal, and CUDA program for primality testing Mersenne numbers.
 
 
 ## Build
@@ -40,6 +40,11 @@ runs `genbundle.sh`. Pass `/p:Bash=path\to\bash.exe` to use another bash, and
 
 ## Use
 See `prpll -h` for the command line options.
+
+P-1 factoring (`Pminus1=` and `Pfactor=` worktodo lines, stage 1 and stage 2 on the GPU, the hand-off to mprime) is described in
+[docs/pm1.md](docs/pm1.md).
+
+For focused CUDA tuning of large PRP tests on SM 12.0, see [Wavefront R2](docs/wavefront-r2.md).
 
 
 ## License
@@ -61,6 +66,11 @@ But LL is still used to verify a prime found by PRP (which is a very rare occure
 This is a test that proves whether a Mersenne number is prime or not, but without providing a factor in the case where it is not prime.
 The Lucas-Lehmer test is very simple to describe: iterate the function f(x)=(x^2 - 2) modulo M(p) starting with the number 4. If
 after p-2 iterations the result is 0, then M(p) is certainly prime, otherwise M(p) is certainly not prime.
+
+PRPLL checks an LL test with a Jacobi symbol: (s - 2 | M(p)) must be -1 at every iteration after the first. The check catches
+about half of all errors: an error is caught at the first check after it, or never, so checking more often does not catch more;
+it only shortens the rollback. The final residue is always checked, and on a failure the test goes back to the last residue
+that passed. `-use LL_JACOBI=0` turns the check off. Unlike PRP's Gerbicz check, this is no protection against every error.
 
 Lucas-Lehmer, while a very efficient primality test, still takes a rather long time for large Mersenne numbers
 (on the order of weeks of intense compute), thus it is only applied to the Mersenne candidates that survived the cheaper preliminary

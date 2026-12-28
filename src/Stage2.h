@@ -1,0 +1,77 @@
+// Copyright (C) Mihai Preda and George Woltman
+
+#pragma once
+
+// P-1 stage 2 on the GPU, paired "n^2" form (see pm1::Stage2Plan):  acc = the product over the items (k, n) of x^((kD)^2) - x^(n^2)
+// mod 2^E-1, where x is the stage 1 residue.  A factor f of 2^E-1 for which x has prime order q in (B1, B2] divides acc; the caller takes
+// GCD(acc, 2^E-1).
+
+#include "common.h"
+#include "GpuCommon.h"
+#include "FFTConfig.h"
+
+class Args;
+class Gpu;
+
+class Gcd;
+
+struct Stage2Result {
+  enum Status {DONE, DECLINED, STOPPED};
+  Status status{};
+  string why{};             // DECLINED: the reason
+  vector<u32> acc{};        // DONE: the accumulator
+  u64 nMul{};               // accumulator and k-step multiplications of the plan, over all runs
+  u32 nErrors{};            // DONE, STOPPED: the checks that failed (each redone from a checkpoint), over all runs (the savefile keeps it)
+};
+
+class Stage2 {
+public:
+  // Whether stage 2 can run on fft (not M31 or FP32 alone)
+  static bool supports(const FFTConfig& fft);
+
+  // Runs stage 2 on g, the Gpu stage 1 ran on (its FFT and settings:  a stage 2 multiplication has about the round-off of a squaring, so
+  // the same FFT limits apply), resuming from the savefile in p2-<E>/ when there is one for the same E, B1, B2 and x.  Stage 2 uses g's
+  // bufData, bufCheck and buf1..3:  a PRP test on g must reload its state afterwards.  Holds the device's memory lock (Memlock) while it
+  // runs.  D = 0 lets the memory planner choose D, M = 0 lets it choose M (for D).  Stops
+  // (STOPPED, with a checkpoint) on a stop request or, with -iters <n>, at the first block boundary after n multiplications of this run.
+  // Declines when stage 2 does not support the FFT or its kernels can't be built.  Throws on a GPU error it could not recover from.
+  static Stage2Result run(Gpu& g, u64 B1, u64 B2, const vector<u32>& x, u32 D = 0, u32 M = 0);
+
+  // The GPU memory P-1 may allocate on the device of `shared` now (stage 2's table, the buckets of the P-1 inside a PRP test):  the
+  // memory free on the device less HEADROOM_BYTES; where the free memory can't be queried (OpenCL without
+  // CL_DEVICE_GLOBAL_FREE_MEMORY_AMD, e.g. Nvidia's or PoCL), 90% of the device RAM less what prpll holds and RESERVE_BYTES.  -maxAlloc,
+  // when given, caps it (less what prpll holds and RESERVE_BYTES).  bytes can be negative; the rest is for the log lines.
+  // On Windows the GPU memory kept back (in place of HEADROOM_BYTES, and of the 10% of the RAM) is the larger of WIN_KEEP_FRACTION of
+  // the device RAM and WIN_KEEP_MIN_BYTES:  Windows (WDDM) does not refuse GPU memory beyond what the device has, it pages allocations
+  // out to system RAM, and the desktop's GPU memory grows after the free memory is read.  A 24 GB card at free - 1 GB paged, stage 2
+  // made no progress and the whole PC crawled until it was reset.
+  static constexpr size_t RESERVE_BYTES = size_t(256) << 20;
+  static constexpr size_t HEADROOM_BYTES = size_t(1) << 30;
+  static constexpr double WIN_KEEP_FRACTION = 0.15;
+  static constexpr size_t WIN_KEEP_MIN_BYTES = size_t(5) << 29;      // 2.5 GB
+  struct DeviceBudget { double bytes; bool haveFree; double freeBytes, ramGB, held, keep; };
+  static DeviceBudget deviceBudget(GpuCommon shared);
+
+  // The number of table buffers a stage 2 would have room for (pm1::Stage2Plan's table entries), estimated before stage 1 (for the bounds
+  // of a Pfactor line, or of the P-1 inside a PRP test):  run()'s memory budget now, for a stage 2 on g.  0 when stage 2 can't run on g's
+  // FFT.
+  static u64 tableCapacity(const Gpu& g);
+
+  // Whether p2-<E>/ holds a savefile of the stage 2 for these E, B1, B2 and x (it was started, so the stage 1 GCD found no factor)
+  static bool hasSavefile(u64 E, u64 B1, u64 B2, const vector<u32>& x);
+
+  // The factor in a finished stage 2's accumulator acc:  gcd(acc, 2^E - 1) on the GPU, the factor (pm1::gcdFactor; empty when none) and
+  // the log lines.  Stage 2 checks acc != 0 at every checkpoint, so a GCD of 2^E - 1 (acc = 0 mod 2^E - 1) is an error:  it throws.
+  static vector<string> accFactor(Gcd& gcd, const vector<u32>& acc, u64 E, u64 B1, u64 B2);
+
+private:
+
+  // run, with at most maxNCap table buffers
+  static Stage2Result runOn(Gpu& g, u64 B1, u64 B2, const vector<u32>& x, u32 D, u32 M, u64 maxNCap);
+};
+
+#ifdef PRPLL_PM1_FAULTS
+// TEST ONLY, in the fault build (test/pm1/run_stage2.sh):  spec "E,B1,B2,x.bin,acc.bin[,D[,M]]" runs stage 2 on x (little-endian u32 words,
+// nWords(E) of them) and writes the accumulator to acc.bin (nothing when stage 2 declined or stopped).
+void stage2Test(GpuCommon shared, const char* spec);
+#endif

@@ -1,7 +1,39 @@
 // Copyright (C) Mihai Preda and George Woltman
 
 #define STEP (NWORDS - (EXP % NWORDS))
+
+#if !WAVEFRONT_R2
 // bool isBigWord(u32 extra) { return extra < NWORDS - STEP; }
+
+// 2 is a primitive q-th root of unity mod Mq, so the NWORDS-th root of two used by the IBDWT weights is 2^(NWORDS^-1 mod q).
+// For a power-of-two NWORDS that is 2^(2^(q-1) / NWORDS) as 2^(q-1) == 1 mod q.  With PFA, NWORDS is PFA times a power of two
+// and the host passes PFA_RINV61 = PFA^-1 mod 61 and PFA_RINV31 = PFA^-1 mod 31.
+#if PFA
+#define LOG2_ROOT_TWO61 ((u32) (((((u64) 1 << 60) / (NWORDS / PFA)) % 61) * PFA_RINV61 % 61))
+#define LOG2_ROOT_TWO31 ((u32) (((((u64) 1 << 30) / (NWORDS / PFA)) % 31) * PFA_RINV31 % 31))
+#else
+#define LOG2_ROOT_TWO61 ((u32) ((((u64) 1 << 60) / NWORDS) % 61))
+#define LOG2_ROOT_TWO31 ((u32) ((((u64) 1 << 30) / NWORDS) % 31))
+#endif
+// log2 of MIDDLE's share of the NTT's output scale.  With PFA the factor PFA is removed in fftMiddleOut, see pfaTwiddleInv, leaving PFA_M2.
+#define LOG2_MIDDLE_NTT (PFA ? (MIDDLE / PFA == 8 ? 3 : MIDDLE / PFA == 4 ? 2 : MIDDLE / PFA == 2 ? 1 : 0) : MIDDLE == 1 ? 0 : MIDDLE == 2 ? 1 : MIDDLE == 4 ? 2 : MIDDLE == 8 ? 3 : 4)
+#endif
+// log2 of 2 * NWORDS:  the unnormalized NTT round trip multiplies by 2 * NWORDS (without PFA's odd factor, which fftMiddleOut divides out),
+// which the inverse weight shifts remove.
+#define NTT_LOG2_POW2(x) ((x) == 256 ? 8 : (x) == 512 ? 9 : (x) == 1024 ? 10 : (x) == 2048 ? 11 : 12)
+#define NTT_LOG2_2N (NTT_LOG2_POW2(WIDTH) + LOG2_MIDDLE_NTT + NTT_LOG2_POW2(SMALL_HEIGHT) + 2)
+// The NTT weight shifts:  the weight 2^k of a word is applied as shl by k + NTT_FWD_SHIFT(q) and removed as shr by k + NTT_INV_SHIFT(q).
+// With NTT_WEIGHT_TABLE both are k - NTT_LOG2_2N, so that one shift serves both of carryFused's loops (see nttWeightTable in Gpu.cpp).
+// Without it the forward weights are the stock 2^k, which the counters compute faster (4:512:8:512 carryFused on an RTX 5080 121 us
+// vs 142, for reasons not found in the SASS).
+// R2 keeps the full normalization in the inverse leg.
+#if WAVEFRONT_R2
+#define NTT_FWD_SHIFT(q) 0
+#define NTT_INV_SHIFT(q) NTT_LOG2_2N
+#else
+#define NTT_FWD_SHIFT(q) (NTT_WEIGHT_TABLE ? (q) - NTT_LOG2_2N : 0)
+#define NTT_INV_SHIFT(q) (NTT_WEIGHT_TABLE ? (q) - NTT_LOG2_2N : NTT_LOG2_2N)
+#endif
 
 // Determine the fractional-bits-per-word for a given FFT word.  The fracbits value is (word * STEP % NWORDS) / NWORDS.
 // The fracbits value is multiplied by 2^32 and truncated to make an integer.  Fracbits can be used to determine weights and big-vs-little-word flags.
@@ -52,7 +84,13 @@ u64 pfaComboStep(i32 dpair, u32 q, u32 bigword_weight_shift_minus1) {
 // constant, one of two as pfaRowI wraps or not, so its combo is pair 0's plus that step: a 64-bit add and one subtract instead of a
 // comboFracBits and three % q.  The frac bits come out one unit low (two truncations instead of one), which changes no big/little word
 // flag, weight shift or weight decision (checked exhaustively).
+#if WAVEFRONT_R2
 u64 pfaComboFromSeed(u64 c0, u32 r0, u32 i, u32 q, u32 bigword_weight_shift_minus1) {
+#else
+u64 pfaComboI(u32 lowMe, u32 i, u32 g, u32 q, u32 bigword_weight_shift_minus1, u32 extra_shift) {
+  u32 r0 = pfaRow0(lowMe, g);
+  u64 c0 = pfaComboOfPair(lowMe * PFA_BH + g % PFA_BH + PFA_L * r0, q, bigword_weight_shift_minus1, extra_shift);
+#endif
   if (i == 0) { return c0; }
   u32 ci = (PFA - i * (G_W * PFA_BH % PFA * PFA_LINV % PFA) % PFA) % PFA;     // pfaRowI's step
   i32 dpair = (i32) (i * G_W * PFA_BH + PFA_L * ci);
@@ -61,6 +99,7 @@ u64 pfaComboFromSeed(u64 c0, u32 r0, u32 i, u32 q, u32 bigword_weight_shift_minu
   u32 h = (u32) (c >> 32);                                                   // < 2q: both parts below q, plus a carry
   return make_u64(h >= q ? h - q : h, (u32) c);
 }
+#if WAVEFRONT_R2
 u64 pfaComboI(u32 lowMe, u32 i, u32 g, u32 q, u32 bigword_weight_shift_minus1, u32 extra_shift) {
   u32 r0 = pfaRow0(lowMe, g);
   u64 c0 = pfaComboOfPair(lowMe * PFA_BH + g % PFA_BH + PFA_L * r0, q, bigword_weight_shift_minus1, extra_shift);
@@ -77,6 +116,7 @@ u64 pfaStoredCombo(uint2 seed, u32 i, u32 q, u32 step, u32 extra) {
   return pfaComboFromSeed(c0, seed.y >> 11, i, q, step);
 #endif
 }
+#endif
 #endif
 
 // The FP weights of the pair p at column x of line g.  With p = x * PFA_BH + b + PFA_L * r (b = g % PFA_BH, r the row offset),
@@ -241,6 +281,7 @@ u32 adjust_m61_weight_shift (u32 weight_shift) {
 
 #endif
 
+#if WAVEFRONT_R2
 #ifndef HYBRID_WEIGHT_TABLE
 #define HYBRID_WEIGHT_TABLE 0
 #endif
@@ -313,16 +354,85 @@ u32 hpwShl61(u32 e, u32 word, u32 log2_nwords_plus1) {
 
 
 #endif
+#else
+#if NTT_GF31 && NTT_GF61
+// One step of the two weight counters of carryFused for M31+M61 and FP32+M31+M61 (low word frac_bits, high word the shift).
+// The two counters' low words (frac_bits) are always equal, so only GF31's is kept:  each step adds the low word once and both
+// shifts add their high word plus its carry (4:512:8:512 carryFused on an RTX 5080 119.5 us vs 121.7)
+#if ENABLE_PTX_CF_HI32 && HAS_PTX >= 200
+// The carry as a PTX carry chain:  the frac_bits add sets the carry and both shift adds read it (addc leaves it unchanged).
+// Fewest instructions (1 + 2 per step), but on an RTX 5080 the C version below is faster:  4:512:8:512 carryFused 120.6 us vs 119.5.
+// Off by default; define ENABLE_PTX_CF_HI32 to try it.
+#define CF_HI32_STEP(s31, s61) { u32 lo_ = (u32) (s31), h31_ = (u32) ((s31) >> 32), h61_ = (u32) ((s61) >> 32); \
+    __asm("add.cc.u32 %0, %0, %3;\n\taddc.u32 %1, %1, %4;\n\taddc.u32 %2, %2, %5;" \
+          : "+r"(frac_bits), "+r"(m31_weight_shift), "+r"(m61_weight_shift) : "r"(lo_), "r"(h31_), "r"(h61_)); \
+    m31_weight_shift = adjust_m31_weight_shift(m31_weight_shift); m61_weight_shift = adjust_m61_weight_shift(m61_weight_shift); }
+#else
+#define CF_HI32_STEP(s31, s61) { u32 c = frac_bits > ~(u32) (s31); frac_bits += (u32) (s31); \
+    m31_weight_shift = adjust_m31_weight_shift(m31_weight_shift + (u32) ((s31) >> 32) + c); \
+    m61_weight_shift = adjust_m61_weight_shift(m61_weight_shift + (u32) ((s61) >> 32) + c); }
+#endif
+#endif
+
+/**************************************************************************/
+/*      NTT_WEIGHT_TABLE: carryFused's per-pair weight shifts and flags   */
+/**************************************************************************/
+
+// genWeights builds one u32 per pair of words, at line * WIDTH + column (column lowMe + i * G_W, so adjacent lanes read adjacent
+// words).  The FP hybrids keep it after their FP weights in THREAD_WEIGHTS, the others get it as an argument.  The entry holds:
+//   bits  0-4,  5-9    GF31 weight shifts of the pair's two words
+//   bits 14-19, 26-31  the same for GF61 (the top field needs no mask, the bottom one no shift)
+//   bits 10, 11        the big-word flags of the two words
+//   bits 12, 13        the FP32 hybrids' weight wrap flags: frac_bits > base_frac_bits and frac_bits + FRAC_BPW_HI > FRAC_BPW_HI
+//                      (with PFA pfaWeightsOf's two tests)
+// A word's shift u = k - NTT_LOG2_2N mod q serves both loops:  the first (inverse weight) shifts right by u, the second (forward
+// weight) left by u (see nttWeightTable in Gpu.cpp).
+#define NTW_BIG0  (1u << 10)
+#define NTW_BIG1  (1u << 11)
+#define NTW_WRAP  (1u << 12)
+#define NTW_WRAP1 (1u << 13)
+
+u32 ntwField(u32 e, u32 pos, u32 n) { return pos + n == 32 ? e >> pos : (e >> pos) & ((1u << n) - 1); }
+
+// The first loop's entry for pair i
+u32 ntwLoad1(NttWtTab tab, u32 idx, u32 i) { return tab[idx + i * G_W]; }
+
+// The second loop's entry for pair i.  With NTT_WEIGHT_TABLE == 2 the caller hides idx from the optimizer so that this is a reload.
+// With 1 the first loop's entry was kept; it is hidden too, so that the compiler decodes it again instead of keeping its fields.
+u32 ntwLoad2(NttWtTab tab, u32 idx, u32 i, u32 kept) {
+  if (NTT_WEIGHT_TABLE == 2) { return tab[idx + i * G_W]; }
+  OPAQUE(kept);
+  return kept;
+}
+
+#if NTT_GF31
+u32 ntwShr31(u32 e, u32 word) { return word ? ntwField(e, 5, 5) : ntwField(e, 0, 5); }
+#endif
+
+#if NTT_GF61
+u32 ntwShr61(u32 e, u32 word) { return word ? ntwField(e, 26, 6) : ntwField(e, 14, 6); }
+#endif
+#endif
 
 #if PFA
 #if FFT_FP32
 // x the column, b = g % PFA_BH and r the row of the pair at column x of line g (see pfaPair)
+#if !WAVEFRONT_R2
+// The wrap flags are the two tests below, or taken from NTT_WEIGHT_TABLE (see pfaWeightsIW)
+void pfaWeightsOfW(u32 x, u32 b, u32 r, BigTabFP32 THREAD_WEIGHTS, bool wrap, bool wrap1, F2 *w0, F2 *w1) {
+  F2 w = fancyMul(TFLOAD(&THREAD_WEIGHTS[x]), TFLOAD(&THREAD_WEIGHTS[WIDTH + b + PFA_BH * r]));
+  w = U2(optionalDouble(w.x, wrap), optionalHalve(w.y, wrap));
+  *w0 = w;
+  *w1 = U2(optionalDouble(fancyMul(w.x, IWEIGHT_STEP), wrap1), optionalHalve(fancyMul(w.y, WEIGHT_STEP), wrap1));
+}
+#endif
 void pfaWeightsOf(u32 x, u32 b, u32 r, BigTabFP32 THREAD_WEIGHTS, F2 *w0, F2 *w1) {
   u32 q = x * PFA_BH + b;
   // fracBits(k) is (1 - extra(k) / NWORDS) * 2^32 - 1 (wrapping), so the extras wrap exactly when the frac bits do not, and the second
   // word's extra wraps exactly when its frac bits do not (the test the non-PFA code uses).  No 64-bit % NWORDS.
   u32 fp = fracBits(2 * (q + PFA_L * r));
   bool wrap = fp > fracBits(2 * x * PFA_BH);                 // extra(2p) < extra(2 * x * PFA_BH)
+#if WAVEFRONT_R2
   F2 w = fancyMul(TFLOAD(&THREAD_WEIGHTS[x]), TFLOAD(&THREAD_WEIGHTS[WIDTH + b + PFA_BH * r]));
   w = U2(optionalDouble(w.x, wrap), optionalHalve(w.y, wrap));
   bool wrap1 = fp + FRAC_BPW_HI > FRAC_BPW_HI;               // extra(2p) + STEP >= NWORDS
@@ -342,10 +452,16 @@ void pfaWeightsFromMask(u32 lowMe, u32 i, u32 line, uint2 seed, BigTabFP32 THREA
   *w1 = U2(optionalDouble(fancyMul(w.x, IWEIGHT_STEP), wrap1), optionalHalve(fancyMul(w.y, WEIGHT_STEP), wrap1));
 }
 #endif
+#else
+  bool wrap1 = fp + FRAC_BPW_HI > FRAC_BPW_HI;               // extra(2p) + STEP >= NWORDS
+  pfaWeightsOfW(x, b, r, THREAD_WEIGHTS, wrap, wrap1, w0, w1);
+}
+#endif
 void pfaWeights(u32 x, u32 g, BigTabFP32 THREAD_WEIGHTS, F2 *w0, F2 *w1) {
   u32 b = g % PFA_BH;
   pfaWeightsOf(x, b, (g % PFA + PFA - (x * PFA_BH + b) % PFA) * PFA_LINV % PFA, THREAD_WEIGHTS, w0, w1);
 }
+#if WAVEFRONT_R2
 #if HYBRID_WEIGHT_TABLE
 #if (H7_WEIGHT & 2) && HAS_PTX >= 700
 // Each 32-lane warp spans one line, whose seven column-dependent
@@ -462,14 +578,46 @@ void pfaWeightsPacked(u32 lowMe, u32 i, u32 line, BigTabFP32 table, u32 packed, 
 
 void pfaWeightsI(u32 lowMe, u32 i, u32 g, BigTabFP32 THREAD_WEIGHTS, F2 *w0, F2 *w1) {
   pfaWeightsOf(lowMe + i * G_W, g % PFA_BH, pfaRowI(pfaRow0(lowMe, g), i), THREAD_WEIGHTS, w0, w1);
+#else
+void pfaWeightsI(u32 lowMe, u32 i, u32 g, BigTabFP32 THREAD_WEIGHTS, F2 *w0, F2 *w1) {
+  pfaWeightsOf(lowMe + i * G_W, g % PFA_BH, pfaRowI(pfaRow0(lowMe, g), i), THREAD_WEIGHTS, w0, w1);
+}
+void pfaWeightsIW(u32 lowMe, u32 i, u32 g, BigTabFP32 THREAD_WEIGHTS, bool wrap, bool wrap1, F2 *w0, F2 *w1) {
+  pfaWeightsOfW(lowMe + i * G_W, g % PFA_BH, pfaRowI(pfaRow0(lowMe, g), i), THREAD_WEIGHTS, wrap, wrap1, w0, w1);
+#endif
 }
 #endif
 
 #if FFT_FP64
-// FFT64 carryFused's big-word test value (fracBits + FRAC_BPW_HI, as without PFA) of the first word of its i-th pair
+// FFT64 carryFused's big-word test value (fracBits + FRAC_BPW_HI, as without PFA) of the first word of its i-th pair, from pair 0's
+#if WAVEFRONT_R2
 u32 pfaFracBitsI(u32 lowMe, u32 i, u32 g) {
   return fracBits(2 * ((lowMe + i * G_W) * PFA_BH + g % PFA_BH + PFA_L * pfaRowI(pfaRow0(lowMe, g), i))) + FRAC_BPW_HI;
 }
+#else
+// (pfaFrac32, r0 = pfaRow0):  fracBits(k) is the top half of k * FRAC_BPW mod 2^64, minus one, so pair i's is pair 0's plus the top half of
+// a compile-time step, one of two as pfaRowI wraps or not (the wrap is NWORDS words fewer, pfaFrac32Wrap).  A select and a 32-bit add
+// instead of pfaRowI and a fracBits.
+// The sum misses the carry out of the bottom halves, one per add, so it is up to 2 short of the exact value and never over.  That never
+// changes a big-word test:  the value of word k is (1 - (k * (E % NWORDS) mod NWORDS) / NWORDS) * 2^32 - 1, apart by 2^32 / NWORDS (over
+// 500) for the different residues, and the only words whose value is near an edge of the tests are the last two (the ties of FRAC_BPW,
+// see clDefines), whose values are just below the wrap at 2^32:  lowering them is safe, raising them would not be.
+#define PFA_FRAC64 (((u64) FRAC_BPW_HI << 32) | FRAC_BPW_LO)
+u32 pfaFrac32(u32 lowMe, u32 g, u32 r0) { return fracBits(2 * (lowMe * PFA_BH + g % PFA_BH + PFA_L * r0)) + FRAC_BPW_HI; }
+// pfaFrac32 less NWORDS words, as an add (of -NWORDS words' frac mod 2^64) so that it too can only fall short
+u32 pfaFrac32Wrap(u32 f0) { return f0 + (u32) ((0 - (u64) (2 * PFA_L * PFA) * PFA_FRAC64) >> 32); }
+u32 pfaFracBitsStep32(u32 f0, u32 f0Wrap, u32 r0, u32 i) {
+  u32 ci = (PFA - i * (G_W * PFA_BH % PFA * PFA_LINV % PFA) % PFA) % PFA;     // pfaRowI's step
+  return (r0 >= PFA - ci ? f0Wrap : f0) + (u32) (((u64) (2 * (i * G_W * PFA_BH + PFA_L * ci)) * PFA_FRAC64) >> 32);
+}
+
+// The weight and inverse weight ratios, minus one, of carryFused's pair i to its pair 0 (the host's PFA_FWSTEP / PFA_IWSTEP):  one
+// fancyMul and an optionalHalve / optionalDouble per pair as without PFA, instead of pfaWeightsI's two table loads and two fancyMuls
+#if defined(PFA_FWSTEP)                                                        // FFT64 only, not the PFA hybrids
+T pfaFWeightStep(u32 i) { const T tab[NW] = PFA_FWSTEP; return tab[i]; }
+T pfaIWeightStep(u32 i) { const T tab[NW] = PFA_IWSTEP; return tab[i]; }
+#endif
+#endif
 
 // The FP64 weights are kept in [2, 4) (inverse weights in [1, 2)), which optionalHalve / optionalDouble restore from the value.
 void pfaWeightsOf(u32 x, u32 b, u32 r, BigTab THREAD_WEIGHTS, T2 *w0, T2 *w1) {

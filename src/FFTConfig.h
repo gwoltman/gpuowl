@@ -4,6 +4,7 @@
 
 #include "common.h"
 
+#include <optional>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -12,7 +13,6 @@
 
 // We pre-calculate the maximum BPW for a number of fft specs.  From these entries we can either look up or interpolate to get the
 // maximum BPW for all variants of an FFT spec.  The variants for which maximum bpw are precomputed are 000, 101, 202, 010, 111, 212.
-// Middle variant 2 uses middle variant 1's values (it is at least as accurate).
 enum {
 NUM_BPW_ENTRIES = 6
 };
@@ -28,7 +28,8 @@ enum FFT_TYPES {FFT64=0, FFT3161=1, FFT3261=2, FFT61=3, FFT323161=4, FFT3231=50,
 
 class FFTShape {
 public:
-  static std::vector<FFTShape> allShapes(u32 from=0, u32 to = -1);
+  // withFp32M31 adds the FFT3231 shapes, which the PRP lists leave out
+  static std::vector<FFTShape> allShapes(u32 from=0, u32 to = -1, bool withFp32M31 = false);
 
   static vector<FFTShape> multiSpec(const string& spec);
 
@@ -68,38 +69,29 @@ public:
   [[nodiscard]] bool isFavoredShape() const;
   // A MIDDLE with an odd factor R times a power of two on an NTT or hybrid FFT/NTT type is done as a Good-Thomas prime-factor
   // transform: R rows of a power-of-two transform, the radix-R in fftMiddleIn/Out uses only an R-th root of unity (in Z/pZ for M31
-  // and M61, complex for the FP part of a hybrid) and no twiddles.  R = 3, 7, 9, 11, 21 and 33 divide both M31 - 1 and M61 - 1.  R = 5, 15 and 25
+  // and M61, complex for the FP part of a hybrid) and no twiddles.  R = 3, 7, 9 and 11 divide both M31 - 1 and M61 - 1.  R = 5 and 15
   // divide only M61 - 1 (GF(M31^2) has no 5th roots of unity), so they are for the types with GF61 and without GF31.  The pure FP
   // types use ordinary odd radices.
   [[nodiscard]] static bool pfaType(enum FFT_TYPES t) { return t != FFT64 && t != FFT32; }
   [[nodiscard]] static u32 pfaRadix(u32 m) { return m / (m & (~m + 1)); }     // The odd part of m
   [[nodiscard]] static bool pfaMiddle(u32 m, enum FFT_TYPES t) {
     u32 const r = pfaRadix(m);
-    return r == 3 || r == 7 || r == 9 || r == 11 || r == 21 || r == 33 || ((r == 5 || r == 15 || r == 25) && (t == FFT61 || t == FFT3261));
+    return r == 3 || r == 7 || r == 9 || r == 11 || ((r == 5 || r == 15) && (t == FFT61 || t == FFT3261));
   }
   [[nodiscard]] u32 pfaRadix() const { return pfaRadix(middle); }
-  // MIDDLE 1..16, plus the odd middles above 16 that have a radix (fft17.cl and fft19.cl for the FP types, fft21.cl, fft33.cl, fft25.cl
-  // without GF31).  allShapes() offers them only in the shapes whose BPW has been checked, and the untuned FFT choice (no tune.txt)
-  // never picks them.
-  [[nodiscard]] static bool validMiddle(u32 m) { return (m >= 1 && m <= 16) || m == 17 || m == 19 || m == 21 || m == 25 || m == 33; }
   [[nodiscard]] bool isPfa() const { return pfaMiddle(middle, fft_type) && pfaType(fft_type); }
-  // Middle variant 2 differs from middle variant 1 only in the FP64 twiddles of a non-PFA MIDDLE above 2
-  [[nodiscard]] bool hasVariant2M() const { return middle > 2 && !isPfa() && (fft_type == FFT64 || fft_type == FFT6431); }
-  // FFT64 with middle variant 3 does an odd MIDDLE (times 1, 2 or 4) as a Good-Thomas transform as the FP part of FFT6431 does.  Radix 13
-  // has no PFA code.
-  [[nodiscard]] bool hasVariant3M() const {
+  // FFT64's middle variant 1 does a MIDDLE that is not a power of two (an odd factor times 1, 2 or 4) as a Good-Thomas transform, as the
+  // FP part of FFT6431 does
+  [[nodiscard]] bool hasPfa64() const {
     u32 const r = pfaRadix();
-    return fft_type == FFT64 && (r == 3 || r == 5 || r == 7 || r == 9 || r == 11 || r == 15);
+    return fft_type == FFT64 && (r == 3 || r == 5 || r == 7 || r == 9 || r == 11 || r == 13 || r == 15);
   }
 };
 
 static const u32 N_VARIANT_W = 3;
-static const u32 N_VARIANT_M = 4;
+static const u32 N_VARIANT_M = 2;
 static const u32 N_VARIANT_H = 3;
 static const u32 LAST_VARIANT = (N_VARIANT_W - 1) * 100 + (N_VARIANT_M - 1) * 10 + N_VARIANT_H - 1;
-// The variant of an FFT spec without one:  middle variant 1.  Middle variant 2 (FP64 middle twiddles from tables) does fewer FP64
-// ops, which pays where FP64 is slow; on GPUs with fast FP64 and limited bandwidth the table reads may not.  -tune times it.
-static const u32 DEFAULT_VARIANT = (N_VARIANT_W - 1) * 100 + 1 * 10 + N_VARIANT_H - 1;
 inline u32 variant_WMH(u32 v_W, u32 v_M, u32 v_H) { return v_W * 100 + v_M * 10 + v_H; }
 inline u32 variant_W(u32 v) { return v / 100; }
 inline u32 variant_M(u32 v) { return v % 100 / 10; }
@@ -120,6 +112,13 @@ public:
   // The same choice as a list:  one FFT for an -fft spec or a tune.txt line, else the untuned candidates in order of preference
   // (Task::execute tries the next when a GPU can't be built for one).  Throws "No FFT" if none can handle E.
   static vector<FFTConfig> bestFits(const Args& args, u64 E, const std::string& spec, vector<KeyVal>* uses = nullptr, bool errorChecked = true);
+  // bestFits' untuned list (no -fft, no tune.txt line):  the smallest fitting FFT of up to six types, FP64 then M31+M61 first at equal size
+  static vector<FFTConfig> untunedFits(const Args& args, u64 E);
+
+  // An NTT and no FP64 part:  M61, FP32+M31, FP32+M61, M31+M61, FP32+M31+M61
+  [[nodiscard]] static bool nttType(enum FFT_TYPES t) {
+    return t == FFT61 || t == FFT3231 || t == FFT3261 || t == FFT3161 || t == FFT323161;
+  }
 
   // Which FP and NTT primes are involved in the FFT
   bool FFT_FP64;
@@ -144,6 +143,28 @@ public:
 
   [[nodiscard]] float minBpw() const { return shape.minBpw(); }
   [[nodiscard]] float maxBpw() const;
-  // A Good-Thomas MIDDLE:  the NTT and hybrid types' PFA shapes, and FFT64 with middle variant 3
-  [[nodiscard]] bool isPfa() const { return shape.isPfa() || (variant_M(variant) == 3 && shape.hasVariant3M()); }
+  // A Good-Thomas MIDDLE:  the NTT and hybrid types' PFA shapes, and FFT64's middle variant 1 of a MIDDLE that is not a power of two
+  [[nodiscard]] bool isPfa() const { return shape.isPfa() || (variant_M(variant) == 1 && shape.hasPfa64()); }
 };
+
+// A P-1 FFT choice, its -use settings (from the FFT's tune.txt line) and where the choice came from
+struct Pm1Fft {
+  enum Source {SPEC, TUNED, UNTUNED};
+  FFTConfig fft;
+  vector<KeyVal> uses;
+  Source source = UNTUNED;
+
+  [[nodiscard]] const char* sourceName() const { return source == SPEC ? "-fft" : source == TUNED ? "tune.txt" : "untuned"; }
+};
+
+// The FFTs for P-1 stage 1, in order of preference (stage 2 runs on stage 1's FFT, see Stage2::run).  A type is used only if E fits
+// its limit (times -od, as for PRP:  stage 1 is Gerbicz-checked), and it is not too large for E.
+// - An -fft spec:  its FFTs that fit, in the spec's order, and nothing else.  If none fits, one log line says why and it throws (the user
+//   may be testing that FFT:  P-1 never substitutes another one).
+// - Otherwise the fastest fitting tune.txt line (PRP's tuned choice), then PRP's untuned list (FFTConfig::untunedFits).
+vector<Pm1Fft> pm1Ffts(const Args& args, u64 E);
+
+// The FFT to retry a PRP test of E on after a repeatable error on cur:  the next tune.txt entry after cur's that handles E with a larger
+// max exponent (the entries are in order of cost:  the next is the more accurate), else the best guess, the smallest FFT of cur's type
+// with a larger max exponent.  None with an -fft spec, or when no FFT is more accurate.
+std::optional<Pm1Fft> nextFit(const Args& args, u64 E, const FFTConfig& cur);
