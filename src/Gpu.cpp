@@ -579,9 +579,7 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
   // Default value for -use options that must also be parsed in C++ code
   tail_single_wide = false, tail_single_kernel = true;         // Default tailSquare is double-wide in one kernel
   zero_q = false;
-  // Default is in-place: 1 (nVidia friendly layout) for nVidia, 2 (AMD friendly layout) for wave32 AMD (RDNA); not in-place for the others,
-  // including wave64 AMD (Radeon VII, where George found nothing as good as INPLACE=0).  Must match base.cl and -tune's default.
-  in_place = isNvidiaGpu(id) ? 1 : isAmdGpu(id) && getAmdWavefrontWidth(id) == 32 ? 2 : 0;
+  in_place = Gpu::defaultInplace(id);
   wmul = 2;                                             // Default is carryFused processes two lines at a time
   pad_size = isAmdGpu(id) ? 256 : 0;                    // Default is 256 bytes for AMD, 0 for others
 
@@ -3473,23 +3471,29 @@ tuple<bool, u64, RoeInfo, RoeInfo> Gpu::measureROE(bool  /*quick*/) {
 // kernels of an FP32+M31+M61 FFT took about 9 seconds one after another and 5 in parallel:  NVRTC holds a lock of its own for much
 // of a compile (most threads wait on a mutex inside nvrtcCompileProgram).  A kernel left out still loads on its first run, and
 // one put in that is not run costs only its compile.
-void Gpu::prefetchPRPKernels() {
+// squaringsOnly:  just the kernels of a squaring that leads into the next (timePRP without its check).
+void Gpu::prefetchPRPKernels(bool squaringsOnly) {
+  auto const start = [&](initializer_list<Kernel*> squaring, initializer_list<Kernel*> others) {
+    for (Kernel* k : squaring) { k->prefetch(); }
+    if (!squaringsOnly) { for (Kernel* k : others) { k->prefetch(); } }
+  };
   kfftP.prefetch();
   if (!useLongCarry) { kCarryFused.prefetch(); }
-  if (fft.FFT_FP64 || fft.FFT_FP32) { for (Kernel* k : {&kfftMidIn, &ktailSquare, &ktailMul, &kfftMidOut, &kfftW}) { k->prefetch(); } }
-  if (fft.NTT_GF31) {
-    for (Kernel* k : {&kfftMidInGF31, &ktailSquareGF31, &ktailMulGF31, &kfftMidOutGF31, &kfftWGF31}) { k->prefetch(); }
-  }
-  if (fft.NTT_GF61) {
-    for (Kernel* k : {&kfftMidInGF61, &ktailSquareGF61, &ktailMulGF61, &kfftMidOutGF61, &kfftWGF61}) { k->prefetch(); }
-  }
+  if (fft.FFT_FP64 || fft.FFT_FP32) { start({&kfftMidIn, &ktailSquare, &kfftMidOut}, {&ktailMul, &kfftW}); }
+  if (fft.NTT_GF31) { start({&kfftMidInGF31, &ktailSquareGF31, &kfftMidOutGF31}, {&ktailMulGF31, &kfftWGF31}); }
+  if (fft.NTT_GF61) { start({&kfftMidInGF61, &ktailSquareGF61, &kfftMidOutGF61}, {&ktailMulGF61, &kfftWGF61}); }
+  if (squaringsOnly) { return; }
   for (Kernel* k : {&kCarryA, &kCarryM, &carryB, &carryNorm, &transpIn, &readResidue, &kernIsEqual}) { k->prefetch(); }
 }
 
 // The timing lasts about the same on any FFT and GPU:  quick=7 times about a second, 1 about 17 seconds, 10 a third of a second.  The
 // iterations are set from the speed measured in the settle (below).  These were once iteration counts, the same for every FFT (7 was
 // 1200 iterations, a quarter second on an RTX 5080 at 140M, a second on a GPU four times slower), so that small FFTs got timed briefly.
-double Gpu::timePRP(int quick) {        // Quick varies from 1 (slowest, longest) to 10 (quickest, shortest)
+//
+// check=false:  time squarings alone, of made-up words, without the error check at the end.  That leaves out the kernels that only the
+// check and the block ends use (tailMul, fftW, the carry kernels and more), which take longer to compile than the squaring's.  The work
+// at the block ends adds about half a percent, so these times compare only with each other.
+double Gpu::timePRP(int quick, bool check) {        // Quick varies from 1 (slowest, longest) to 10 (quickest, shortest)
   u32 blockSize{};
   double targetSecs{};
   u32 const warmup = 20;
@@ -3506,26 +3510,31 @@ double Gpu::timePRP(int quick) {        // Quick varies from 1 (slowest, longest
   else if (quick == 2) targetSecs = 10,    blockSize = 1000;
   else if (quick == 1) targetSecs = 17,    blockSize = 1000;
   u32 iters = 0;    // the timed iterations, a whole number of blocks:  set when the settle ends
-  prefetchPRPKernels();
+  if (useLongCarry) { check = true; }     // the squarings of a long carry FFT need the other kernels anyway
+  prefetchPRPKernels(!check);
 
   u32 k = 0;
-  PRPState const state{.exponent=E, .k=0, .blockSize=blockSize, .res64=3, .check=makeWords(E, 1), .nErrors=0};
-  writeState(state.k, state.check, state.blockSize);
-  // A setting that computes wrongly on this GPU (or driver) can already fail here, on the first modMul.  Treat it like a failed check
-  // at the end: the timing never wins, and -tune moves on instead of aborting.
-  if (u64 const res = dataResidue(); res != state.res64) {
-    log("Error on load: %016" PRIx64 " vs. %016" PRIx64 "\n", res, state.res64);
-    return std::numeric_limits<double>::infinity();
-  }
-
   enum LEAD_TYPE leadIn = LEAD_NONE;
-  modMul(bufCheck, bufData, leadIn);
-  leadIn = LEAD_MIDDLE;
-
   enum LEAD_TYPE const leadOut = useLongCarry ? LEAD_NONE : LEAD_WIDTH;
-  square(bufData, bufData, leadIn, leadOut);
-  leadIn = leadOut;
-  ++k;
+  PRPState const state{.exponent=E, .k=0, .blockSize=blockSize, .res64=3, .check=makeWords(E, 1), .nErrors=0};
+  if (check) {
+    writeState(state.k, state.check, state.blockSize);
+    // A setting that computes wrongly on this GPU (or driver) can already fail here, on the first modMul.  Treat it like a failed check
+    // at the end: the timing never wins, and -tune moves on instead of aborting.
+    if (u64 const res = dataResidue(); res != state.res64) {
+      log("Error on load: %016" PRIx64 " vs. %016" PRIx64 "\n", res, state.res64);
+      return std::numeric_limits<double>::infinity();
+    }
+    modMul(bufCheck, bufData, leadIn);
+    leadIn = LEAD_MIDDLE;
+  } else {
+    // Any words of about the right size will do, as the carry makes proper ones from the first squaring on
+    int const bits = std::max(2, int(E / N) - 1);
+    vector<Word> words(N);
+    u64 x = E;
+    for (Word& w : words) { x = x * 6364136223846793005u + 1442695040888963407u; w = Word(i64(x) >> (64 - bits)); }
+    writeWords(bufData, words);
+  }
 
   while (k < warmup) {
     square(bufData, bufData, leadIn, leadOut);
@@ -3567,14 +3576,17 @@ double Gpu::timePRP(int quick) {        // Quick varies from 1 (slowest, longest
       leadIn = leadOut;
       ++k;
     }
-    square(bufData, bufData, leadIn, LEAD_NONE);
-    leadIn = LEAD_NONE;
+    enum LEAD_TYPE const blockEnd = check ? LEAD_NONE : leadOut;
+    square(bufData, bufData, leadIn, blockEnd);
+    leadIn = blockEnd;
     ++k;
 
     if (timing && k - timedFrom >= iters) { break; }
 
-    modMul(bufCheck, bufData, leadIn);
-    leadIn = LEAD_MIDDLE;
+    if (check) {
+      modMul(bufCheck, bufData, leadIn);
+      leadIn = LEAD_MIDDLE;
+    }
     if (Signal::stopRequested()) { throw "stop requested"; }
     if (!timing) {
       queue.finish();
@@ -3595,6 +3607,7 @@ double Gpu::timePRP(int quick) {        // Quick varies from 1 (slowest, longest
   double secsPerIt = t.reset() / (k - timedFrom);
 
   if (Signal::stopRequested()) { throw "stop requested"; }
+  if (!check) { return secsPerIt * 1e6; }
 
   u64 const res = dataResidue();
   // doCheck() passes when no kernel ran at all:  bufCheck and bufAux start as copies of the same words, and isEqual only writes on a
