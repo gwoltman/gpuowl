@@ -57,6 +57,7 @@ class KernelCompiler {
 
   [[nodiscard]] Program build(const string& fileName, const string& args) const;
   [[nodiscard]] Program compile(const string& fileName, const string& kernelName, const string& args) const;
+  [[nodiscard]] u64 sharedKey(const string& fileName, const string& kernelName, const string& args) const;
   [[nodiscard]] KernelHolder loadAux(const string& fileName, const string& kernelName, const string& args) const;
 
 public:
