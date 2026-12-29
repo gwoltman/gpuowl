@@ -48,15 +48,15 @@ u32 parseInt(const string& s) {
 // Interpolates in log2(size) between the nearest smaller and larger listed sizes, taking the lowest row of each size.  Checked
 // against the listed rows with a non power of two middle:  53:256:3:256, :5:256 and :6:256 come within 0.02 of the interpolation
 // from the power of two sizes around them, 53:256:7:256 0.08 below it.  Returns false if the size is outside the listed range.
-bool fft32TableBpw(u32 size, float* bpw) {
+bool fft32TableBpw(u32 size, u32 entry, float* bpw) {
   float loBpw = 0, hiBpw = 0;
   u32 loSize = 0, hiSize = 0;
   for (const auto& [spec, b] : BPW) {
     vector<string> const v = split(spec, ':');
     if (v.size() != 4 || parseInt(v[0]) != 53) { continue; }
     u32 const n = parseInt(v[1]) * parseInt(v[2]) * parseInt(v[3]) * 2;
-    if (n <= size && (n > loSize || (n == loSize && b[0] < loBpw))) { loSize = n; loBpw = b[0]; }
-    if (n >= size && (!hiSize || n < hiSize || (n == hiSize && b[0] < hiBpw))) { hiSize = n; hiBpw = b[0]; }
+    if (n <= size && (n > loSize || (n == loSize && b[entry] < loBpw))) { loSize = n; loBpw = b[entry]; }
+    if (n >= size && (!hiSize || n < hiSize || (n == hiSize && b[entry] < hiBpw))) { hiSize = n; hiBpw = b[entry]; }
   }
   if (!loSize || !hiSize) { return false; }
   float const f = hiSize == loSize ? 0.0f : float(log2(double(size) / loSize) / log2(double(hiSize) / loSize));
@@ -160,12 +160,6 @@ FFTShape::FFTShape(enum FFT_TYPES t, const string& w, const string& m, const str
   FFTShape{t, parseInt(w), parseInt(m), parseInt(h)}
 {}
 
-// How much higher the max bpw of an FP32 type is with variant 5 (4 for a radix-4 step) for both the width and the height than with variant 1.
-static float fp32AccurateGain(u32 w, u32 h) {
-  auto const side = [](u32 n) { return n == 2048 ? 0.0f : n == 256 ? 0.06f : 0.09f; };     // 2K variant 1 already reads half its twiddles from a table
-  return side(w) + side(h);
-}
-
 FFTShape::FFTShape(enum FFT_TYPES t, u32 w, u32 m, u32 h) :
   fft_type{t}, width{w}, middle{m}, height{h} {
   assert(w && m && h);
@@ -183,42 +177,40 @@ FFTShape::FFTShape(enum FFT_TYPES t, u32 w, u32 m, u32 h) :
   string const s = spec();
   if (auto it = BPW.find(s); it != BPW.end()) {
     bpw = it->second;
-    // FFT6431's table was measured with variant 202 alone and repeats that value for every variant (see fftbpw.h).  The round-off
-    // of its FP64 part depends on the variant as FFT64's does (variant 0, for one, computes its trig values less accurately), so
-    // adjust each variant by FFT64's difference from 202 for the same shape.  Without this variant 000 fails at its max exponent.
-    // A middle variant 0 is only ever lowered.  A middle variant 1 (entries 3..5) also gets FFT64's gain: on a TITAN V
-    // 51:512:8:512:111 and 212 had the round-off of 202 (ROEmax 0.35) at the max exponents this gives.
+    // FFT6431's table has the limits of variant 202.  Its other variants differ from that one as FFT64's do for the same shape:  within 0.015 for
+    // all eleven on 51:512:8:512, 1K:8:256, 256:8:256 and 1K:16:512 (TITAN V).
     if (t == FFT6431) {
       if (auto it64 = BPW.find(s.substr(s.find(':') + 1)); it64 != BPW.end()) {
         auto const& b64 = it64->second;
-        for (u32 j = 0; j < NUM_BPW_ENTRIES; ++j) { bpw[j] += j < 3 ? std::min(0.0f, b64[j] - b64[2]) : b64[j] - b64[2]; }
-        // Variants 3 to 5 change the round-off by the same factor as FFT64's (measured on a TITAN V)
+        for (u32 j = 0; j < NUM_BPW_ENTRIES; ++j) { bpw[j] += b64[j] - b64[2]; }
       }
     }
-    // The FP32 types' tables are for variant 1
-    if (t == FFT3261 || t == FFT323161 || t == FFT3231 || t == FFT32) {
-      for (u32 vM : {0, 1}) { for (u32 v : {4, 5}) { bpw[bpwEntry(vM, v)] += fp32AccurateGain(w, h); } }
-    }
   } else if (isPfa()) {
-    // Interpolate in log2(size) between the W:M0:H and W:2*M0:H shapes of the same type, M0 the largest power of two below MIDDLE.
+    // Interpolate in log2(size) between the W:M0:H and W:2*M0:H shapes of the same type, M0 the largest power of two below MIDDLE.  A Good-Thomas
+    // middle has no twiddles, and its round-off is that of the more accurate middle variant 1:  the limits measured on 19 shapes of the four types
+    // are 0.02 to 0.06 above this (TITAN V).
     u32 m0 = 1;
     while (2 * m0 < m) m0 *= 2;
     FFTShape const lo{t, w, m0, h}, hi{t, w, 2 * m0, h};
     float const f = float(log2(double(m) / m0));
-    for (u32 j = 0; j < NUM_BPW_ENTRIES; ++j) bpw[j] = lo.bpw[j] + f * (hi.bpw[j] - lo.bpw[j]);
-    // FFT6431's variants 3 to 5 differ from 2 as they do for FFT64's Good-Thomas middle (middle variant 1).  With the power of two middles'
-    // differences variant 3's limit is 0.15 too high (51:512:9:512).
+    for (u32 vM : {0, 1}) {
+      for (u32 v = 0; v < N_VARIANT_W; ++v) {
+        float const b1 = lo.bpw[bpwEntry(1, v)], b2 = hi.bpw[bpwEntry(1, v)];
+        bpw[bpwEntry(vM, v)] = b1 + f * (b2 - b1);
+      }
+    }
+    // FFT6431's variants differ from 2 as they do for FFT64's Good-Thomas middle (middle variant 1)
     if (t == FFT6431) {
       FFTShape const s64{FFT64, w, m, h};
       for (u32 vM : {0, 1}) {
-        for (u32 v : {3, 4, 5}) { bpw[bpwEntry(vM, v)] = bpw[bpwEntry(vM, 2)] + s64.bpw[bpwEntry(1, v)] - s64.bpw[bpwEntry(1, 2)]; }
+        for (u32 v : {0, 1, 3, 4, 5}) { bpw[bpwEntry(vM, v)] = bpw[bpwEntry(vM, 2)] + s64.bpw[bpwEntry(1, v)] - s64.bpw[bpwEntry(1, 2)]; }
       }
     }
-  } else if (float b; t == FFT32 && fft32TableBpw(size(), &b)) {
+  } else if (float b; t == FFT32 && fft32TableBpw(size(), 0, &b)) {
     // Assume this fft spec is worse than measured fft specs (as below), an odd middle more so (53:256:7:256 above)
-    b -= (middle % 2) ? 0.10f : 0.05f;
-    bpw.fill(b);
-    log("BPW info for %s not found, using %.2f from the listed sizes around it.\n", s.c_str(), double(b));
+    float const less = (middle % 2) ? 0.10f : 0.05f;
+    for (u32 j = 0; j < NUM_BPW_ENTRIES; ++j) { fft32TableBpw(size(), j, &bpw[j]); bpw[j] -= less; }
+    log("BPW info for %s not found, using %.2f from the listed sizes around it.\n", s.c_str(), double(bpw[0]));
   } else {
     if (height > width) {
       bpw = FFTShape{t, h, m, w}.bpw;
@@ -410,19 +402,20 @@ string FFTConfig::spec() const {
 }
 
 // How much of the difference between the squared round-off errors of variants vvv and 222 comes from the width.  Half, but a 256 side has fewer
-// steps than a longer one and adds less, except for its variant 0.  Measured with all or most combinations of variants on 512:8:256, 512:11:256,
-// 1K:12:256, 512:9:512, 1K:9:512, 1K:8:1K and others on a TITAN V.
-static float widthShare(const FFTShape& shape, u32 v) {
+// steps than a longer one and adds less.  Measured with all combinations of variants on 512:8:256, 1K:12:256, 512:8:512, 1K:9:512 and 1K:8:1K
+// on a TITAN V:  the limits come out within 0.03.  FP32's two variants fit a half for a 256 side too (1K:8:256, 512:8:256).
+static float widthShare(const FFTShape& shape, bool fp64, u32 v) {
   u32 const lo = std::min(shape.width, shape.height), hi = std::max(shape.width, shape.height);
-  if (lo != 256 || hi == 256) { return 0.5f; }
-  float const share = v == 0 ? 0.3f : hi == 512 ? 0.7f : 0.85f;       // of the longer side
+  if (!fp64 || lo != 256 || hi == 256) { return 0.5f; }
+  float const share = v == 0 ? 0.6f : hi == 512 ? 0.75f : 0.8f;       // of the longer side
   return shape.width == hi ? share : 1 - share;
 }
 
-// What radix 8 rather than radix 4 at 256 (see FFTShape::nW) costs one side's variant.  Measured on 256:4:256, 256:9:256, 512:8:256, 512:11:256
-// and 1K:12:256 on a TITAN V, rounded up.  Variant 2 runs variant 1's code.
+// What radix 8 rather than radix 4 at 256 (see FFTShape::nW) costs one side's variant.  Measured on 256:4:256, 256:9:256, 256:12:256,
+// 512:8:256, 512:11:256 and 1K:12:256 on a TITAN V, rounded up.  Variant 2 runs variant 1's code.  Variant 0 gains 0.06 (not used here).  FP32's
+// variant 1 loses 0.02, variant 5 nothing.
 static float radix8Loss(u32 v) {
-  static const float loss[N_VARIANT_W] = {0.07f, 0.07f, 0.10f, 0.125f, 0.085f, 0.01f};
+  static const float loss[N_VARIANT_W] = {0.0f, 0.02f, 0.01f, 0.115f, 0.055f, 0.01f};
   return loss[v];
 }
 
@@ -436,13 +429,13 @@ float FFTConfig::maxBpw() const {
   if (vW == vH || (shape.width > 1024 && vW == 1 && vH == 0)) {
     b = entry(vH);
   } else {
-    // The squares of the width's and the height's round-off errors add up.  ln(ROEavg) has a slope of 1.36/bpw (see fftbpw.h), so at a given
-    // exponent the squared error is proportional to exp(-2.72 * bpw limit).  Relative to variant 2's:
+    // The squares of the width's and the height's round-off errors add up.  ln(ROEavg) has a slope of ln(4)/bpw (see fftbpw.h), so at a given
+    // exponent the squared error is proportional to exp(-2.77 * bpw limit).  Relative to variant 2's:
     float const b2 = entry(2);
-    auto const extra = [&](u32 v) { return std::exp(2.72f * (b2 - entry(v))) - 1; };
-    b = b2 - std::log(1 + widthShare(shape, vW) * extra(vW) + (1 - widthShare(shape, vH)) * extra(vH)) / 2.72f;
+    auto const extra = [&](u32 v) { return std::exp(2.77f * (b2 - entry(v))) - 1; };
+    b = b2 - std::log(1 + widthShare(shape, FFT_FP64, vW) * extra(vW) + (1 - widthShare(shape, FFT_FP64, vH)) * extra(vH)) / 2.77f;
   }
-  if (FFT_FP64) {
+  if (FFT_FP64 || FFT_FP32) {
     if (shape.width == 256 && FFTShape::bpwRadix8W) { b -= radix8Loss(vW); }
     if (shape.height == 256 && FFTShape::bpwRadix8H) { b -= radix8Loss(vH); }
   }
