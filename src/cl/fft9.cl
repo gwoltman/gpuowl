@@ -78,18 +78,20 @@ void OVERLOAD fft9(T2 *u) {
 // cos(2*tau/9), cos(4*tau/9), so base += cos(2*tau/9) * (sum_1 + sum_2 + sum_4) zeroes one more term per row (cos(2*tau/9) is the one
 // nearest the middle of the range: the smallest coefficients).  Row 3 is u0 + sum_3 - (sum_1 + sum_2 + sum_4)/2 +- sqrt(3)/2 (dif_1 -
 // dif_2 + dif_4).  A double-precision study put this version's round-off 18% below the former Nussbaumer one (12 FMA + 8 MUL + 72 ADD),
-// with the sin rows 1, 2, 4 scaled by sin(4*tau/9), the best of the four choices.
+// with the sin rows 1, 2, 4 scaled by sin(4*tau/9), also the best choice in a single-precision study.
+// The constants are not simply the FP64 ones rounded:  the subtracted cosine and the scaling sine are the best floats near the exact values,
+// and the others are computed from those two floats, so that the resulting cosines and sines come closest to the exact ones.
 // Accumulation order (a double-precision study: a few percent less round-off than index order): cos terms smallest first, sin terms smallest first.
 
 void OVERLOAD fft9(F2 *u) {
-  const float COS2 = 0.1736481776669303488517f;    // cos(2*tau/9): subtracted from the cos coefficients of rows 1, 2, 4, it zeroes one term per row
-  const float C1_C2 = 0.5923962654520476863507f;   // cos(tau/9) - cos(2*tau/9)
-  const float C4_C2 = -1.1133407984528387329058f;  // cos(4*tau/9) - cos(2*tau/9)
+  const float COS2 = 0.1736482f;                   // cos(2*tau/9): subtracted from the cos coefficients of rows 1, 2, 4, it zeroes one term per row
+  const float C1_C2 = 0.59239626f;                 // cos(tau/9) - cos(2*tau/9)
+  const float C4_C2 = -1.1133409f;                 // cos(4*tau/9) - cos(2*tau/9)
   const float SIN3 = 0.8660254037844386467637f;    // sin(3*tau/9) = sqrt(3)/2: the scale of row 3, whose sin terms are all +-1
-  const float SIN4 = 0.3420201433256687330441f;    // sin(4*tau/9): factored out of the sin rows 1, 2, 4, it makes one term per row a plain add
-  const float S1_S4 = 1.8793852415718167681082f;   // sin(tau/9) / sin(4*tau/9)
-  const float S2_S4 = 2.8793852415718167681082f;   // sin(2*tau/9) / sin(4*tau/9)
-  const float S3_S4 = 2.5320888862379560704048f;   // sin(3*tau/9) / sin(4*tau/9)
+  const float SIN4 = 0.34202012f;                  // sin(4*tau/9): factored out of the sin rows 1, 2, 4, it makes one term per row a plain add
+  const float S1_S4 = 1.8793854f;                  // sin(tau/9) / sin(4*tau/9)
+  const float S2_S4 = 2.8793855f;                  // sin(2*tau/9) / sin(4*tau/9)
+  const float S3_S4 = 2.532089f;                   // sin(3*tau/9) / sin(4*tau/9)
 
   X2_mul_t4(u[1], u[8]);
   X2_mul_t4(u[2], u[7]);
