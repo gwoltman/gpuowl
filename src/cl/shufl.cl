@@ -807,7 +807,8 @@ void OVERLOAD shufl(local T2_GF61 *lds2, T2_GF61 *u, u32 f, u32 numWG, u32 lowMe
 // f == 16 is not a standard shufl: SIZE=2K, RADIX=8 is done as 8 * 16 * 16 and calls shufl_and_fft2 a second time right after the
 // middle radix-16 step (see fft_common).  Lane lowMe = h * WG/2 + 8q + k then holds radix-16 output 2i+h of column q, k selecting
 // one of 8 independent sub-FFTs.  The f == 16 writes put those where the usual reads find column q's radix-16 inputs i and i+8.
-void OVERLOAD shufl_and_fft2(local T2_GF61 *lds2, T2_GF61 *u, u32 f, u32 numWG, u32 lowMe) {
+// For FP64, val2 is multiplied by mul:  1 or -1 for a plain fft2, or a cosine to finish a twiddle (see variants 3 to 5 in fftbase.cl).  GF61 ignores it.
+void OVERLOAD shufl_and_fft2(local T2_GF61 *lds2, T2_GF61 *u, u32 f, u32 numWG, u32 lowMe, T_Z61 mul) {
   assert(RADIX == 8);
   assert(f != 16 || WG == 256);
 
@@ -843,7 +844,7 @@ void OVERLOAD shufl_and_fft2(local T2_GF61 *lds2, T2_GF61 *u, u32 f, u32 numWG, 
       for (u32 i = 0; i < RADIX; ++i) {
         T2_GF61 val1 = lds[i * (WG / 2) + (ra ^ ((i * (WG / 16)) & 7))];
         T2_GF61 val2 = lds[4 * WG + i * (WG / 2) + (ra ^ ((i * (WG / 16)) & 7))];
-        u[i] = addsubq(val1, val2, lowMe, WG / 2);
+        u[i] = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       LDStx_end(lds2, numWG);
       return;
@@ -857,7 +858,7 @@ void OVERLOAD shufl_and_fft2(local T2_GF61 *lds2, T2_GF61 *u, u32 f, u32 numWG, 
     for (u32 i = 0; i < RADIX; ++i) {
       T2_GF61 val1 = lds[         i * (WG / 2) + lowMe % (WG / 2)];
       T2_GF61 val2 = lds[4 * WG + i * (WG / 2) + lowMe % (WG / 2)];
-      u[i] = addsubq(val1, val2, lowMe, WG / 2);
+      u[i] = addsubq(val1, val2, lowMe, WG / 2, mul);
     }
     LDStx_end(lds2, numWG);
     return;
@@ -882,7 +883,7 @@ void OVERLOAD shufl_and_fft2(local T2_GF61 *lds2, T2_GF61 *u, u32 f, u32 numWG, 
         u32 k = (m / 32) * 8 * (32 + 2) + (rb & 7) * (32 + 2) + m % 32;
         T_Z61 val1 = lds[k];
         T_Z61 val2 = lds[k + (WG / 64) * 8 * (32 + 2)];      // val2 is m + WG / 2, i.e. WG / 64 chunks later
-        u[i].x = addsubq(val1, val2, lowMe, WG / 2);
+        u[i].x = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       LDSbar(numWG);
       for (u32 i = 0; i < RADIX; ++i) { lds[wb + i * (32 + 2)] = u[i].y; }
@@ -892,7 +893,7 @@ void OVERLOAD shufl_and_fft2(local T2_GF61 *lds2, T2_GF61 *u, u32 f, u32 numWG, 
         u32 k = (m / 32) * 8 * (32 + 2) + (rb & 7) * (32 + 2) + m % 32;
         T_Z61 val1 = lds[k];
         T_Z61 val2 = lds[k + (WG / 64) * 8 * (32 + 2)];      // val2 is m + WG / 2, i.e. WG / 64 chunks later
-        u[i].y = addsubq(val1, val2, lowMe, WG / 2);
+        u[i].y = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       LDStx_end(lds2, numWG);
       return;
@@ -912,7 +913,7 @@ void OVERLOAD shufl_and_fft2(local T2_GF61 *lds2, T2_GF61 *u, u32 f, u32 numWG, 
         // Read val2 from the standard shufl's i = i/2 + 4, lowMe = lowMe % WG/2 + (i&1) * WG/2
         T_Z61 val1 = lds[(i / 2)     * (WG / 64) * 8 + (((i & 1) * (WG / 2)) / 64) * 8 + ((lowMe % (WG / 2)) / 64) * 8 + ((lowMe / 8) & 7) * (WG + 8) + (lowMe & 7)];
         T_Z61 val2 = lds[(i / 2 + 4) * (WG / 64) * 8 + (((i & 1) * (WG / 2)) / 64) * 8 + ((lowMe % (WG / 2)) / 64) * 8 + ((lowMe / 8) & 7) * (WG + 8) + (lowMe & 7)];
-        u[i].x = addsubq(val1, val2, lowMe, WG / 2);
+        u[i].x = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       LDSbar(numWG);
       for (u32 i = 0; i < RADIX; ++i) { lds[i * (WG + 8) + lowMe] = u[i].y; }
@@ -922,7 +923,7 @@ void OVERLOAD shufl_and_fft2(local T2_GF61 *lds2, T2_GF61 *u, u32 f, u32 numWG, 
         // Read val2 from the standard shufl's i = i/2 + 4, lowMe = lowMe % WG/2 + (i&1) * WG/2
         T_Z61 val1 = lds[(i / 2)     * (WG / 64) * 8 + (((i & 1) * (WG / 2)) / 64) * 8 + ((lowMe % (WG / 2)) / 64) * 8 + ((lowMe / 8) & 7) * (WG + 8) + (lowMe & 7)];
         T_Z61 val2 = lds[(i / 2 + 4) * (WG / 64) * 8 + (((i & 1) * (WG / 2)) / 64) * 8 + ((lowMe % (WG / 2)) / 64) * 8 + ((lowMe / 8) & 7) * (WG + 8) + (lowMe & 7)];
-        u[i].y = addsubq(val1, val2, lowMe, WG / 2);
+        u[i].y = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       LDStx_end(lds2, numWG);
       return;
@@ -939,7 +940,7 @@ void OVERLOAD shufl_and_fft2(local T2_GF61 *lds2, T2_GF61 *u, u32 f, u32 numWG, 
       for (u32 i = 0; i < RADIX; ++i) {
         T_Z61 val1 = lds[i * (WG / 2 + 8) + rb];
         T_Z61 val2 = lds[(i + 8) * (WG / 2 + 8) + rb];
-        u[i].x = addsubq(val1, val2, lowMe, WG / 2);
+        u[i].x = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       LDSbar(numWG);
       for (u32 i = 0; i < RADIX; ++i) { lds[wb + i * 16] = u[i].y; }
@@ -947,7 +948,7 @@ void OVERLOAD shufl_and_fft2(local T2_GF61 *lds2, T2_GF61 *u, u32 f, u32 numWG, 
       for (u32 i = 0; i < RADIX; ++i) {
         T_Z61 val1 = lds[i * (WG / 2 + 8) + rb];
         T_Z61 val2 = lds[(i + 8) * (WG / 2 + 8) + rb];
-        u[i].y = addsubq(val1, val2, lowMe, WG / 2);
+        u[i].y = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       LDStx_end(lds2, numWG);
       return;
@@ -971,7 +972,7 @@ void OVERLOAD shufl_and_fft2(local T2_GF61 *lds2, T2_GF61 *u, u32 f, u32 numWG, 
         u32 a1 = i * (WG / 2) * 8 + (ra ^ (((i * (WG / 16)) & 15) * 8));
         T_Z61 val1 = *(local T_Z61*)(root + a1);
         T_Z61 val2 = *(local T_Z61*)(root + a1 + 4 * WG * 8);
-        u[i].x = addsubq(val1, val2, lowMe, WG / 2);
+        u[i].x = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       LDSbar(numWG);
       if (SWIZ_RECOMPUTE) { OPAQUE(wa); OPAQUE(ra); }
@@ -981,7 +982,7 @@ void OVERLOAD shufl_and_fft2(local T2_GF61 *lds2, T2_GF61 *u, u32 f, u32 numWG, 
         u32 a1 = i * (WG / 2) * 8 + (ra ^ (((i * (WG / 16)) & 15) * 8));
         T_Z61 val1 = *(local T_Z61*)(root + a1);
         T_Z61 val2 = *(local T_Z61*)(root + a1 + 4 * WG * 8);
-        u[i].y = addsubq(val1, val2, lowMe, WG / 2);
+        u[i].y = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       LDStx_end(lds2, numWG);
       return;
@@ -1006,7 +1007,7 @@ void OVERLOAD shufl_and_fft2(local T2_GF61 *lds2, T2_GF61 *u, u32 f, u32 numWG, 
         u32 a1 = i * (WG / 2) * 8 + (ra ^ (((i * (WG / 2) / 8) & 8) * 8));
         T_Z61 val1 = *(local T_Z61*)(root + a1);
         T_Z61 val2 = *(local T_Z61*)(root + a1 + 4 * WG * 8);
-        u[i].x = addsubq(val1, val2, lowMe, WG / 2);
+        u[i].x = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       LDSbar(numWG);
       if (SWIZ_RECOMPUTE) { OPAQUE(wa); OPAQUE(ra); }
@@ -1017,7 +1018,7 @@ void OVERLOAD shufl_and_fft2(local T2_GF61 *lds2, T2_GF61 *u, u32 f, u32 numWG, 
         u32 a1 = i * (WG / 2) * 8 + (ra ^ (((i * (WG / 2) / 8) & 8) * 8));
         T_Z61 val1 = *(local T_Z61*)(root + a1);
         T_Z61 val2 = *(local T_Z61*)(root + a1 + 4 * WG * 8);
-        u[i].y = addsubq(val1, val2, lowMe, WG / 2);
+        u[i].y = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       LDStx_end(lds2, numWG);
       return;
@@ -1034,7 +1035,7 @@ void OVERLOAD shufl_and_fft2(local T2_GF61 *lds2, T2_GF61 *u, u32 f, u32 numWG, 
       for (u32 i = 0; i < RADIX; ++i) {
         T_Z61 val1 = lds[i * (WG / 2) + (rb ^ ((i & 1) * 8))];
         T_Z61 val2 = lds[(i + 8) * (WG / 2) + (rb ^ ((i & 1) * 8))];
-        u[i].x = addsubq(val1, val2, lowMe, WG / 2);
+        u[i].x = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       LDSbar(numWG);
       for (u32 i = 0; i < RADIX; ++i) { lds[wb + i * 16] = u[i].y; }
@@ -1042,7 +1043,7 @@ void OVERLOAD shufl_and_fft2(local T2_GF61 *lds2, T2_GF61 *u, u32 f, u32 numWG, 
       for (u32 i = 0; i < RADIX; ++i) {
         T_Z61 val1 = lds[i * (WG / 2) + (rb ^ ((i & 1) * 8))];
         T_Z61 val2 = lds[(i + 8) * (WG / 2) + (rb ^ ((i & 1) * 8))];
-        u[i].y = addsubq(val1, val2, lowMe, WG / 2);
+        u[i].y = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       LDStx_end(lds2, numWG);
       return;
@@ -1056,7 +1057,7 @@ void OVERLOAD shufl_and_fft2(local T2_GF61 *lds2, T2_GF61 *u, u32 f, u32 numWG, 
     for (u32 i = 0; i < RADIX; ++i) {
       T_Z61 val1 = lds[         i * (WG / 2) + lowMe % (WG / 2)];
       T_Z61 val2 = lds[4 * WG + i * (WG / 2) + lowMe % (WG / 2)];
-      u[i].x = addsubq(val1, val2, lowMe, WG / 2);
+      u[i].x = addsubq(val1, val2, lowMe, WG / 2, mul);
     }
     LDSbar(numWG);
     for (u32 i = 0; i < RADIX; ++i) { lds[base + i * f] = u[i].y; }
@@ -1064,7 +1065,7 @@ void OVERLOAD shufl_and_fft2(local T2_GF61 *lds2, T2_GF61 *u, u32 f, u32 numWG, 
     for (u32 i = 0; i < RADIX; ++i) {
       T_Z61 val1 = lds[         i * (WG / 2) + lowMe % (WG / 2)];
       T_Z61 val2 = lds[4 * WG + i * (WG / 2) + lowMe % (WG / 2)];
-      u[i].y = addsubq(val1, val2, lowMe, WG / 2);
+      u[i].y = addsubq(val1, val2, lowMe, WG / 2, mul);
     }
     LDStx_end(lds2, numWG);
     return;
@@ -1110,7 +1111,7 @@ void OVERLOAD shufl_and_fft2(local T2_GF61 *lds2, T2_GF61 *u, u32 f, u32 numWG, 
       for (u32 i = 0; i < RADIX; ++i) {
         T2_GF61 val1 = as_T2_GF61(v1[i]);
         T2_GF61 val2 = as_T2_GF61(v2[i]);
-        u[i] = addsubq(val1, val2, lowMe, WG / 2);
+        u[i] = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       return;
     }
@@ -1151,7 +1152,7 @@ void OVERLOAD shufl_and_fft2(local T2_GF61 *lds2, T2_GF61 *u, u32 f, u32 numWG, 
       for (u32 i = 0; i < RADIX; ++i) {
         T2_GF61 val1 = as_T2_GF61(v1[i]);
         T2_GF61 val2 = as_T2_GF61(v2[i]);
-        u[i] = addsubq(val1, val2, lowMe, WG / 2);
+        u[i] = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       return;
     }
@@ -1182,7 +1183,7 @@ void OVERLOAD shufl_and_fft2(local T2_GF61 *lds2, T2_GF61 *u, u32 f, u32 numWG, 
       for (u32 i = 0; i < RADIX; ++i) {
         T2_GF61 val1 = as_T2_GF61(v1[i]);
         T2_GF61 val2 = as_T2_GF61(v2[i]);
-        u[i] = addsubq(val1, val2, lowMe, WG / 2);
+        u[i] = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       return;
     }
@@ -1219,7 +1220,7 @@ void OVERLOAD shufl_and_fft2(local T2_GF61 *lds2, T2_GF61 *u, u32 f, u32 numWG, 
       for (u32 i = 0; i < RADIX; ++i) {
         T2_GF61 val1 = as_T2_GF61(v1[i]);
         T2_GF61 val2 = as_T2_GF61(v2[i]);
-        u[i] = addsubq(val1, val2, lowMe, WG / 2);
+        u[i] = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       return;
     }
@@ -1270,7 +1271,7 @@ void OVERLOAD shufl_and_fft2(local T2_GF61 *lds2, T2_GF61 *u, u32 f, u32 numWG, 
       for (u32 i = 0; i < RADIX; ++i) {
         T2_GF61 val1 = as_T2_GF61(v1[i]);
         T2_GF61 val2 = as_T2_GF61(v2[i]);
-        u[i] = addsubq(val1, val2, lowMe, WG / 2);
+        u[i] = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       return;
     }
@@ -1307,7 +1308,7 @@ void OVERLOAD shufl_and_fft2(local T2_GF61 *lds2, T2_GF61 *u, u32 f, u32 numWG, 
       for (u32 i = 0; i < RADIX; ++i) {
         T2_GF61 val1 = as_T2_GF61(v1[i]);
         T2_GF61 val2 = as_T2_GF61(v2[i]);
-        u[i] = addsubq(val1, val2, lowMe, WG / 2);
+        u[i] = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       return;
     }
@@ -1338,10 +1339,14 @@ void OVERLOAD shufl_and_fft2(local T2_GF61 *lds2, T2_GF61 *u, u32 f, u32 numWG, 
     for (u32 i = 0; i < RADIX; ++i) {
       T2_GF61 val1 = as_T2_GF61(v1[i]);
       T2_GF61 val2 = as_T2_GF61(v2[i]);
-      u[i] = addsubq(val1, val2, lowMe, WG / 2);
+      u[i] = addsubq(val1, val2, lowMe, WG / 2, mul);
     }
     return;
   }
+}
+
+void OVERLOAD shufl_and_fft2(local T2_GF61 *lds2, T2_GF61 *u, u32 f, u32 numWG, u32 lowMe) {
+  shufl_and_fft2(lds2, u, f, numWG, lowMe, addsubMul((T_Z61) 0, lowMe, WG / 2));
 }
 
 #endif
@@ -1634,7 +1639,8 @@ void OVERLOAD shufl(local F2_GF31 *lds2, F2_GF31 *u, u32 f, u32 numWG, u32 lowMe
 // one of 8 independent sub-FFTs.  The f == 16 writes put those where the usual reads find column q's radix-16 inputs i and i+8.
 
 // Shufl two or more fft_WIDTHs or fft_HEIGHTs operating on 32-bit values using LDS_BYTES of LDS memory.  An fft2 is also performed.
-void OVERLOAD shufl_and_fft2(local F2_GF31 *lds2, F2_GF31 *u, u32 f, u32 numWG, u32 lowMe) {
+// FP32 multiplies val2 by mul, as FP64 above (variants 4 and 5).  GF31 ignores it.
+void OVERLOAD shufl_and_fft2(local F2_GF31 *lds2, F2_GF31 *u, u32 f, u32 numWG, u32 lowMe, F_Z31 mul) {
   assert(RADIX == 8);
   assert(f != 16 || WG == 256);
 
@@ -1672,7 +1678,7 @@ void OVERLOAD shufl_and_fft2(local F2_GF31 *lds2, F2_GF31 *u, u32 f, u32 numWG, 
         u32 k = (m / 32) * 8 * (32 + 2) + (rb & 7) * (32 + 2) + m % 32;
         F2_GF31 val1 = lds[k];
         F2_GF31 val2 = lds[k + (WG / 64) * 8 * (32 + 2)];      // val2 is m + WG / 2, i.e. WG / 64 chunks later
-        u[i] = addsubq(val1, val2, lowMe, WG / 2);
+        u[i] = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       LDStx_end(lds2, numWG);
       return;
@@ -1692,7 +1698,7 @@ void OVERLOAD shufl_and_fft2(local F2_GF31 *lds2, F2_GF31 *u, u32 f, u32 numWG, 
         // Read val2 from the standard shufl's i = i/2 + 4, lowMe = lowMe % WG/2 + (i&1) * WG/2
         F2_GF31 val1 = lds[(i / 2)     * (WG / 64) * 8 + (((i & 1) * (WG / 2)) / 64) * 8 + ((lowMe % (WG / 2)) / 64) * 8 + ((lowMe / 8) & 7) * (WG + 8) + (lowMe & 7)];
         F2_GF31 val2 = lds[(i / 2 + 4) * (WG / 64) * 8 + (((i & 1) * (WG / 2)) / 64) * 8 + ((lowMe % (WG / 2)) / 64) * 8 + ((lowMe / 8) & 7) * (WG + 8) + (lowMe & 7)];
-        u[i] = addsubq(val1, val2, lowMe, WG / 2);
+        u[i] = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       LDStx_end(lds2, numWG);
       return;
@@ -1709,7 +1715,7 @@ void OVERLOAD shufl_and_fft2(local F2_GF31 *lds2, F2_GF31 *u, u32 f, u32 numWG, 
       for (u32 i = 0; i < RADIX; ++i) {
         F2_GF31 val1 = lds[i * (WG / 2 + 8) + rb];
         F2_GF31 val2 = lds[(i + 8) * (WG / 2 + 8) + rb];
-        u[i] = addsubq(val1, val2, lowMe, WG / 2);
+        u[i] = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       LDStx_end(lds2, numWG);
       return;
@@ -1729,7 +1735,7 @@ void OVERLOAD shufl_and_fft2(local F2_GF31 *lds2, F2_GF31 *u, u32 f, u32 numWG, 
       for (u32 i = 0; i < RADIX; ++i) {
         F2_GF31 val1 = lds[i * (WG / 2) + (ra ^ ((i * (WG / 16)) & 15))];
         F2_GF31 val2 = lds[4 * WG + i * (WG / 2) + (ra ^ ((i * (WG / 16)) & 15))];
-        u[i] = addsubq(val1, val2, lowMe, WG / 2);
+        u[i] = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       LDStx_end(lds2, numWG);
       return;
@@ -1746,7 +1752,7 @@ void OVERLOAD shufl_and_fft2(local F2_GF31 *lds2, F2_GF31 *u, u32 f, u32 numWG, 
       for (u32 i = 0; i < RADIX; ++i) {
         F2_GF31 val1 = lds[i * (WG / 2) + (rb ^ ((i & 1) * 8))];
         F2_GF31 val2 = lds[(i + 8) * (WG / 2) + (rb ^ ((i & 1) * 8))];
-        u[i] = addsubq(val1, val2, lowMe, WG / 2);
+        u[i] = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       LDStx_end(lds2, numWG);
       return;
@@ -1760,7 +1766,7 @@ void OVERLOAD shufl_and_fft2(local F2_GF31 *lds2, F2_GF31 *u, u32 f, u32 numWG, 
     for (u32 i = 0; i < RADIX; ++i) {
       F2_GF31 val1 = lds[         i * (WG / 2) + lowMe % (WG / 2)];
       F2_GF31 val2 = lds[4 * WG + i * (WG / 2) + lowMe % (WG / 2)];
-      u[i] = addsubq(val1, val2, lowMe, WG / 2);
+      u[i] = addsubq(val1, val2, lowMe, WG / 2, mul);
     }
     LDStx_end(lds2, numWG);
     return;
@@ -1785,7 +1791,7 @@ void OVERLOAD shufl_and_fft2(local F2_GF31 *lds2, F2_GF31 *u, u32 f, u32 numWG, 
         u32 k = (m / 32) * 8 * (32 + 4) + (rb & 7) * (32 + 4) + m % 32;
         F_Z31 val1 = lds[k];
         F_Z31 val2 = lds[k + (WG / 64) * 8 * (32 + 4)];      // val2 is m + WG / 2, i.e. WG / 64 chunks later
-        u[i].x = addsubq(val1, val2, lowMe, WG / 2);
+        u[i].x = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       LDSbar(numWG);
       for (u32 i = 0; i < RADIX; ++i) { lds[wb + i * (32 + 4)] = u[i].y; }
@@ -1795,7 +1801,7 @@ void OVERLOAD shufl_and_fft2(local F2_GF31 *lds2, F2_GF31 *u, u32 f, u32 numWG, 
         u32 k = (m / 32) * 8 * (32 + 4) + (rb & 7) * (32 + 4) + m % 32;
         F_Z31 val1 = lds[k];
         F_Z31 val2 = lds[k + (WG / 64) * 8 * (32 + 4)];      // val2 is m + WG / 2, i.e. WG / 64 chunks later
-        u[i].y = addsubq(val1, val2, lowMe, WG / 2);
+        u[i].y = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       LDStx_end(lds2, numWG);
       return;
@@ -1812,7 +1818,7 @@ void OVERLOAD shufl_and_fft2(local F2_GF31 *lds2, F2_GF31 *u, u32 f, u32 numWG, 
       for (u32 i = 0; i < RADIX; ++i) {
         F_Z31 val1 = lds[i * (WG / 2 + 8) + rb];
         F_Z31 val2 = lds[(i + 8) * (WG / 2 + 8) + rb];
-        u[i].x = addsubq(val1, val2, lowMe, WG / 2);
+        u[i].x = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       LDSbar(numWG);
       for (u32 i = 0; i < RADIX; ++i) { lds[wb + i * 16] = u[i].y; }
@@ -1820,7 +1826,7 @@ void OVERLOAD shufl_and_fft2(local F2_GF31 *lds2, F2_GF31 *u, u32 f, u32 numWG, 
       for (u32 i = 0; i < RADIX; ++i) {
         F_Z31 val1 = lds[i * (WG / 2 + 8) + rb];
         F_Z31 val2 = lds[(i + 8) * (WG / 2 + 8) + rb];
-        u[i].y = addsubq(val1, val2, lowMe, WG / 2);
+        u[i].y = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       LDStx_end(lds2, numWG);
       return;
@@ -1840,7 +1846,7 @@ void OVERLOAD shufl_and_fft2(local F2_GF31 *lds2, F2_GF31 *u, u32 f, u32 numWG, 
       for (u32 i = 0; i < RADIX; ++i) {
         F_Z31 val1 = lds[i * (WG / 2) + ra];
         F_Z31 val2 = lds[4 * WG + i * (WG / 2) + ra];
-        u[i].x = addsubq(val1, val2, lowMe, WG / 2);
+        u[i].x = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       LDSbar(numWG);
       ((local int4*)lds)[lowMe * 2 +  ((lowMe / 4) & 1)     ] = int4_of(as_int(u[0].y), as_int(u[1].y), as_int(u[2].y), as_int(u[3].y));
@@ -1849,7 +1855,7 @@ void OVERLOAD shufl_and_fft2(local F2_GF31 *lds2, F2_GF31 *u, u32 f, u32 numWG, 
       for (u32 i = 0; i < RADIX; ++i) {
         F_Z31 val1 = lds[i * (WG / 2) + ra];
         F_Z31 val2 = lds[4 * WG + i * (WG / 2) + ra];
-        u[i].y = addsubq(val1, val2, lowMe, WG / 2);
+        u[i].y = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       LDStx_end(lds2, numWG);
       return;
@@ -1869,7 +1875,7 @@ void OVERLOAD shufl_and_fft2(local F2_GF31 *lds2, F2_GF31 *u, u32 f, u32 numWG, 
       for (u32 i = 0; i < RADIX; ++i) {
         F_Z31 val1 = lds[i * (WG / 2) + (rb ^ ((i & 3) * 8))];
         F_Z31 val2 = lds[(i + 8) * (WG / 2) + (rb ^ ((i & 3) * 8))];
-        u[i].x = addsubq(val1, val2, lowMe, WG / 2);
+        u[i].x = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       LDSbar(numWG);
       for (u32 i = 0; i < RADIX; i += 2) { lds[wa[0] + (i / 2) * 32] = u[i].y; }           // even i first so that same-base stores are adjacent
@@ -1878,7 +1884,7 @@ void OVERLOAD shufl_and_fft2(local F2_GF31 *lds2, F2_GF31 *u, u32 f, u32 numWG, 
       for (u32 i = 0; i < RADIX; ++i) {
         F_Z31 val1 = lds[i * (WG / 2) + (rb ^ ((i & 3) * 8))];
         F_Z31 val2 = lds[(i + 8) * (WG / 2) + (rb ^ ((i & 3) * 8))];
-        u[i].y = addsubq(val1, val2, lowMe, WG / 2);
+        u[i].y = addsubq(val1, val2, lowMe, WG / 2, mul);
       }
       LDStx_end(lds2, numWG);
       return;
@@ -1892,7 +1898,7 @@ void OVERLOAD shufl_and_fft2(local F2_GF31 *lds2, F2_GF31 *u, u32 f, u32 numWG, 
     for (u32 i = 0; i < RADIX; ++i) {
       F_Z31 val1 = lds[         i * (WG / 2) + lowMe % (WG / 2)];
       F_Z31 val2 = lds[4 * WG + i * (WG / 2) + lowMe % (WG / 2)];
-      u[i].x = addsubq(val1, val2, lowMe, WG / 2);
+      u[i].x = addsubq(val1, val2, lowMe, WG / 2, mul);
     }
     LDSbar(numWG);
     for (u32 i = 0; i < RADIX; ++i) { lds[base + i * f] = u[i].y; }
@@ -1900,11 +1906,15 @@ void OVERLOAD shufl_and_fft2(local F2_GF31 *lds2, F2_GF31 *u, u32 f, u32 numWG, 
     for (u32 i = 0; i < RADIX; ++i) {
       F_Z31 val1 = lds[         i * (WG / 2) + lowMe % (WG / 2)];
       F_Z31 val2 = lds[4 * WG + i * (WG / 2) + lowMe % (WG / 2)];
-      u[i].y = addsubq(val1, val2, lowMe, WG / 2);
+      u[i].y = addsubq(val1, val2, lowMe, WG / 2, mul);
     }
     LDStx_end(lds2, numWG);
     return;
   }
+}
+
+void OVERLOAD shufl_and_fft2(local F2_GF31 *lds2, F2_GF31 *u, u32 f, u32 numWG, u32 lowMe) {
+  shufl_and_fft2(lds2, u, f, numWG, lowMe, addsubMul((F_Z31) 0, lowMe, WG / 2));
 }
 
 #endif

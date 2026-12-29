@@ -134,12 +134,17 @@ G_H        "group height" == SMALL_HEIGHT / NH
 #endif
 
 // FFT variant is in 3 parts.  One digit for WIDTH, one digit for MIDDLE, one digit for HEIGHT.
-// For WIDTH and HEIGHT there are 3 variants:
+// For WIDTH and HEIGHT there are 6 variants:
 // 0   compute one trig, bcast, chainmul
 // 1   if TABMUL_CHAIN, read one trig then chainmul
 //     if !TABMUL_CHAIN, read all trigs, no chainmul
 // 2   read all trigs in sin/cos format for more FMA
-// Note: smaller numbers above do more F64 and are less accurate, larger numbers have more memory accesses and are more accurate
+// 3   an fft8 has only 4 different radix-2 butterflies.  Read 1 trig per fft8 and compute the other 3 (likewise 1 of 2 per fft4)
+// 4   as 3, but read 2 trigs per fft8 and compute 2 (fft4: read both)
+// 5   as 3, but read all 4 trigs (in cos and sin/cos format).  The same as 4 for an fft4
+// Note: smaller numbers above do more F64 and are less accurate, larger numbers have more memory accesses and are more accurate.
+// Except that 3 is the least accurate, and 4 is a little less accurate than 2 (see fftbpw.h)
+// FP32 only has 1 (always chained) and the more accurate 5, called 4 for a 256 done in radix-4 steps.  The NTTs ignore these two digits.
 // For MIDDLE there are two variants:
 // 0   full length chainmul
 // 1   lots of computing trigs, very short chainmul for maximum accuracy.  FFT64 with a MIDDLE that is not a power of two:  a Good-Thomas
@@ -147,14 +152,14 @@ G_H        "group height" == SMALL_HEIGHT / NH
 #define FFT_VARIANT_W    (FFT_VARIANT / 100)
 #define FFT_VARIANT_M    (FFT_VARIANT % 100 / 10)
 #define FFT_VARIANT_H    (FFT_VARIANT % 10)
-#if FFT_VARIANT_W > 2
-#error FFT_VARIANT_W must be between 0 and 2
+#if FFT_VARIANT_W > 5
+#error FFT_VARIANT_W must be between 0 and 5
 #endif
 #if FFT_VARIANT_M > 1
 #error FFT_VARIANT_M must be between 0 and 1
 #endif
-#if FFT_VARIANT_H > 2
-#error FFT_VARIANT_H must be between 0 and 2
+#if FFT_VARIANT_H > 5
+#error FFT_VARIANT_H must be between 0 and 5
 #endif
 // C code ensures that only AMD and nVidia GPUs use FFT_VARIANT_W=0 and FFT_VARIANT_H=0.  However, this does not
 // guarantee that the OpenCL compiler supports the necessary amdgcn builtins (AMD) or that the device is new enough
@@ -205,11 +210,12 @@ G_H        "group height" == SMALL_HEIGHT / NH
 #if !defined(TABMUL_CHAIN)
 #define TABMUL_CHAIN 0
 #endif
+// Hidden, for timing:  1 = FP64 variants 3 and 4 read an fft8's w as (cosine - 1, sine), more accurate.  0 = as (cosine, sine), fewer F64 ops.
+#if !defined(TWIDDLE_FANCY)
+#define TWIDDLE_FANCY 1
+#endif
 #if !defined(TABMUL_CHAIN31)
 #define TABMUL_CHAIN31 0
-#endif
-#if !defined(TABMUL_CHAIN32)
-#define TABMUL_CHAIN32 0
 #endif
 #if !defined(TABMUL_CHAIN61)
 #define TABMUL_CHAIN61 0        // 1:  tabMul reads one twiddle and chains the others (raw tables, CMUL61WHERE's ones digit is ignored)
@@ -443,10 +449,10 @@ typedef ulong2 GF61;        // A complex value using two Z61s.  For a GF(M61^2) 
 
 // The FP64 and FP32 FFTs can save a few FP ops by applying half of the forward weights with FMAs in the first butterfly of fft_WIDTH.
 // nVidia compilers are clever enough to do this automatically.  AMD's rocm compiler needs us to do this explicitly (see the fused
-// weighting in each carryFused with an FP64 or FP32 part, and fft_common's use of it below).  Only wired up for fft_WIDTH's RADIX 4
-// or 8 (fft4_skip1 / fft8_skip1 in fft4.cl / fft8.cl); not the 32-thread WIDTH=256 special case (WIDTH==256, NW==8, fft8_4-based).
+// weighting in each carryFused with an FP64 or FP32 part, and fft_common's use of it below).  fft_WIDTH does the rest of
+// its first radix step with fft4_skip1, fft8_skip1, or fft8_4_skip1 (WIDTH=256 with RADIX=8), see fft4.cl and fft8.cl.
 #if !defined(FUSE_WEIGHT_BUTTERFLY)
-#if AMDGPU && (FFT_FP64 || FFT_FP32) && !(WIDTH == 256 && NW == 8)
+#if AMDGPU && (FFT_FP64 || FFT_FP32)
 #define FUSE_WEIGHT_BUTTERFLY 1
 #else
 #define FUSE_WEIGHT_BUTTERFLY 0

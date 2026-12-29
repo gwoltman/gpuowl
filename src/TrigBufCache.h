@@ -75,8 +75,8 @@ u64 pfaRootOfUnity(u32 q, u32 R);
 #define MIDDLETRIG_FP64_SIZE(W,M,H)             ((M) & ((M) - 1) ? (H) * ((M) - 1) + (W) + (H) : (H) + (W) + (H))  // Larger for a PFA middle                                                     // See genMiddleTrigFP64
 
 // Compute the size of the largest possible trig buffer given width, middle, height (in number of float2 values)
-#define SMALLTRIG_FP32_SIZE(W,M,H,nW,nH)        ((W) != (H) || (nW) != (nH) || (H) == 0 ? (W) * 5 : SMALLTRIGCOMBO_FP32_SIZE(W,M,H,nH)) // See genSmallTrigFP32
-#define SMALLTRIGCOMBO_FP32_SIZE(W,M,H,nH)      ((H) * 5 + ((W) * (M) / 2 + 1 + (M)) * 2 * (H) / (nH))      // + M: PFA region B                          // See genSmallTrigComboFP32
+#define SMALLTRIG_FP32_SIZE(W,M,H,nW,nH)        ((W) != (H) || (nW) != (nH) || (H) == 0 ? (W) * 2 : SMALLTRIGCOMBO_FP32_SIZE(W,M,H,nH)) // See genSmallTrigFP32
+#define SMALLTRIGCOMBO_FP32_SIZE(W,M,H,nH)      ((H) * 2 + ((W) * (M) / 2 + 1 + (M)) * 2 * (H) / (nH))      // + M: PFA region B                          // See genSmallTrigComboFP32
 #define MIDDLETRIG_FP32_SIZE(W,M,H)             ((M) & ((M) - 1) ? (H) * ((M) - 1) + (W) + (H) : (H) + (W) + (H))  // Larger for a PFA hybrid                                                     // See genMiddleTrigFP32
 
 // Compute the size of the largest possible trig buffer given width, middle, height (in number of uint2 values)

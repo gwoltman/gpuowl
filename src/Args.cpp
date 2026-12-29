@@ -292,6 +292,11 @@ bool Args::radix8At256(bool height) const {
   return false;
 }
 
+void Args::setBpwRadix8() const {
+  FFTShape::bpwRadix8W = radix8At256(false);
+  FFTShape::bpwRadix8H = radix8At256(true);
+}
+
 Args Args::withFftUses(const string& fftSpec, const vector<KeyVal>& uses, bool doLog) const {
   Args ret{*this};
   string applied;
@@ -546,8 +551,9 @@ R"(-use <define>      : comma separated list of defines for configuring openCL
                      0 = All trig values are pre-computed and read from memory.
                      1 = Read one trig value and compute the next 3 or 7
                          (chained multiplies, slightly less accurate).
-                     TABMUL_CHAIN31 and TABMUL_CHAIN32 do the same for the M31
-                     and FP32 parts.
+                     TABMUL_CHAIN31 does the same for the M31 part.  An FP32
+                     part always uses 1 in FFT-spec 1; FFT-spec 5 (4 for a
+                     width or height of 256) is its more accurate version.
   -use CMUL61WHERE=n
                      which M61 trig tables also hold, for each value, the terms
                      its complex multiply would otherwise compute.  The sum of:
@@ -818,8 +824,9 @@ void Args::parse(const string& line) {
       log(" FFT              | BPW   | Max exp (M)\n");
       for (const FFTShape& shape : FFTShape::multiSpec(s)) {
         for (u32 variant = 0; variant <= LAST_VARIANT; variant = next_variant (variant)) {
-          if (variant != LAST_VARIANT && shape.fft_type != FFT64) continue;
           FFTConfig const fft{shape, variant, CARRY_AUTO};
+          // FP32's digits other than 1 and its accurate variant's become one of them, the NTTs ignore the digits
+          if (fft.FFT_FP32 ? fft.variant != variant : variant != DEFAULT_VARIANT && shape.fft_type != FFT64) continue;
           log("%12s | %.2f | %5.1f\n", fft.spec().c_str(), fft.maxBpw(), fft.maxExp() / 1'000'000.0);
         }
       }
@@ -1049,6 +1056,7 @@ void Args::parse(const string& line) {
         }
         flags[key] = val;
         if (!readingConfig) { cmdlineUses.insert(key); }
+        if (isRadixKey(key)) { setBpwRadix8(); }
       }
     } else if (key == "-unsafeMath") {                                  // DEPRECATED, not in -help.  The flag has not reached the compiler since 424a54e,
       safeMath = false;                                                 // and measured on gfx1100 -cl-unsafe-math-optimizations gives no speedup and a lower

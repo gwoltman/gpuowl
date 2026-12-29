@@ -811,6 +811,140 @@ void finish_tabMul8_fft8(Trig trig, T *preloads, T2 *u, u32 f, u32 numWG, u32 me
   SWAP(u[3], u[6]);
 }
 
+//************************************************************************************
+// Variants 3, 4 and 5:  one twiddle for each different radix-2 butterfly
+//************************************************************************************
+
+// Variants 1 and 2 multiply the outputs of a radix-R step by twiddles that depend on both the lane and i.  Here a step's inputs are
+// multiplied instead.  When the steps done so far form an FFT of length P (the P of a shufl is its f), the next step needs u[i] * w^i for a
+// single w = w(P*R)^(lowMe % P).  Powers of a single w factor through the radix-2 levels of the step.  In an fft8 the level 1 butterflies
+// all use w^4, level 2 uses w^2 and i * w^2, level 3 uses w and w * w8 (and these times i):  four trig values are needed.  An fft4 needs
+// w^2 and w.
+//
+// TWIDDLE_LOADS is the number of trig values an fft8 reads:  1, 2 and 4 for variants 3, 4 and 5.  4:  all, stored as (cosine, sine/cosine).  2:  w and w^4, the others are
+// computed.  1:  just w.  A computed power needs plain (cosine, sine) values, and sine/cosine cannot be computed without a division, so 2 and
+// 1 use different trig values and a different butterfly, also of 6 FMAs.  An fft4 reads both its values, except that 1 reads just w.
+// The w an fft8 reads is stored as (cosine - 1, sine), which makes w and the powers computed from it more accurate.  TWIDDLE_FANCY=0 reads a
+// plain w instead, saving two F64 ops.  An fft4 always reads a plain w.
+#define TWIDDLE_LOADS    (VARIANT == 3 ? 1 : VARIANT == 4 ? 2 : 4)
+#define CHAINED_TWIDDLES (TWIDDLE_LOADS < RADIX / 2)
+#if CHAINED_TWIDDLES
+#define N_TWIDDLES       (RADIX == 8 ? TWIDDLE_LOADS : 1)
+#else
+#define N_TWIDDLES       (RADIX / 2)
+#endif
+
+// Compute a + w * b and a - w * b
+#if CHAINED_TWIDDLES
+void X2_twiddle_internal(T2 *a, T2 *b, T2 w) {
+  T2 t = *a;
+  a->x = fma(-w.y, b->y, fma(w.x, b->x, t.x));
+  a->y = fma( w.y, b->x, fma(w.x, b->y, t.y));
+  *b = U2(fma(2.0, t.x, -a->x), fma(2.0, t.y, -a->y));                      // a - w * b = 2 * a - (a + w * b)
+}
+#else
+void X2_twiddle_internal(T2 *a, T2 *b, T2 w) { *b = partial_cmul(*b, w.y); X2_via_FMA(*a, w.x, *b); }
+#endif
+#define X2_twiddle(a, b, w) X2_twiddle_internal(&(a), &(b), w)
+
+// Multiply u[i] by w^i and do an fft8.  The trig values are w^4, w^2, w, w * w8, or if chained w and possibly w^4.  72 FMAs.
+void fft8_twiddle(T2 *u, const T2 *trigs) {
+#if CHAINED_TWIDDLES
+#if TWIDDLE_FANCY
+  T2 f = trigs[0];                                                          // cosine - 1, sine
+  T2 w1 = U2(f.x + 1.0, f.y);
+  T s2 = 2.0 * f.y;
+  T2 w2 = U2(fma(-s2, f.y, 1.0), fma(s2, f.x, s2));
+  T s4 = 2.0 * w2.y;
+  T2 w4 = (N_TWIDDLES == 2) ? trigs[N_TWIDDLES - 1] : U2(fma(-s4, w2.y, 1.0), fma(s4, -s2 * f.y, s4));    // -s2 * f.y is w2.x - 1
+  // Computing w * w8 from the fancy w takes one more op than mul_t8.  That lowers the roundoff error with 2 loads, but not with 1.
+  T2 w1w8 = (N_TWIDDLES == 2) ? U2(fma(M_SQRT1_2, f.x - f.y, M_SQRT1_2), fma(M_SQRT1_2, f.x + f.y, M_SQRT1_2)) : mul_t8(w1);
+#else
+  T2 w1 = trigs[0];
+  T2 w2 = csqTrig(w1);
+  T2 w4 = (N_TWIDDLES == 2) ? trigs[N_TWIDDLES - 1] : csqTrig(w2);
+  T2 w1w8 = mul_t8(w1);
+#endif
+#else
+  T2 w4 = trigs[0], w2 = trigs[1], w1 = trigs[2], w1w8 = trigs[3];
+#endif
+
+  X2_twiddle(u[0], u[4], w4);
+  X2_twiddle(u[1], u[5], w4);
+  X2_twiddle(u[2], u[6], w4);  u[6] = mul_t4(u[6]);
+  X2_twiddle(u[3], u[7], w4);  u[7] = mul_t4(u[7]);
+
+  X2_twiddle(u[0], u[2], w2);
+  X2_twiddle(u[1], u[3], w2);  u[3] = mul_t4(u[3]);
+  X2_twiddle(u[4], u[6], w2);
+  X2_twiddle(u[5], u[7], w2);  u[7] = mul_t4(u[7]);
+
+  X2_twiddle(u[0], u[1], w1);
+  X2_twiddle(u[2], u[3], w1);
+  X2_twiddle(u[4], u[5], w1w8);
+  X2_twiddle(u[6], u[7], w1w8);
+
+  // revbin [0, 4, 2, 6, 1, 5, 3, 7] undo
+  SWAP(u[1], u[4]);
+  SWAP(u[3], u[6]);
+}
+
+// Multiply u[i] by w^i and do an fft4.  The trig values are w^2, w, or if chained just w.  24 FMAs.
+void fft4_twiddle(T2 *u, const T2 *trigs) {
+#if CHAINED_TWIDDLES
+  T2 w1 = trigs[0], w2 = csqTrig(w1);
+#else
+  T2 w2 = trigs[0], w1 = trigs[1];
+#endif
+
+  X2_twiddle(u[0], u[2], w2);
+  X2_twiddle(u[1], u[3], w2);  u[3] = mul_t4(u[3]);
+
+  X2_twiddle(u[0], u[1], w1);
+  X2_twiddle(u[2], u[3], w1);
+
+  // revbin [0, 2, 1, 3] undo
+  SWAP(u[1], u[2]);
+}
+
+// Variant 3 to 5's trig values (see genSmallTrigFP64) are in the unused space after each of variant 2's two sets:  the (cosine, sine/cosine) values
+// after the first, the values for the chained twiddles after the second.  Except for size 256, which has no room, they start 64 entries after
+// variant 2's:  on a Radeon Pro VII, 512:16:512's carryFused took 5% longer (4 loads) without the gap.  The generated code was the same but for
+// the addresses.  1K was 1% better with the gap, the Radeon VII did not care.
+#define TRIG2_SET_SIZE   (RADIX == 8 ? 17*WG/2 : 9*WG/2)
+#define TWIDDLE_GAP      (WG*RADIX > 256 ? 64 : 0)
+#define TWIDDLE_TRIGS    (WG*RADIX + TRIG2_SET_SIZE + TWIDDLE_GAP)
+#define CHAINED_TRIGS    (3*WG*RADIX + TRIG2_SET_SIZE + TWIDDLE_GAP)
+
+// Read the trig values of a step that follows an FFT of length p, k is lowMe % p.  Each is in a line of p values.  prior is the sum of the
+// p's of the earlier steps.
+void read_twiddle_trigs(Trig trig, T2 *trigs, u32 prior, u32 p, u32 k) {
+#if CHAINED_TWIDDLES
+  // The chained lines are fancy w, w^4, plain w (radix 8) or just plain w (radix 4), whether or not all are read
+  trig += CHAINED_TRIGS + (RADIX == 8 ? 3 : 1) * prior;
+  trigs[0] = TFLOAD(&trig[(RADIX == 8 && !TWIDDLE_FANCY ? 2 * p : 0) + k]);
+  if (N_TWIDDLES == 2) trigs[N_TWIDDLES - 1] = TFLOAD(&trig[p + k]);
+#else
+  trig += TWIDDLE_TRIGS + RADIX / 2 * prior;
+  for (u32 i = 0; i < N_TWIDDLES; ++i) { trigs[i] = TFLOAD(&trig[i * p + k]); }
+#endif
+}
+
+// 1K and 2K also do radix-2 steps, as part of a shufl (shufl_and_fft2).  After an FFT of length P such a step computes a +- w(2P)^k * b, k < P.
+// The twiddle is applied as cosine * (1 + i * sine/cosine):  sine/cosine before the shufl by the lanes that have the b's, which are the
+// second half of the shufl's output, and the cosine after it by the FMA that would otherwise just add or subtract.  To avoid infinite
+// sine/cosines, for k >= P/2 the twiddle is i * w(2P)^(k - P/2).
+// The b in u[i] has k = i * P/8 + col, col < P/8.  Trig has 2 lines of P/8 pairs of sine/cosines.
+void fft2_twiddle_sines(T2 *u, Trig trig, u32 p, u32 col) {
+  for (u32 i = 0; i < 2; ++i) {
+    T2 sine_over_cosines = TFLOAD(&trig[i * (p / 8) + col]);
+    u[2*i]     = partial_cmul(u[2*i],             sine_over_cosines.x);
+    u[2*i + 1] = partial_cmul(u[2*i + 1],         sine_over_cosines.y);
+    u[2*i + 4] = partial_cmul(mul_t4(u[2*i + 4]), sine_over_cosines.x);
+    u[2*i + 5] = partial_cmul(mul_t4(u[2*i + 5]), sine_over_cosines.y);
+  }
+}
+
 
 void OVERLOAD fft_common(local T2 *lds, T2 *u, Trig trig, T2 w, u32 numWG, u32 lowMe, int callnum) {
 
@@ -838,6 +972,11 @@ void OVERLOAD fft_common(local T2 *lds, T2 *u, Trig trig, T2 w, u32 numWG, u32 l
   w = slowTrig_N(ND / (WG * RADIX) * lowMe, ND / RADIX);
 #endif
 #endif
+
+  // The second call in carryFused and double-wide tailSquare computes its powers of w again.  Otherwise rocm keeps the first call's in
+  // registers:  on a Radeon Pro VII, 512:16:512's tailSquare used 110 VGPRs instead of 81 and took 7% longer, 1K:8:1K's took 20% longer.
+  // carryFused did not change.  Single-wide tailSquare (numWG 1) has two second calls, there it cost 4% to 6%.  Size 256 lost 2%.
+  if (callnum == 2 && WG * RADIX > 256 && (DOING_WIDTH || numWG == 2)) { OPAQUE_F64(w.x); OPAQUE_F64(w.y); }
 
 #endif
 
@@ -908,6 +1047,125 @@ void OVERLOAD fft_common(local T2 *lds, T2 *u, Trig trig, T2 w, u32 numWG, u32 l
 
   // Finish second tabMul and perform final fft8.
   finish_tabMul8_fft8(trig, preloads, u, 8, numWG, me, SAVE_ONE_MUL);  // We'd rather set save_one_more_mul to 1
+
+// Variant 3 to 5 code.  Each step's trig values are read one step early to hide the memory latency.
+
+// Variant 3 to 5 code for SIZE=256, RADIX=4
+#elif WG == 64 && RADIX == 4 && VARIANT >= 3
+
+  T2 trigs2[N_TWIDDLES], trigs3[N_TWIDDLES], trigs4[N_TWIDDLES];
+
+  read_twiddle_trigs(trig, trigs2, 0, 4, lowMe % 4);
+  if (FUSE_WEIGHT_BUTTERFLY && DOING_WIDTH && callnum == 2) fft4_skip1(u); else fft4(u);
+  shufl(lds, u, 1, numWG, lowMe);
+
+  read_twiddle_trigs(trig, trigs3, 4, 16, lowMe % 16);
+  fft4_twiddle(u, trigs2);
+  shufl(lds, u, 4, numWG, lowMe);
+
+  read_twiddle_trigs(trig, trigs4, 4 + 16, 64, lowMe);
+  fft4_twiddle(u, trigs3);
+  shufl(lds, u, 16, numWG, lowMe);
+
+  fft4_twiddle(u, trigs4);
+
+// Variant 3 to 5 code for SIZE=256, RADIX=8.  Performed as 4 * 8 * 8 (see the variant 1 code below).
+#elif WG == 32 && RADIX == 8 && VARIANT >= 3
+
+  T2 trigs2[N_TWIDDLES], trigs3[N_TWIDDLES];
+
+  read_twiddle_trigs(trig, trigs2, 0, 4, lowMe % 4);
+  if (FUSE_WEIGHT_BUTTERFLY && DOING_WIDTH && callnum == 2) fft8_4_skip1(u); else fft8_4(u);
+  shufl(lds, u, 1, 4, numWG, lowMe);
+
+  read_twiddle_trigs(trig, trigs3, 4, 32, lowMe);
+  fft8_twiddle(u, trigs2);
+  shufl(lds, u, 4, numWG, lowMe);
+
+  fft8_twiddle(u, trigs3);
+
+// Variant 3 to 5 code for SIZE=512 and SIZE=4K, RADIX=8
+#elif (WG == 64 || WG == 512) && RADIX == 8 && VARIANT >= 3
+
+  T2 trigs2[N_TWIDDLES], trigs3[N_TWIDDLES];
+
+  read_twiddle_trigs(trig, trigs2, 0, 8, lowMe % 8);
+  if (FUSE_WEIGHT_BUTTERFLY && DOING_WIDTH && callnum == 2) fft8_skip1(u); else fft8(u);
+  shufl(lds, u, 1, numWG, lowMe);
+
+  read_twiddle_trigs(trig, trigs3, 8, 64, lowMe % 64);
+  fft8_twiddle(u, trigs2);
+  shufl(lds, u, 8, numWG, lowMe);
+
+#if WG == 512
+  T2 trigs4[N_TWIDDLES];
+  read_twiddle_trigs(trig, trigs4, 8 + 64, 512, lowMe);
+#endif
+  fft8_twiddle(u, trigs3);
+#if WG == 512
+  shufl(lds, u, 64, numWG, lowMe);
+  fft8_twiddle(u, trigs4);
+#endif
+
+// Variant 3 to 5 code for SIZE=1024, RADIX=8.  Performed as 8 * 8 * 2 * 8 (see the variant 1 code below).  The upper half of the workgroup has the
+// radix-2's b's.
+#elif WG == 128 && RADIX == 8 && VARIANT >= 3
+
+  T2 trigs2[N_TWIDDLES], trigs3[N_TWIDDLES];
+  Trig fft2_sines = trig + TWIDDLE_TRIGS + 4*(8 + 128);              // 2 lines of 8 pairs, after the trig values of the two radix-8 steps
+  TrigSingle fft2_cosines = (TrigSingle) (fft2_sines + 2*8);         // 128 cosines
+
+  read_twiddle_trigs(trig, trigs2, 0, 8, lowMe % 8);
+  if (FUSE_WEIGHT_BUTTERFLY && DOING_WIDTH && callnum == 2) fft8_skip1(u); else fft8(u);
+  shufl(lds, u, 1, numWG, lowMe);
+
+  T cosine = TFLOAD(&fft2_cosines[lowMe]);
+  read_twiddle_trigs(trig, trigs3, 8, 128, lowMe);
+  fft8_twiddle(u, trigs2);
+  if (!lowHalf(lowMe, WG / 2)) fft2_twiddle_sines(u, fft2_sines, 64, lowMe % 8);
+  shufl_and_fft2(lds, u, 8, numWG, lowMe, cosine);
+
+  fft8_twiddle(u, trigs3);
+
+// Variant 3 to 5 code for SIZE=2048, RADIX=8.  Performed as 8 * 2 * 8 * 2 * 8 (see the variant 1 code below).
+#elif WG == 256 && RADIX == 8 && VARIANT >= 3
+
+  T2 trigs2[N_TWIDDLES], trigs3[N_TWIDDLES];
+  Trig fft2_sines = trig + TWIDDLE_TRIGS + 4*(16 + 256);             // 2 lines of 16 pairs for the second radix-2
+  TrigSingle fft2a_cosines = (TrigSingle) (fft2_sines + 2*16);       // 16 cosines for the first radix-2
+  TrigSingle fft2b_cosines = fft2a_cosines + 16;                     // 256 cosines for the second
+
+  // After the first shufl_and_fft2, lane lowMe has outputs k = lowMe % 8 + 8 * (upper half of the workgroup) of the 16-point FFTs
+  u32 k = lowMe % 8 + lowMe / (WG / 2) * 8;
+
+  T cosine_a = TFLOAD(&fft2a_cosines[k]);
+  read_twiddle_trigs(trig, trigs2, 0, 16, k);
+  if (FUSE_WEIGHT_BUTTERFLY && DOING_WIDTH && callnum == 2) fft8_skip1(u); else fft8(u);
+
+  // The upper half of the workgroup has the b's.  Same as fft2_twiddle_sines, but u[i] * w16^i is the same for all lanes.
+  if (!lowHalf(lowMe, WG / 2)) {
+    u[4] = mul_t4(u[4]);                                             // tan(0) = 0
+    u[1] = partial_cmul(u[1],         0.41421356237309504880);       // tan(pi/8)
+    u[5] = partial_cmul(mul_t4(u[5]), 0.41421356237309504880);
+    u[2] = mul_t8_delayed(u[2]);                                     // tan(pi/4) = 1
+    u[6] = mul_t8_delayed(mul_t4(u[6]));
+    u[3] = partial_cmul(u[3],         2.41421356237309504880);       // tan(3*pi/8)
+    u[7] = partial_cmul(mul_t4(u[7]), 2.41421356237309504880);
+  }
+  shufl_and_fft2(lds, u, 1, numWG, lowMe, cosine_a);
+
+  T cosine_b = TFLOAD(&fft2b_cosines[lowMe]);
+  read_twiddle_trigs(trig, trigs3, 16, 256, lowMe);
+  fft8_twiddle(u, trigs2);
+
+  // The lanes with bit 6 set have the b's (see shufl_and_fft2's f == 16 writes)
+  if (!lowHalf(lowMe % (WG / 2), WG / 4)) fft2_twiddle_sines(u, fft2_sines, 128, k);
+  shufl_and_fft2(lds, u, 16, numWG, lowMe, cosine_b);
+
+  fft8_twiddle(u, trigs3);
+
+#elif VARIANT >= 3
+#error VARIANT == 3 not supported for this FFT size and radix
 
 // Variant 2 code for SIZE=1024, RADIX=4
 #elif WG == 256 && RADIX == 4 && VARIANT == 2
@@ -1068,14 +1326,11 @@ void OVERLOAD fft_common(local T2 *lds, T2 *u, Trig trig, T2 w, u32 numWG, u32 l
 // Code for SIZE=256, RADIX=8
 #elif WG == 32 && RADIX == 8
 
-#if FUSE_WEIGHT_BUTTERFLY && DOING_WIDTH
-#error FUSE_WEIGHT_BUTTERFLY not implemented for SIZE=256, RADIX=8
-#endif
 #if VARIANT == 0
 #error Variant 0 not implemented for SIZE=256, RADIX=8
 #endif
 
-  fft8_4(u);
+  if (FUSE_WEIGHT_BUTTERFLY && DOING_WIDTH && callnum == 2) fft8_4_skip1(u); else fft8_4(u);
   tabMul8_4a(trig, u, 1, lowMe);
   shufl(lds, u, 1, 4, numWG, lowMe);
 
@@ -1328,26 +1583,7 @@ void OVERLOAD tabMul(TrigFP32 trig, F2 *u, u32 f, u32 me) {
   if (HOIST == 2) OPAQUE(me);       // Twiddle loads not issued before the butterflies preceding this call (see HOIST_W/H)
   u32 p = me & ~(f - 1);
 
-// This code uses chained complex multiplies which could be faster on GPUs with great mul throughput or poor memory bandwidth or caching.
-
-  if (TABMUL_CHAIN32) {
-    chainMul(u, TFLOAD(&trig[p]));
-    return;
-  }
-
-// Use memory accesses (probably cached) to reduce complex muls.  Beneficial when memory bandwidth is not the bottleneck.
-
-  if (!TABMUL_CHAIN32) {
-    if (RADIX >= 8) {
-      u[1] = cmulFancy(u[1], TFLOAD(&trig[p]));
-    } else {
-      u[1] = cmul(u[1], TFLOAD(&trig[p]));
-    }
-    for (u32 i = 2; i < RADIX; ++i) {
-      u[i] = cmul(u[i], TFLOAD(&trig[(i-1)*WG + p]));
-    }
-    return;
-  }
+  chainMul(u, TFLOAD(&trig[p]));                    // Chained multiplies.  Variants 4 and 5 are more accurate
 }
 
 // Twiddles for the middle radix-16 step of SIZE=2K, RADIX=8 (performed as 8 * 16 * 16, see fft_common).  Lane me = h * WG/2 + 8q + k
@@ -1370,77 +1606,50 @@ void OVERLOAD tabMul8_4a(TrigFP32 trig, F2 *u, u32 f, u32 me) {
   if (f == 1) {                      // fft8_4 is performed first
     u32 p = me;
 
-// This code uses chained complex multiplies which could be faster on GPUs with great SP throughput or poor memory bandwidth or caching.
-// This ought to be the least accurate version of Tabmul.  In practice, this is just as accurate as reading precomputed values from memory.
-// Perform two length=4 chain muls.
+// Perform two length=4 chain muls.  Variants 4 and 5 are more accurate
 
-    if (TABMUL_CHAIN32) {
-      F2 w  = TFLOAD(&trig[p]);
-      F2 w2 = TFLOAD(&trig[WG + p]);
-      u[2] = cmul(u[2], w);
-      u[3] = cmul(u[3], w2);
-      F2 base  = csqTrig(w);
-      F2 base2 = csqTrig(w2);
-      u[4] = cmul(u[4], base);
-      u[5] = cmul(u[5], base2);
-      base  = ccubeTrig(base, w);
-      base2 = ccubeTrig(base2, w2);
-      u[6] = cmul(u[6], base);
-      u[7] = cmul(u[7], base2);
-    }
-
-// Theoretically, maximum accuracy.  Use memory accesses (probably cached) to reduce complex muls.  Beneficial when memory bandwidth is not the bottleneck.
-
-    if (!TABMUL_CHAIN32) {
-      for (u32 i = 2; i < RADIX; ++i) {
-        u[i] = cmul(u[i], TFLOAD(&trig[(i-2)*WG + p]));
-      }
-    }
+    F2 w  = TFLOAD(&trig[p]);
+    F2 w2 = TFLOAD(&trig[WG + p]);
+    u[2] = cmul(u[2], w);
+    u[3] = cmul(u[3], w2);
+    F2 base  = csqTrig(w);
+    F2 base2 = csqTrig(w2);
+    u[4] = cmul(u[4], base);
+    u[5] = cmul(u[5], base2);
+    base  = ccubeTrig(base, w);
+    base2 = ccubeTrig(base2, w2);
+    u[6] = cmul(u[6], base);
+    u[7] = cmul(u[7], base2);
   }
 
   else {                      // fft8_4 is performed after an initial fft8
 
-// This code uses chained complex multiplies which could be faster on GPUs with great SP throughput or poor memory bandwidth or caching.
-// This ought to be the least accurate version of Tabmul.  In practice, this is just as accurate as reading precomputed values from memory.
-// Perform two length=4 chain muls.
+// Perform two length=4 chain muls.  Variants 4 and 5 are more accurate
 
     u32 p = me / 8;                 // Generate index into condensed trig table that does not have duplicated trig values
     trig += 7 * WG;                 // Skip over the trig values used in the first tabmul
-    if (TABMUL_CHAIN32) {
-      F2 w  = TFLOAD(&trig[p]);
-      F2 w2 = TFLOAD(&trig[WG/8 + p]);
-      u[2] = cmul(u[2], w);
-      u[3] = cmul(u[3], w2);
-      F2 base  = csqTrig(w);
-      F2 base2 = csqTrig(w2);
-      u[4] = cmul(u[4], base);
-      u[5] = cmul(u[5], base2);
-      base  = ccubeTrig(base, w);
-      base2 = ccubeTrig(base2, w2);
-      u[6] = cmul(u[6], base);
-      u[7] = cmul(u[7], base2);
-    }
-
-// Theoretically, maximum accuracy.  Use memory accesses (probably cached) to reduce complex muls.  Beneficial when memory bandwidth is not the bottleneck.
-
-    if (!TABMUL_CHAIN32) {
-      for (u32 i = 2; i < RADIX; ++i) {
-        u[i] = cmul(u[i], TFLOAD(&trig[(i-2)*WG/8 + p]));
-      }
-    }
+    F2 w  = TFLOAD(&trig[p]);
+    F2 w2 = TFLOAD(&trig[WG/8 + p]);
+    u[2] = cmul(u[2], w);
+    u[3] = cmul(u[3], w2);
+    F2 base  = csqTrig(w);
+    F2 base2 = csqTrig(w2);
+    u[4] = cmul(u[4], base);
+    u[5] = cmul(u[5], base2);
+    base  = ccubeTrig(base, w);
+    base2 = ccubeTrig(base2, w2);
+    u[6] = cmul(u[6], base);
+    u[7] = cmul(u[7], base2);
   }
 }
 
 // Later tabmuls after starting with an fft4 when RADIX=8.  See the SIZE=256 code for example memory and trig layout.
 void OVERLOAD tabMul8_4b(TrigFP32 trig, F2 *u, u32 f, u32 me) {
 
-// This code uses chained complex multiplies which could be faster on GPUs with great SP throughput or poor memory bandwidth or caching.
-// This ought to be the least accurate version of Tabmul.  In practice, this is just as accurate as reading precomputed values from memory.
 // Apparently, chained Fancy muls at n=8 lengths are very accurate.
 
-  if (TABMUL_CHAIN32) {
-    u32 p = me & ~(f - 1);
-    F2 w = TFLOAD(&trig[p]);
+  u32 p = me & ~(f - 1);
+  F2 w = TFLOAD(&trig[p]);
 
 //    u[1] = cmulFancy(u[1], w);                                // GW: - this should use Fancy, but tabmul8_4a does not and it could for half of the data
 //    T2 w2 = csqTrigFancy(w);
@@ -1454,392 +1663,218 @@ void OVERLOAD tabMul8_4b(TrigFP32 trig, F2 *u, u32 f, u32 me) {
 //      base = cmulFancy(base, w);
 //    }
 
-    u[1] = cmul(u[1], w);                               // GW: - this should use Fancy, but tabmul8_4a does not and it could for half of the data
-    F2 w2 = csqTrig(w);
-    u[2] = cmul(u[2], w2);
-    F2 w3 = ccubeTrig(w2, w);
-    u[3] = cmul(u[3], w3);
-    F2 base = cmul(w3, w);
-    for (int i = 4; i < 8; ++i) {
-      u[i] = cmul(u[i], base);
-      base = cmul(base, w);
-    }
-  }
-
-// Theoretically, maximum accuracy.  Use memory accesses (probably cached) to reduce complex muls.  Beneficial when memory bandwidth is not the bottleneck.
-
-  if (!TABMUL_CHAIN32) {
-    u32 p = (me/4) & ~(f/4 - 1);     // Generate index into condensed trig table that does not have duplicated trig values
-    trig += 6 * WG;                  // Skip over the trig values used in tabmul8_4a
-
-//GW:  Can any of these be Fancy? Yes, u[1] and u[2]
-    for (u32 i = 1; i < RADIX; ++i) {
-      u[i] = cmul(u[i], TFLOAD(&trig[(i-1)*(WG/4) + p]));
-    }
+  u[1] = cmul(u[1], w);                               // GW: - this should use Fancy, but tabmul8_4a does not and it could for half of the data
+  F2 w2 = csqTrig(w);
+  u[2] = cmul(u[2], w2);
+  F2 w3 = ccubeTrig(w2, w);
+  u[3] = cmul(u[3], w3);
+  F2 base = cmul(w3, w);
+  for (int i = 4; i < 8; ++i) {
+    u[i] = cmul(u[i], base);
+    base = cmul(base, w);
   }
 }
 
 //************************************************************************************
-// New fft WIDTH and HEIGHT macros to support radix-4 FFTs with more FMA instructions
+// FP32 variants 4 and 5:  one twiddle for each different radix-2 butterfly
 //************************************************************************************
 
-// Some OpenCL compilers are having trouble with fma on floats.  Specifically, line "X2_via_FMA(u[3], preloads[7], u[7]);  u[7] = mul_3t8_delayed(u[7]);".
-// Since we're not enabling FP32 variant 2 by default, don't include these "more FMA" routines.
+// These are FP64's variant 5 (see "Variants 3, 4 and 5" there), called variant 4 for a radix-4 step as it reads just 2 trig values.  FP32 has no variants with
+// fewer loads:  they are the more accurate choice next to variant 1, for a higher max exponent.  FFTConfig makes any other digit a 1.
 
-#if ENABLE_FP32_VARIANT_2
+#if VARIANT >= 4
 
-// Copy of macro from fft4 and fft8 with FMAs added
-#define X2_via_FMA(a, c, b) { F2 t = a; a = fma(c, b, t); b = fma(-c, b, t); }
-
-// Preload trig values for the first partial tabMul.  We load the sine/cosine values early so that F64 ops can hide the read latency.
-void preload_tabMul4_trig(TrigFP32 trig, F *preloads, u32 f, u32 numWG, u32 me) {
-  TrigSingleFP32 trig1 = (TrigSingleFP32) trig;
-
-  // Read 3 lines of sine/cosine values for the first fft4.  Read two of the lines as a pair as AMD likes T2 global memory reads
-  TrigFP32 trig2 = (TrigFP32) trig1;
-  F2 sine_over_cosines = TFLOAD(&trig2[me]);
-  preloads[0] = sine_over_cosines.x;
-  preloads[1] = sine_over_cosines.y;
-  // Read 3rd line
-  preloads[2] = TFLOAD(&trig1[2*WG + me]);
+// Compute a + w * b and a - w * b, w is (cosine, sine/cosine)
+void X2_twiddle_internal(F2 *a, F2 *b, F2 w) {
+  F2 t = *a, c = partial_cmul(*b, w.y);
+  *a = U2(fma(w.x, c.x, t.x), fma(w.x, c.y, t.y));
+  *b = U2(fma(-w.x, c.x, t.x), fma(-w.x, c.y, t.y));
 }
+#define X2_twiddle(a, b, w) X2_twiddle_internal(&(a), &(b), w)
 
-// Do a partial tabMul.  Save the mul-by-cosine for later FMA instructions.
-void partial_tabMul4(local F2 *lds, TrigFP32 trig, F *preloads, F2 *u, u32 f, u32 numWG, u32 me) {
-  local F *lds1 = (local F *) lds;
-  TrigSingleFP32 trig1 = (TrigSingleFP32) trig;
-  trig1 += 4*WG;                // Skip past sine_over_cosine values
+// Multiply u[i] by w^i and do an fft8 or fft4.  The trig values are w^4, w^2, w, w * w8 or w^2, w.  72 or 24 FMAs.
+void fft_RADIX_twiddle(F2 *u, const F2 *trigs) {
+#if RADIX == 8
+  F2 w4 = trigs[0], w2 = trigs[1], w1 = trigs[2], w1w8 = trigs[3];
 
-  // Use LDS memory to distribute preloaded trig values.
-  if (f > 1) {
-    bar(WG);
-    lds1[me] = preloads[4];     // Preloaded sine/cosine values
-    lds1[WG+me] = preloads[5];  // Preloaded cosine values
-  }
+  X2_twiddle(u[0], u[4], w4);
+  X2_twiddle(u[1], u[5], w4);
+  X2_twiddle(u[2], u[6], w4);  u[6] = mul_t4(u[6]);
+  X2_twiddle(u[3], u[7], w4);  u[7] = mul_t4(u[7]);
 
-  // Apply sine/cosines
-  bar(WG);
-  for (u32 i = 1; i < 4; ++i) {
-    F sine_over_cosine;
-    if (f == 1) sine_over_cosine = preloads[i-1];
-    else sine_over_cosine = lds1[i*(WG/4) + (me/f)*(f/4)];
-    u[i] = partial_cmul(u[i], sine_over_cosine);
-  }
+  X2_twiddle(u[0], u[2], w2);
+  X2_twiddle(u[1], u[3], w2);  u[3] = mul_t4(u[3]);
+  X2_twiddle(u[4], u[6], w2);
+  X2_twiddle(u[5], u[7], w2);  u[7] = mul_t4(u[7]);
 
-  // Preload cosines for finishing first tabMul (done after using up preloaded sine/cosine values).  Hopefully, shufl will hide the latency.
-  if (f == 1) {
-    // Read pairs of lines to make AMD happy with T2 global memory loads
-    for (u32 i = 0; i < 4; i += 2) {
-      TrigFP32 trig2 = (TrigFP32) (trig1 + i*WG);
-      F2 cosines = TFLOAD(&trig2[me]);
-      preloads[i] = cosines.x;
-      preloads[i+1] = cosines.y;
-    }
-  }
-  else {
-    // Load cosine1, cosine2, cosine3/cosine1
-    if (f < WG/4) preloads[0] = lds1[WG + ((me/f) & 3) * WG/4 + (0 * WG + me)/(4*f) * f/4];
-    preloads[2] = lds1[WG + ((me/f) & 3) * WG/4 + (2 * WG + me)/(4*f) * f/4];
-    preloads[3] = lds1[WG + ((me/f) & 3) * WG/4 + (3 * WG + me)/(4*f) * f/4];
-    preloads[1] = lds1[WG + ((me/f) & 3) * WG/4 + (1 * WG + me)/(4*f) * f/4];
-  }
-}
-
-// Finish off a partial tabMul while doing next fft4 making more use of FMA.
-void finish_tabMul4_fft4(TrigFP32 trig, F *preloads, F2 *u, u32 f, u32 numWG, u32 me, u32 save_one_more_mul) {
-  TrigSingleFP32 trig1 = (TrigSingleFP32) trig;
-
-  //
-  // Mimic a traditional fft4 but use FMA instructions to apply the cosine multiplies.
-  //
-
-  // Apply cosine0 to u[0]
-  if (f < WG/4) u[0] = u[0] * preloads[0];
-
-  // Apply cosine2, cosine3/cosine1 to u[2] and u[3] using FMA
-  X2_via_FMA(u[0], preloads[2], u[2]);
-  X2_via_FMA(u[1], preloads[3], u[3]);  u[3] = mul_t4(u[3]);
-
-  // Preload one line of sine/cosines and one line of cosines for later tabMuls.  We'll later broadcast these values as needed using LDS.
-  if (f == 1) {
-    preloads[4] = TFLOAD(&trig1[3*WG + me]);             // Sine/cosines for later tabMuls
-    preloads[5] = TFLOAD(&trig1[4*WG + 4*WG + me]);      // Cosines for later tabMuls
-  }
-
-  // Do the last level of fft4 applying cosine1
-  X2_via_FMA(u[0], preloads[1], u[1]);
-  X2_via_FMA(u[2], preloads[1], u[3]);
-
-  // revbin [0, 2, 1, 3] undo
-  SWAP(u[1], u[2]);
-}
-
-//************************************************************************************
-// New fft WIDTH and HEIGHT macros to support radix-8 FFTs with more FMA instructions
-//************************************************************************************
-
-// Preload trig values for the first partial tabMul.  We load the sine/cosine values early so that F64 ops can hide the read latency.
-void preload_tabMul8_trig(TrigFP32 trig, F *preloads, u32 f, u32 numWG, u32 me) {
-  TrigSingleFP32 trig1 = (TrigSingleFP32) trig;
-
-  // Read 7 lines of sine/cosine values for the first fft8.  Read six of the lines as pairs as AMD likes T2 global memory reads
-  for (u32 i = 1; i < 7; i += 2) {
-    TrigFP32 trig2 = (TrigFP32) (trig1 + (i-1)*WG);
-    F2 sine_over_cosines = TFLOAD(&trig2[me]);
-    preloads[i-1] = sine_over_cosines.x;
-    preloads[i] = sine_over_cosines.y;
-  }
-  // Read 7th line
-  preloads[6] = TFLOAD(&trig1[6*WG + me]);
-}
-
-// Do a partial tabMul.  Save the mul-by-cosine for later FMA instructions.
-void partial_tabMul8(local F2 *lds, TrigFP32 trig, F *preloads, F2 *u, u32 f, u32 numWG, u32 me) {
-  local F *lds1 = (local F *) lds;
-  TrigSingleFP32 trig1 = (TrigSingleFP32) trig;
-  trig1 += 8*WG;                // Skip past sine_over_cosine values
-
-  // Use LDS memory to distribute preloaded trig values.
-  if (f > 1) {
-    bar(WG);
-    lds1[me] = preloads[8];     // Preloaded sine/cosine values
-    lds1[WG+me] = preloads[9];  // Preloaded cosine values
-  }
-
-  // Apply sine/cosines
-  bar(WG);
-  for (u32 i = 1; i < 8; ++i) {
-    F sine_over_cosine;
-    if (f == 1) sine_over_cosine = preloads[i-1];
-    else sine_over_cosine = lds1[i*(WG/8) + (me/f)*(f/8)];
-    u[i] = partial_cmul(u[i], sine_over_cosine);
-  }
-
-  // Preload cosines for finishing first tabMul (done after using up preloaded sine/cosine values).  Hopefully, shufl will hide the latency.
-  if (f == 1) {
-    // Read pairs of lines to make AMD happy with T2 global memory loads
-    for (u32 i = 0; i < 8; i += 2) {
-      TrigFP32 trig2 = (TrigFP32) (trig1 + i*WG);
-      F2 cosines = TFLOAD(&trig2[me]);
-      preloads[i] = cosines.x;
-      preloads[i+1] = cosines.y;
-    }
-  }
-  else {
-    // Load cosine4, cosine5/cosine1, cosine6/cosine2, cosine7/cosine3, cosine2, cosine3/cosine1, cosine1
-    // Load them in the order they will be used, though it probably won't matter.
-    if (f < WG/8) preloads[0] = lds1[WG + ((me/f) & 7) * WG/8 + (0 * WG + me)/(8*f) * f/8];
-    preloads[1] = lds1[WG + ((me/f) & 7) * WG/8 + (1 * WG + me)/(8*f) * f/8];
-    preloads[4] = lds1[WG + ((me/f) & 7) * WG/8 + (4 * WG + me)/(8*f) * f/8];
-    preloads[5] = lds1[WG + ((me/f) & 7) * WG/8 + (5 * WG + me)/(8*f) * f/8];
-    preloads[6] = lds1[WG + ((me/f) & 7) * WG/8 + (6 * WG + me)/(8*f) * f/8];
-    preloads[7] = lds1[WG + ((me/f) & 7) * WG/8 + (7 * WG + me)/(8*f) * f/8];
-    preloads[2] = lds1[WG + ((me/f) & 7) * WG/8 + (2 * WG + me)/(8*f) * f/8];
-    preloads[3] = lds1[WG + ((me/f) & 7) * WG/8 + (3 * WG + me)/(8*f) * f/8];
-  }
-}
-
-// Finish off a partial tabMul while doing next fft8 making more use of FMA.
-void finish_tabMul8_fft8(TrigFP32 trig, F *preloads, F2 *u, u32 f, u32 numWG, u32 me, u32 save_one_more_mul) {
-  TrigSingleFP32 trig1 = (TrigSingleFP32) trig;
-
-  //
-  // Mimic a traditional fft8 but use FMA instructions to apply the cosine multiplies.
-  //
-
-  // Apply cosine0 to u[0]
-  if (f < WG/8) u[0] = u[0] * preloads[0];
-
-  if (save_one_more_mul) {   // This should always be the best option.  ROCm optimizer is doing something weird in fft_WIDTH case.
-
-    // Apply cosine4, cosine5/cosine1, cosine6/cosine2, cosine7/cosine3 to u[4] through u[7] using FMA
-    X2_via_FMA(u[0], preloads[4], u[4]);
-    X2_via_FMA(u[1], preloads[5], u[5]);  u[5] = mul_t8_delayed(u[5]);
-    X2_via_FMA(u[2], preloads[6], u[6]);  u[6] = mul_t4(u[6]);
-    X2_via_FMA(u[3], preloads[7], u[7]);  u[7] = mul_3t8_delayed(u[7]);
-
-    // Preload one line of sine/cosines and one line of cosines for second tabMul.  We'll later broadcast these values as needed using LDS.
-    if (f == 1) {
-      preloads[8] = TFLOAD(&trig1[7*WG + me]);             // Sine/cosines for second tabMul
-      preloads[9] = TFLOAD(&trig1[8*WG + 8*WG + me]);      // Cosines for second tabMul
-    }
-
-    // Do the fft4Core and fft4CoreSpecial applying cosine2, cosine3/cosine1
-    X2_via_FMA(u[0], preloads[2], u[2]);
-    X2_via_FMA(u[4], preloads[2], u[6]);
-    X2_via_FMA(u[1], preloads[3], u[3]);  u[3] = mul_t4(u[3]);
-    X2_via_FMA(u[5], preloads[3], u[7]);  u[7] = mul_t4(u[7]);
-
-    // Do last level of fft8 applying cosine1
-//TODO: Save this MUL by SQRT(1/2) by pre-computing cosine1*SQRTHALF
-    F cosine1_SQRT1_2 = preloads[1] * (float) M_SQRT1_2;
-    X2_via_FMA(u[0], preloads[1], u[1]);
-    X2_via_FMA(u[2], preloads[1], u[3]);
-    X2_via_FMA(u[4], cosine1_SQRT1_2, u[5]);
-    X2_via_FMA(u[6], cosine1_SQRT1_2, u[7]);
-
-  } else {
-
-    // Apply cosine to u[1]
-    u[1] = u[1] * preloads[1];
-
-    // Apply cosine4, cosine5, cosine6/cosine2, cosine7/cosine3 to u[4] through u[7] using FMA
-    X2_via_FMA(u[0], preloads[4], u[4]);
-    X2_via_FMA(u[1], preloads[5], u[5]);  u[5] = mul_t8_delayed(u[5]);
-    X2_via_FMA(u[2], preloads[6], u[6]);  u[6] = mul_t4(u[6]);
-    X2_via_FMA(u[3], preloads[7], u[7]);  u[7] = mul_3t8_delayed(u[7]);
-
-    // Preload one line of sine/cosines and one line of cosines for second tabMul.  We'll later broadcast these values as needed using LDS.
-    if (f == 1) {
-      preloads[8] = TFLOAD(&trig1[7*WG + me]);             // Sine/cosines for second tabMul
-      preloads[9] = TFLOAD(&trig1[8*WG + 8*WG + me]);      // Cosines for second tabMul
-    }
-
-    // Do the fft4Core and fft4CoreSpecial applying cosine2, cosine3
-    X2_via_FMA(u[0], preloads[2], u[2]);
-    X2_via_FMA(u[4], preloads[2], u[6]);
-    X2_via_FMA(u[1], preloads[3], u[3]);  u[3] = mul_t4(u[3]);
-    X2_via_FMA(u[5], preloads[3], u[7]);  u[7] = mul_t4(u[7]);
-
-    // Do last level of fft8
-    X2(u[0], u[1]);
-    X2(u[2], u[3]);
-    X2ad(u[4], u[5], M_SQRT1_2);
-    X2ad(u[6], u[7], M_SQRT1_2);
-  }
+  X2_twiddle(u[0], u[1], w1);
+  X2_twiddle(u[2], u[3], w1);
+  X2_twiddle(u[4], u[5], w1w8);
+  X2_twiddle(u[6], u[7], w1w8);
 
   // revbin [0, 4, 2, 6, 1, 5, 3, 7] undo
   SWAP(u[1], u[4]);
   SWAP(u[3], u[6]);
+#else
+  F2 w2 = trigs[0], w1 = trigs[1];
+
+  X2_twiddle(u[0], u[2], w2);
+  X2_twiddle(u[1], u[3], w2);  u[3] = mul_t4(u[3]);
+
+  X2_twiddle(u[0], u[1], w1);
+  X2_twiddle(u[2], u[3], w1);
+
+  // revbin [0, 2, 1, 3] undo
+  SWAP(u[1], u[2]);
+#endif
+}
+
+// These trig values (see genSmallTrigFP32) follow variant 1's
+#define N_TWIDDLES       (RADIX / 2)
+#define TWIDDLE_TRIGS    (WG*RADIX)
+
+// Read the trig values of a step that follows an FFT of length p, k is lowMe % p.  prior is the sum of the p's of the earlier steps.
+void read_twiddle_trigs(TrigFP32 trig, F2 *trigs, u32 prior, u32 p, u32 k) {
+  trig += TWIDDLE_TRIGS + N_TWIDDLES * prior;
+  for (u32 i = 0; i < N_TWIDDLES; ++i) { trigs[i] = TFLOAD(&trig[i * p + k]); }
+}
+
+// The first half of 1K's and 2K's radix-2 steps, see FP64's fft2_twiddle_sines
+void fft2_twiddle_sines(F2 *u, TrigFP32 trig, u32 p, u32 col) {
+  for (u32 i = 0; i < 2; ++i) {
+    F2 sine_over_cosines = TFLOAD(&trig[i * (p / 8) + col]);
+    u[2*i]     = partial_cmul(u[2*i],             sine_over_cosines.x);
+    u[2*i + 1] = partial_cmul(u[2*i + 1],         sine_over_cosines.y);
+    u[2*i + 4] = partial_cmul(mul_t4(u[2*i + 4]), sine_over_cosines.x);
+    u[2*i + 5] = partial_cmul(mul_t4(u[2*i + 5]), sine_over_cosines.y);
+  }
 }
 
 #endif
 
-// Variant 2 code uses more FMA instructions than the original fft version.
-// The tabMul after fft8 only does a partial complex multiply, saving a mul-by-cosine for the next fft8 using FMA instructions.
-// To maximize FMA opportunities we precompute trig values as cosine and sine/cosine rather than cosine and sine.
-// The downside is sine/cosine cannot be computed with chained multiplies.
-
 void OVERLOAD fft_common(local F2 *lds, F2 *u, TrigFP32 trig, u32 numWG, u32 lowMe, int callnum) {
 
-  // This line mimics shufl -- partition lds
-  local F2* partitioned_lds = LDSptr(lds, numWG);
+// Variant 4 and 5 code for SIZE=256, RADIX=4
+#if WG == 64 && RADIX == 4 && VARIANT >= 4
 
-// Variant 2 code for SIZE=256, RADIX=4
-#if ENABLE_FP32_VARIANT_2 && WG == 64 && RADIX == 4 && VARIANT == 2
+  F2 trigs2[N_TWIDDLES], trigs3[N_TWIDDLES], trigs4[N_TWIDDLES];
 
-  F preloads[6];              // Place to store preloaded trig values.  We want F64 ops to hide load latencies without creating register pressure.
-  trig += WG*4 + 2*WG*4;      // Skip past old FFT_width trig values.  Also skip past !save_one_more_mul trig values.
-
-  // Preload trig values to hide global memory latencies.  As the preloads are used, the next set of trig values are preloaded.
-  preload_tabMul4_trig(trig, preloads, 1, numWG, lowMe);
-
-  // Do first fft4, partial tabMul, and shufl.
+  read_twiddle_trigs(trig, trigs2, 0, 4, lowMe % 4);
   if (FUSE_WEIGHT_BUTTERFLY && DOING_WIDTH && callnum == 2) fft4_skip1(u); else fft4(u);
-  partial_tabMul4(partitioned_lds, trig, preloads, u, 1, numWG, lowMe);
   shufl(lds, u, 1, numWG, lowMe);
 
-  // Finish the first tabMul and perform second fft4.  Do second partial tabMul and shufl.
-  finish_tabMul4_fft4(trig, preloads, u, 1, numWG, lowMe, 1);
-  partial_tabMul4(partitioned_lds, trig, preloads, u, 4, numWG, lowMe);
+  read_twiddle_trigs(trig, trigs3, 4, 16, lowMe % 16);
+  fft_RADIX_twiddle(u, trigs2);
   shufl(lds, u, 4, numWG, lowMe);
 
-  // Finish the second tabMul and perform third fft4.  Do third partial tabMul and shufl.
-  finish_tabMul4_fft4(trig, preloads, u, 4, numWG, lowMe, 1);
-  partial_tabMul4(partitioned_lds, trig, preloads, u, 16, numWG, lowMe);
+  read_twiddle_trigs(trig, trigs4, 4 + 16, 64, lowMe);
+  fft_RADIX_twiddle(u, trigs3);
   shufl(lds, u, 16, numWG, lowMe);
 
-  // Finish third tabMul and perform final fft4.
-  finish_tabMul4_fft4(trig, preloads, u, 16, numWG, lowMe, 1);
+  fft_RADIX_twiddle(u, trigs4);
 
-// Variant 2 code for SIZE=512, RADIX=8
-#elif ENABLE_FP32_VARIANT_2 && WG == 64 && RADIX == 8 && VARIANT == 2
+// Variant 4 and 5 code for SIZE=256, RADIX=8.  Performed as 4 * 8 * 8 (see the variant 1 code below).
+#elif WG == 32 && RADIX == 8 && VARIANT >= 4
 
-  F preloads[10];                        // Place to store preloaded trig values.  We want F64 ops to hide load latencies without creating register pressure.
-  trig += WG*8 + SAVE_ONE_MUL*2*WG*8;    // Skip past old FFT_width trig values.  Also skip past !save_one_more_mul trig values.
+  F2 trigs2[N_TWIDDLES], trigs3[N_TWIDDLES];
 
-  // Preload trig values to hide global memory latencies.  As the preloads are used, the next set of trig values are preloaded.
-  preload_tabMul8_trig(trig, preloads, 1, numWG, lowMe);
+  read_twiddle_trigs(trig, trigs2, 0, 4, lowMe % 4);
+  if (FUSE_WEIGHT_BUTTERFLY && DOING_WIDTH && callnum == 2) fft8_4_skip1(u); else fft8_4(u);
+  shufl(lds, u, 1, 4, numWG, lowMe);
 
-  // Do first fft8, partial tabMul, and shufl.
-  if (FUSE_WEIGHT_BUTTERFLY && DOING_WIDTH && callnum == 2) fft8_skip1(u); else fft8(u);
-  partial_tabMul8(partitioned_lds, trig, preloads, u, 1, numWG, lowMe);
-  shufl(lds, u, 1, numWG, lowMe);
-
-  // Finish the first tabMul and perform second fft8.  Do second partial tabMul and shufl.
-  finish_tabMul8_fft8(trig, preloads, u, 1, numWG, lowMe, SAVE_ONE_MUL);
-  partial_tabMul8(partitioned_lds, trig, preloads, u, 8, numWG, lowMe);
-  shufl(lds, u, 8, numWG, lowMe);
-
-  // Finish second tabMul and perform final fft8.
-  finish_tabMul8_fft8(trig, preloads, u, 8, numWG, lowMe, SAVE_ONE_MUL);
-
-// Variant 2 code for SIZE=1024, RADIX=4
-#elif ENABLE_FP32_VARIANT_2 && WG == 256 && RADIX == 4 && VARIANT == 2
-
-  F preloads[6];              // Place to store preloaded trig values.  We want F64 ops to hide load latencies without creating register pressure.
-  trig += WG*4 + 2*WG*4;      // Skip past old FFT_width trig values.  Also skip past !save_one_more_mul trig values.
-
-  // Preload trig values to hide global memory latencies.  As the preloads are used, the next set of trig values are preloaded.
-  preload_tabMul4_trig(trig, preloads, 1, numWG, lowMe);
-
-  // Do first fft4, partial tabMul, and shufl.
-  if (FUSE_WEIGHT_BUTTERFLY && DOING_WIDTH && callnum == 2) fft4_skip1(u); else fft4(u);
-  partial_tabMul4(partitioned_lds, trig, preloads, u, 1, numWG, lowMe);
-  shufl(lds, u, 1, numWG, lowMe);
-
-  // Finish the first tabMul and perform second fft4.  Do second partial tabMul and shufl.
-  finish_tabMul4_fft4(trig, preloads, u, 1, numWG, lowMe, 1);
-  partial_tabMul4(partitioned_lds, trig, preloads, u, 4, numWG, lowMe);
+  read_twiddle_trigs(trig, trigs3, 4, 32, lowMe);
+  fft_RADIX_twiddle(u, trigs2);
   shufl(lds, u, 4, numWG, lowMe);
 
-  // Finish the second tabMul and perform third fft4.  Do third partial tabMul and shufl.
-  finish_tabMul4_fft4(trig, preloads, u, 4, numWG, lowMe, 1);
-  partial_tabMul4(partitioned_lds, trig, preloads, u, 16, numWG, lowMe);
-  shufl(lds, u, 16, numWG, lowMe);
+  fft_RADIX_twiddle(u, trigs3);
 
-  // Finish the third tabMul and perform fourth fft4.  Do fourth partial tabMul and shufl.
-  finish_tabMul4_fft4(trig, preloads, u, 16, numWG, lowMe, 1);
-  partial_tabMul4(partitioned_lds, trig, preloads, u, 64, numWG, lowMe);
-  shufl(lds, u, 64, numWG, lowMe);
+// Variant 4 and 5 code for SIZE=512 and SIZE=4K, RADIX=8
+#elif (WG == 64 || WG == 512) && RADIX == 8 && VARIANT >= 4
 
-  // Finish fourth tabMul and perform final fft4.
-  finish_tabMul4_fft4(trig, preloads, u, 64, numWG, lowMe, 1);
+  F2 trigs2[N_TWIDDLES], trigs3[N_TWIDDLES];
 
-// Variant 2 code for SIZE=4K, RADIX=8
-#elif ENABLE_FP32_VARIANT_2 && WG == 512 && RADIX == 8 && VARIANT == 2
-
-  F preloads[10];             // Place to store preloaded trig values.  We want F64 ops to hide load latencies without creating register pressure.
-  trig += WG*8;               // Skip past old FFT_width trig values to the !save_one_more_mul trig values
-
-  // Preload trig values to hide global memory latencies.  As the preloads are used, the next set of trig values are preloaded.
-  preload_tabMul8_trig(trig, preloads, 1, numWG, lowMe);
-
-  // Do first fft8, partial tabMul, and shufl.
+  read_twiddle_trigs(trig, trigs2, 0, 8, lowMe % 8);
   if (FUSE_WEIGHT_BUTTERFLY && DOING_WIDTH && callnum == 2) fft8_skip1(u); else fft8(u);
-  partial_tabMul8(partitioned_lds, trig, preloads, u, 1, numWG, lowMe);
   shufl(lds, u, 1, numWG, lowMe);
 
-  // Finish the first tabMul and perform second fft8.  Do second partial tabMul and shufl.
-  finish_tabMul8_fft8(trig, preloads, u, 1, numWG, lowMe, 0);  // We'd rather set save_one_more_mul to 1
-  partial_tabMul8(partitioned_lds, trig, preloads, u, 8, numWG, lowMe);
+  read_twiddle_trigs(trig, trigs3, 8, 64, lowMe % 64);
+  fft_RADIX_twiddle(u, trigs2);
   shufl(lds, u, 8, numWG, lowMe);
 
-  // Finish the second tabMul and perform third fft8.  Do third partial tabMul and shufl.
-  finish_tabMul8_fft8(trig, preloads, u, 8, numWG, lowMe, 0);  // We'd rather set save_one_more_mul to 1
-  partial_tabMul8(partitioned_lds, trig, preloads, u, 64, numWG, lowMe);
+#if WG == 512
+  F2 trigs4[N_TWIDDLES];
+  read_twiddle_trigs(trig, trigs4, 8 + 64, 512, lowMe);
+#endif
+  fft_RADIX_twiddle(u, trigs3);
+#if WG == 512
   shufl(lds, u, 64, numWG, lowMe);
+  fft_RADIX_twiddle(u, trigs4);
+#endif
 
-  // Finish third tabMul and perform final fft8.
-  finish_tabMul8_fft8(trig, preloads, u, 64, numWG, lowMe, 0);  // We'd rather set save_one_more_mul to 1
+// Variant 4 and 5 code for SIZE=1024, RADIX=8.  Performed as 8 * 8 * 2 * 8 (see the variant 1 code below).  The upper half of the workgroup has the
+// radix-2's b's.
+#elif WG == 128 && RADIX == 8 && VARIANT >= 4
+
+  F2 trigs2[N_TWIDDLES], trigs3[N_TWIDDLES];
+  TrigFP32 fft2_sines = trig + TWIDDLE_TRIGS + 4*(8 + 128);              // 2 lines of 8 pairs, after the trig values of the two radix-8 steps
+  TrigSingleFP32 fft2_cosines = (TrigSingleFP32) (fft2_sines + 2*8);         // 128 cosines
+
+  read_twiddle_trigs(trig, trigs2, 0, 8, lowMe % 8);
+  if (FUSE_WEIGHT_BUTTERFLY && DOING_WIDTH && callnum == 2) fft8_skip1(u); else fft8(u);
+  shufl(lds, u, 1, numWG, lowMe);
+
+  F cosine = TFLOAD(&fft2_cosines[lowMe]);
+  read_twiddle_trigs(trig, trigs3, 8, 128, lowMe);
+  fft_RADIX_twiddle(u, trigs2);
+  if (!lowHalf(lowMe, WG / 2)) fft2_twiddle_sines(u, fft2_sines, 64, lowMe % 8);
+  shufl_and_fft2(lds, u, 8, numWG, lowMe, cosine);
+
+  fft_RADIX_twiddle(u, trigs3);
+
+// Variant 4 and 5 code for SIZE=2048, RADIX=8.  Performed as 8 * 2 * 8 * 2 * 8 (see the variant 1 code below).
+#elif WG == 256 && RADIX == 8 && VARIANT >= 4
+
+  F2 trigs2[N_TWIDDLES], trigs3[N_TWIDDLES];
+  TrigFP32 fft2_sines = trig + TWIDDLE_TRIGS + 4*(16 + 256);             // 2 lines of 16 pairs for the second radix-2
+  TrigSingleFP32 fft2a_cosines = (TrigSingleFP32) (fft2_sines + 2*16);       // 16 cosines for the first radix-2
+  TrigSingleFP32 fft2b_cosines = fft2a_cosines + 16;                     // 256 cosines for the second
+
+  // After the first shufl_and_fft2, lane lowMe has outputs k = lowMe % 8 + 8 * (upper half of the workgroup) of the 16-point FFTs
+  u32 k = lowMe % 8 + lowMe / (WG / 2) * 8;
+
+  F cosine_a = TFLOAD(&fft2a_cosines[k]);
+  read_twiddle_trigs(trig, trigs2, 0, 16, k);
+  if (FUSE_WEIGHT_BUTTERFLY && DOING_WIDTH && callnum == 2) fft8_skip1(u); else fft8(u);
+
+  // The upper half of the workgroup has the b's.  Same as fft2_twiddle_sines, but u[i] * w16^i is the same for all lanes.
+  if (!lowHalf(lowMe, WG / 2)) {
+    u[4] = mul_t4(u[4]);                                             // tan(0) = 0
+    u[1] = partial_cmul(u[1],         0.41421356237309504880f);       // tan(pi/8)
+    u[5] = partial_cmul(mul_t4(u[5]), 0.41421356237309504880f);
+    u[2] = mul_t8_delayed(u[2]);                                     // tan(pi/4) = 1
+    u[6] = mul_t8_delayed(mul_t4(u[6]));
+    u[3] = partial_cmul(u[3],         2.41421356237309504880f);       // tan(3*pi/8)
+    u[7] = partial_cmul(mul_t4(u[7]), 2.41421356237309504880f);
+  }
+  shufl_and_fft2(lds, u, 1, numWG, lowMe, cosine_a);
+
+  F cosine_b = TFLOAD(&fft2b_cosines[lowMe]);
+  read_twiddle_trigs(trig, trigs3, 16, 256, lowMe);
+  fft_RADIX_twiddle(u, trigs2);
+
+  // The lanes with bit 6 set have the b's (see shufl_and_fft2's f == 16 writes)
+  if (!lowHalf(lowMe % (WG / 2), WG / 4)) fft2_twiddle_sines(u, fft2_sines, 128, k);
+  shufl_and_fft2(lds, u, 16, numWG, lowMe, cosine_b);
+
+  fft_RADIX_twiddle(u, trigs3);
+
+#elif VARIANT >= 4
+#error VARIANT >= 4 not supported for this FFT size and radix
 
 // Code for SIZE=256, RADIX=8
 #elif WG == 32 && RADIX == 8
 
-#if FUSE_WEIGHT_BUTTERFLY && DOING_WIDTH
-#error FUSE_WEIGHT_BUTTERFLY not implemented for SIZE=256, RADIX=8
-#endif
-  fft8_4(u);
+  if (FUSE_WEIGHT_BUTTERFLY && DOING_WIDTH && callnum == 2) fft8_4_skip1(u); else fft8_4(u);
   tabMul8_4a(trig, u, 1, lowMe);
   shufl(lds, u, 1, 4, numWG, lowMe);
 

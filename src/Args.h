@@ -48,6 +48,7 @@ public:
   // The C++ code reads them, never the .cl code (which sees NW and NH).
   [[nodiscard]] static bool isRadixKey(const string& k) { return k == "256RADIX8_W" || k == "256RADIX8_H"; }
   [[nodiscard]] bool radix8At256(bool height) const;
+  void setBpwRadix8() const;          // Tells FFTConfig::maxBpw.  To be called when one of the two flags changes
   // A copy of these args with a tune.txt line's -use settings for one FFT applied on top of config.txt, but not over the command line.
   [[nodiscard]] Args withFftUses(const string& fftSpec, const vector<KeyVal>& uses, bool doLog = true) const;
   [[nodiscard]] u32 getProofPow(u64 exponent) const;

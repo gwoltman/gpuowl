@@ -222,7 +222,7 @@ Weights genWeights(FFTConfig fft, u64 E, u32 W, u32 H, u32 nW, bool nvidiaGpu, i
     for (u32 thread = 0; thread < groupWidth; ++thread) {
       auto iw = invWeight32(N, E, H, 0, thread, 0) ;
       auto w = weight32(N, E, H, 0, thread, 0) ;
-      // Weights are scaled by 2^-24 and 2^48 so that multiplicaton by 1/epsilon does not generate infinty results (width and height variant 2).
+      // Weights are scaled by 2^-24 and 2^48 so that multiplicaton by 1/epsilon does not generate infinty results (width and height variants 4 and 5).
       iw = iw * 281474976710656.0f;
       w = w * 0.000000059604644775390625f;
       weightsIF32.push_back(iw);
@@ -491,6 +491,7 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
                               "MIDDLE_CHAIN61",
                               "TABMUL_CHAIN61",         // 1: tabMul's GF61 twiddles chained (see base.cl)
                               "CMUL61",                 // How the GF61 twiddle tables are stored (see base.cl), to be tuned
+                              "TWIDDLE_FANCY",          // Experimental, 0: variants 3 and 4 read w as (cosine, sine), not (cosine - 1, sine) (see fftbase.cl)
                               "CS_FENCE",               // Device-scope fences in carryFused's hand-offs (see carryfused.cl).  Required for Intel Arc GPUs.
                               "CS_ATOMIC",              // Experimental: carryFused's carry shuttle accessed with atomics (see carryfused.cl)
                               "PRPPM1",                 // Developer: PRPPM1=0, no P-1 inside PRP tests (Task.cpp, prpPm1Bounds)
@@ -547,6 +548,9 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
 #endif
     } else if (!isValid) {
       log("Warning: unrecognized -use key '%s'\n", k.c_str());
+    }
+    if (k == "TABMUL_CHAIN32" && v != "1") {
+      log("Note: -use TABMUL_CHAIN32=%s no longer does anything.  FP32's variant 1 always chains, variants 4 and 5 are the more accurate ones\n", v.c_str());
     }
     if (k == "TABMUL_CHAIN61" && v != "0" && v != "1") {
       log("Warning: -use TABMUL_CHAIN61=%s:  only 0 and 1 now.  The Karatsuba terms (2) and the scaled tables are CMUL61WHERE and CMUL61\n", v.c_str());

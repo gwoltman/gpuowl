@@ -12,10 +12,13 @@
 #include <algorithm>
 
 // We pre-calculate the maximum BPW for a number of fft specs.  From these entries we can either look up or interpolate to get the
-// maximum BPW for all variants of an FFT spec.  The variants for which maximum bpw are precomputed are 000, 101, 202, 010, 111, 212.
+// maximum BPW for all variants of an FFT spec.  The variants for which maximum bpw are precomputed are 000, 101, 202, 010, 111, 212,
+// 303, 404, 505, 313, 414, 515.  Rows with just the first six repeat their 202 and 212 values for the others.
 enum {
-NUM_BPW_ENTRIES = 6
+NUM_BPW_ENTRIES = 12
 };
+// The entry for middle variant vM with variant v for both the width and the height
+constexpr unsigned bpwEntry(unsigned vM, unsigned v) { return v < 3 ? vM * 3 + v : 6 + vM * 3 + v - 3; }
 
 class Args;
 
@@ -53,6 +56,22 @@ public:
   [[nodiscard]] bool hasVariant0W(bool radix8At256) const { return width <= 1024 && !(width == 256 && radix8At256); }
   [[nodiscard]] bool hasVariant0H(bool radix8At256) const { return height <= 1024 && !(height == 256 && radix8At256); }
 
+  // Variant 2 runs variant 1's code at 2K, and at 256 with radix 8
+  [[nodiscard]] bool hasVariant2W(bool radix8At256) const { return width != 2048 && !(width == 256 && radix8At256); }
+  [[nodiscard]] bool hasVariant2H(bool radix8At256) const { return height != 2048 && !(height == 256 && radix8At256); }
+
+  // Variant 5 (4 trig values for each radix-8 step) is variant 4 (2 values) for a radix-4 step, which needs only 2
+  [[nodiscard]] bool hasVariant5W(bool radix8At256) const { return width != 256 || radix8At256; }
+  [[nodiscard]] bool hasVariant5H(bool radix8At256) const { return height != 256 || radix8At256; }
+
+  // The digit of FP32's accurate variant
+  [[nodiscard]] u32 accurateFP32W() const { return hasVariant5W(bpwRadix8W) ? 5 : 4; }
+  [[nodiscard]] u32 accurateFP32H() const { return hasVariant5H(bpwRadix8H) ? 5 : 4; }
+
+  // The -use 256RADIX8_W and 256RADIX8_H settings, for FFTConfig::maxBpw:  radix 8 is less accurate for some variants.  Args::parse and -tune
+  // set them.  A tune.txt line's own 256RADIX8 setting is not seen here.
+  static inline bool bpwRadix8W = false, bpwRadix8H = false;
+
   [[nodiscard]] float minBpw() const { return fft_type != FFT32 ? 3.0f : 1.0f; }
   [[nodiscard]] float maxBpw() const { return *std::ranges::max_element(bpw); }
   [[nodiscard]] u64 maxExp() const { return u64(maxBpw() * size()); }
@@ -88,10 +107,11 @@ public:
   }
 };
 
-static const u32 N_VARIANT_W = 3;
+static const u32 N_VARIANT_W = 6;
 static const u32 N_VARIANT_M = 2;
-static const u32 N_VARIANT_H = 3;
+static const u32 N_VARIANT_H = 6;
 static const u32 LAST_VARIANT = (N_VARIANT_W - 1) * 100 + (N_VARIANT_M - 1) * 10 + N_VARIANT_H - 1;
+static const u32 DEFAULT_VARIANT = 212;         // For an FFT spec without a variant
 inline u32 variant_WMH(u32 v_W, u32 v_M, u32 v_H) { return v_W * 100 + v_M * 10 + v_H; }
 inline u32 variant_W(u32 v) { return v / 100; }
 inline u32 variant_M(u32 v) { return v % 100 / 10; }
