@@ -172,7 +172,9 @@ double timeConfig(u64 exponent, GpuCommon shared, FFTConfig fft, const vector<Ke
 // The time per iteration of the kernels whose REGxxxx key starts with one of these, 0 if none ran
 double kernelUs(const KernelTimes& kernels, initializer_list<const char*> prefixes) {
   double us = 0;
-  for (const auto& [key, t] : kernels) { if (std::ranges::any_of(prefixes, [&](const char* p) { return key.starts_with(p); })) { us += t.usPerCall; } }
+  for (const auto& kernel : kernels) {        // No structured binding:  clang 14 cannot capture one in a lambda
+    if (std::ranges::any_of(prefixes, [&](const char* p) { return kernel.first.starts_with(p); })) { us += kernel.second.usPerCall; }
+  }
   return us;
 }
 
