@@ -15,6 +15,7 @@
 #include "Signal.h"
 
 #include <algorithm>
+#include <functional>
 #include <future>
 #include <latch>
 #include <limits>
@@ -59,6 +60,24 @@ RegLimits regLimits(cl_device_id id);
 // can run anything at all (e.g. an NVRTC that cannot compile for this GPU); checkGpuCanRun answers it once rather than letting -tune grind
 // through hundreds of candidates that all cost infinity.
 bool anyCandidateRan = false;
+
+// Whether every timing ends with the error check.  The fast tune only checks its final entries (Tune::checkedEntry):  most of the kernels
+// to compile are the check's.
+bool checkTimings = true;
+
+struct CheckTimings {
+  bool const old = checkTimings;
+  explicit CheckTimings(bool on) { checkTimings = on; }
+  ~CheckTimings() { checkTimings = old; }
+  CheckTimings(const CheckTimings&) = delete;
+  CheckTimings& operator=(const CheckTimings&) = delete;
+};
+
+// AMD:  a kernel's waves per SIMD plus one, if its registers are at most REG_NEAR too many for that, else 0.  On a Radeon VII asking for
+// one more wave than the compiler's default won 12 of 31 times with up to 3 VGPRs too many, 2 of 34 with 4 to 8 and never with more.
+// Always 0 on CUDA.
+constexpr int REG_NEAR = 4;
+int nearbyWaves(const KernelResources& res, const RegLimits& sm);
 
 // The timings timeConfig has run so far and the seconds they took (building the Gpu, which is mostly compiling its kernels, and timing
 // it), for the estimates of how long the rest of a tune will take
@@ -108,8 +127,11 @@ void checkGpuCanRun(u64 exponent, GpuCommon shared, FFTConfig fft, bool candidat
 // each candidate:  when every candidate fails before timePRP (e.g. an NVRTC that cannot compile for this GPU), nothing else would see it.
 // usedWmul, if given, receives the WMUL the candidate actually ran with (clDefines lowers one the FFT or device cannot use).
 // fftUses are the FFT's tune.txt settings (see Gpu::make).
+// kernels, if given, receives the FFT's main kernels with their time per call, by REGxxxx key.  The timing then runs as with -time (without
+// MULTI_Q and graphs), so its cost can't be compared with one without kernels.
+using KernelTimes = map<string, Gpu::RegTunable>;
 double timeConfig(u64 exponent, GpuCommon shared, FFTConfig fft, const vector<KeyVal>& config, int quick = 7, u32* usedWmul = nullptr,
-                  const vector<KeyVal>& fftUses = {}) {
+                  const vector<KeyVal>& fftUses = {}, KernelTimes* kernels = nullptr) {
   int const requestedExponent = shared.args->value("TUNE_EXP", 0);
   if (requestedExponent > 0) {
     if ((u64)requestedExponent > fft.maxExp()) return numeric_limits<double>::infinity();
@@ -118,6 +140,13 @@ double timeConfig(u64 exponent, GpuCommon shared, FFTConfig fft, const vector<Ke
     if (!logged) { log("TUNE_EXP: measuring at exponent %llu\n", (unsigned long long)exponent); logged = true; }
   }
   if (Signal::stopRequested()) { throw "stop requested"; }
+  struct ProfileScope {
+    bool& profile;
+    bool const old;
+    ProfileScope(bool& p, bool on) : profile{p}, old{p} { profile = profile || on; }
+    ~ProfileScope() { profile = old; }
+  } const profileScope{shared.args->profile, kernels != nullptr};
+  if (kernels) { kernels->clear(); }
   Timer const timer;
   try {
 #ifdef CUDA_BACKEND
@@ -125,7 +154,8 @@ double timeConfig(u64 exponent, GpuCommon shared, FFTConfig fft, const vector<Ke
 #endif
     auto gpu = Gpu::make(exponent, shared, fft, config, false, fftUses);
     if (usedWmul) { *usedWmul = gpu->effectiveWmul(); }
-    double const cost = gpu->timePRP(quick);
+    double const cost = gpu->timePRP(quick, checkTimings);
+    if (kernels && std::isfinite(cost)) { for (const Gpu::RegTunable& t : gpu->regTunables()) { kernels->insert_or_assign(t.key, t); } }
     anyCandidateRan = true;
     ++timingsRun;
     timingSecs += timer.at();
@@ -139,12 +169,48 @@ double timeConfig(u64 exponent, GpuCommon shared, FFTConfig fft, const vector<Ke
   return numeric_limits<double>::infinity();
 }
 
+// The time per iteration of the kernels whose REGxxxx key starts with one of these, 0 if none ran
+double kernelUs(const KernelTimes& kernels, initializer_list<const char*> prefixes) {
+  double us = 0;
+  for (const auto& [key, t] : kernels) { if (std::ranges::any_of(prefixes, [&](const char* p) { return key.starts_with(p); })) { us += t.usPerCall; } }
+  return us;
+}
+
+// An exponent that every variant of the shape handles with a 32-bit carry.  Variant 3 is the least accurate of the FP64 variants.
+u64 commonExp(const FFTShape& shape) {
+  u64 e = FFTConfig{shape, shape.width <= 1024 ? 0u : 100u, CARRY_32}.maxExp();
+  if (FFTConfig const v3{shape, 303, CARRY_32}; v3.FFT_FP64) { e = std::min(e, v3.maxExp()); }
+  return e;
+}
+
+// The exponent to time an FFT at:  the same for all the variants of its shape, as each exponent needs kernels of its own
+u64 timingExp(const Primes& primes, const FFTConfig& fft) { return primes.prevPrime(std::min(commonExp(fft.shape), fft.maxExp())); }
+
+// quick adjusted for an exponent:  the iterations of large exponents take longer
+u32 quickFor(u64 exponent, int quick) {
+  return std::clamp(exponent < 50000000 ? quick - 1 : exponent < 170000000 ? quick : exponent < 350000000 ? quick + 1 : quick + 2, 1, 10);
+}
+
+string listText(const vector<u32>& values) {
+  string s;
+  for (u32 const v : values) { s += (s.empty() ? "" : ", ") + to_string(v); }
+  return s;
+}
+
+// The fastest variant of widthTimes / heightTimes
+u32 fastestOf(const map<u32, double>& times) {
+  return std::ranges::min_element(times, {}, [](const auto& t) { return t.second; })->first;
+}
+
 // The estimates of how long a tune takes start from what one took on an RTX 5080 in an old PC (Skylake-X) and on a Radeon VII:  the
 // seconds of a config.txt option timing, of an FFT timing (larger FFTs, more kernels to compile), and of tuning one tune.txt entry's
 // register usage.  Nearly all of a timing is compiling its kernels, so the CPU matters as much as the GPU.  Once some timings have
 // run, the time they took scales these.
 constexpr double OPTION_SECS = 18, FFT_SECS = 40, REG_SECS_NVIDIA = 120, REG_SECS_AMD = 60;
-constexpr u32 VARIANTS_PER_ENTRY = 8;           // -tune variants:  about how many variants of an FP64 entry's shape are timed
+constexpr u32 VARIANTS_PER_ENTRY = 13;          // about how many timings the variants of an FP64 entry's shape take,
+constexpr u32 ENTRIES_PER_VARIANTS = 7;         // and how many of them earn an entry
+constexpr u32 WMUL_TIMINGS = 3;                 // of an FFT type and width
+constexpr double NEAR_TIE = 0.01;               // an NTT that missed a tune.txt entry by at most this gets its own settings too
 
 // The spec of a shape's mirror, its width and height swapped (which may not be a valid shape:  heights only go up to 2K)
 string mirrorSpec(const FFTShape& shape) {
@@ -167,7 +233,7 @@ string expText(u64 e) { return e % 1000000 == 0 ? to_string(e / 1000000) + 'M' :
 
 const char* tuneLevelText(const string& level) {
   return level == "minimal"  ? "the config.txt settings that matter most, one FFT family, no register tuning"
-       : level == "adequate" ? "all the config.txt settings and FFTs, no register tuning (easily upgraded to Robust)"
+       : level == "adequate" ? "all the config.txt settings and FFTs, no register tuning or other FP64 variants (easily upgraded to Robust)"
        : level == "robust"   ? "all the config.txt settings and FFTs, the register usage, and the more accurate FP64 variants (recommended)"
        : "";
 }
@@ -188,12 +254,14 @@ struct FftPlan {
 };
 
 // About how many timings the FFT phase of Tune::tune makes:  its filters of the shapes, one variant of each FP64 shape (two where the
-// 64-bit carry reaches further), and the width and height variant searches.  Only about:  the phase skips variants by their timings.
+// 64-bit carry reaches further), the ranking of the variants of each width and height, and WMUL of each type and width.  Only about:  the
+// phase skips variants by their timings.
 u32 fftPhaseTimings(const FftPlan& p) {
   vector<FFTShape> const shapes = FFTShape::allShapes();
   set<string> specs;
   for (const FFTShape& shape : shapes) { specs.insert(shape.spec()); }
-  set<u32> widths, heights;
+  set<u32> sizes;
+  set<pair<int, u32>> wmulWidths;
   u32 n = 0;
   for (const FFTShape& shape : shapes) {
     enum FFT_TYPES const t = shape.fft_type;
@@ -205,12 +273,12 @@ u32 fftPhaseTimings(const FftPlan& p) {
     if (p.minimal && (t == FFT3261 || (shape.width > shape.height && specs.contains(mirrorSpec(shape))))) { continue; }
     if (!shape.isFavoredShape()) { continue; }
     if ((shape.width == 2048 || shape.height == 2048) && (shape.width == 256 || shape.height == 256 || shape.width == 512 || shape.height == 512)) { continue; }
-    FFTConfig const fft{shape, any.FFT_FP64 ? 101u : 202u, any.FFT_FP64 ? CARRY_32 : CARRY_AUTO};
+    FFTConfig const fft{shape, any.FFT_FP64 ? 404u : 202u, any.FFT_FP64 ? CARRY_32 : CARRY_AUTO};
     if (fft.maxExp() < p.minExp || fft.maxExp() > 1.2 * p.maxExp) { continue; }
-    if (!any.FFT_FP64) { ++n; continue; }
-    n += t == FFT64 && FFTConfig{shape, 101, CARRY_64}.maxBpw() > fft.maxBpw() ? 2 : 1;
-    if (widths.insert(shape.width).second) { n += p.variant0 ? 3 : 2; }
-    if (heights.insert(shape.height).second) { n += p.variant0 ? 3 : 2; }
+    if (!p.minimal && wmulWidths.insert({t, shape.width}).second) { n += WMUL_TIMINGS; }
+    if (!any.FFT_FP64) { n += hasFp32 ? 2 : 1; continue; }
+    n += t == FFT64 && FFTConfig{shape, 404, CARRY_64}.maxBpw() > fft.maxBpw() ? 2 : 1;
+    for (u32 const size : {shape.width, shape.height}) { if (sizes.insert(size).second) { n += 3 + p.variant0 + (size != 2048) + (size != 256); } }
   }
   return n;
 }
@@ -220,7 +288,7 @@ u32 fftPhaseTimings(const FftPlan& p) {
 double fftPhaseSecs(u32 nFft, u32 nRegEntries, bool variants, bool amd, double scale) {
   double const regSecs = amd ? REG_SECS_AMD : REG_SECS_NVIDIA;
   u32 const nEntries = std::max(1u, nFft / 3);
-  return scale * (nFft * FFT_SECS + nRegEntries * regSecs + (variants ? nEntries * (VARIANTS_PER_ENTRY * FFT_SECS + regSecs / 2) : 0));
+  return scale * (nFft * FFT_SECS + nRegEntries * regSecs + (variants ? nEntries * (VARIANTS_PER_ENTRY * FFT_SECS + ENTRIES_PER_VARIANTS * regSecs / 2) : 0));
 }
 
 // Log how long the rest of a tune will take, from the time of the timings run so far
@@ -246,13 +314,13 @@ double Tune::estimateMinutes(const string& level, u64 minExp, u64 maxExp, cl_dev
   // The option timings, as Tune::tune times them:  2 to choose FP64 or NTT, then each setting's values
   u32 nOptions = 0;
   if (minimal) {
-    nOptions = 2 + 2 + 2 + (notInplace ? 2 : 0) + (cuda ? 2 : 0) + (ntt ? 8 : 0) + 3;
+    nOptions = 2 + 2 + 2 + (hints ? 2 : 0) + (notInplace ? 2 : 0) + (cuda ? 2 : 0) + (ntt ? 8 + (cuda ? 4 : 2) : 0) + 3;
   } else {
-    nOptions = 2 + (hints ? 26 : 11) + (notInplace ? 4 + 9 + 9 + 5 + 2 + 2 : 0) + (cuda ? 0 : 2) + (fp64 ? 5 : 0)
-             + (ntt ? 2 + 3 + 2 + 2 + 2 + 4 + 4 : 0) + 4 + 4 + 4 + 3 + (cuda ? 3 + 7 + (getNvidiaComputeCapability(id) >= 900 ? 2 : 0) : 0) + 6;
+    nOptions = 2 + (hints ? 28 : 10) + (notInplace ? 4 + 9 + 9 + 5 + 2 + 2 : 0) + (cuda ? 0 : 2) + (fp64 ? 3 : 2)
+             + (ntt ? 2 + 3 + 2 + 2 + 4 + 4 + (cuda ? 4 : 2) : 0) + 2 + 2 + (cuda ? 3 + 7 + (getNvidiaComputeCapability(id) >= 900 ? 2 : 0) : 0) + 6;
   }
   u32 const nFft = fftPhaseTimings({.fp64 = fp64, .ntt = ntt, .fp6431 = false, .fp32 = true, .k1k256 = false, .m61 = false, .pfa = true,
-                                    .minimal = minimal, .variant0 = amd || nvidia, .minExp = minExp, .maxExp = maxExp});
+                                    .minimal = minimal, .variant0 = amd, .minExp = minExp, .maxExp = maxExp});
   bool const noRegs = minimal || level == "adequate";
   return (15 + nOptions * OPTION_SECS + fftPhaseSecs(nFft, noRegs ? 0 : nFft / 3, level == "robust" && fp64, amd, 1)) / 60;
 }
@@ -362,8 +430,8 @@ void Tune::ztune() {
   auto configs = FFTShape::multiSpec(shared.args->fftSpec);
   for (FFTShape const shape : configs) {
 
-    // 4K widths store data on variants 100, 101, 202, 110, 111, 212
-    u32 bpw_variants[NUM_BPW_ENTRIES] = {000, 101, 202, 10, 111, 212};
+    // 4K widths store data on variants 100, 101, 202, 110, 111, 212, 303, ...
+    u32 bpw_variants[NUM_BPW_ENTRIES] = {000, 101, 202, 10, 111, 212, 303, 404, 505, 313, 414, 515};
     if (shape.width > 1024) bpw_variants[0] = 100, bpw_variants[3] = 110;
 
     // Copy the existing bpw array (in case we're replacing only some of the entries)
@@ -393,7 +461,7 @@ void Tune::carryTune() {
   fo.printf("\n// %s\n\n", shortTimeStr().c_str());
   u32 prevSize = 0;
   for (FFTShape const shape : FFTShape::multiSpec(shared.args->fftSpec)) {
-    FFTConfig const fft{shape, LAST_VARIANT, CARRY_AUTO};
+    FFTConfig const fft{shape, DEFAULT_VARIANT, CARRY_AUTO};
     if (prevSize == fft.size()) { continue; }
     prevSize = fft.size();
 
@@ -478,14 +546,26 @@ static void configsUpdate(double current_cost, double best_cost, double threshol
 
 // Times one -use option setting.  With -tune workers=N, N identical timing runs share the GPU concurrently (as with -workers N)
 // and the result is the time per iteration of their combined throughput, so options are chosen for a multi-worker setup.
-double Tune::timeOption(u64 exponent, FFTConfig fft, int quick, u32* usedWmul) {
-  if (workers == 1) { return timeConfig(exponent, shared, fft, {}, quick, usedWmul); }
+// The FFT runs with the WMUL found for its type and width (config, if given, overrides it).
+// clock:  time the option by one kernel (see KernelClock).  The result is the time of the kernel plus the same rest of the iteration for all
+// of the option's values.  With several workers the others' kernels would be in the kernel's time, so it is the whole iteration.
+double Tune::timeOption(u64 exponent, FFTConfig fft, int quick, u32* usedWmul, KernelClock* clock, const vector<KeyVal>& config) {
+  vector<KeyVal> const conf = config.empty() ? knownWmul(fft) : config;
+  if (workers == 1 && clock) {
+    KernelTimes kernels;
+    double const cost = timeConfig(exponent, shared, fft, conf, quick, usedWmul, {}, &kernels);
+    double const us = kernelUs(kernels, {clock->key.c_str()});
+    if (!std::isfinite(cost) || us <= 0) { return cost; }
+    if (clock->rest < 0) { clock->rest = cost - us; }
+    return clock->rest + us;
+  }
+  if (workers == 1) { return timeConfig(exponent, shared, fft, conf, quick, usedWmul); }
 
   // Same error handling as timeConfig: a worker that can't be built or run makes the option a failure
   if (Signal::stopRequested()) { throw "stop requested"; }
   try {
     vector<unique_ptr<Gpu>> gpus;
-    for (int i = 0; i < workers; ++i) { gpus.push_back(Gpu::make(exponent, shared, fft, {}, false)); }
+    for (int i = 0; i < workers; ++i) { gpus.push_back(Gpu::make(exponent, shared, fft, conf, false)); }
     // The workers are identical, so they all lowered an unusable WMUL the same way
     if (usedWmul) { *usedWmul = gpus.front()->effectiveWmul(); }
     LogLink const link = logLink();
@@ -516,6 +596,152 @@ double Tune::timeOption(u64 exponent, FFTConfig fft, int quick, u32* usedWmul) {
   return numeric_limits<double>::infinity();
 }
 
+vector<u32> Tune::variantsOf(const FFTShape& shape, bool height) const {
+  bool const radix8 = shared.args->radix8At256(height);
+  vector<u32> ret;
+  for (u32 v = 0; v < (height ? N_VARIANT_H : N_VARIANT_W); ++v) {
+    if (v == 0 && (!variant0 || !(height ? shape.hasVariant0H(radix8) : shape.hasVariant0W(radix8)))) { continue; }
+    // Not implemented for every size:  without it the FFT would run as variant 1 (2) or 4 (5), which is timed anyway
+    if (v == 2 && !(height ? shape.hasVariant2H(radix8) : shape.hasVariant2W(radix8))) { continue; }
+    if (v == 5 && !(height ? shape.hasVariant5H(radix8) : shape.hasVariant5W(radix8))) { continue; }
+    ret.push_back(v);
+  }
+  return ret;
+}
+
+vector<u32> Tune::usefulVariants(const FFTShape& shape, bool height) const {
+  map<u32, double> const& times = height ? heightTimes.at(shape.height) : widthTimes.at(shape.width);
+  auto const bpw = [&](u32 v) { return FFTConfig{shape, height ? variant_WMH(3, 0, v) : variant_WMH(v, 0, 3), CARRY_64}.maxBpw(); };
+  vector<u32> ret;
+  for (const auto& [v, us] : times) {
+    // The times are from another middle, where the order of two variants within 1% may be different
+    bool const beaten = !std::isfinite(us) || std::ranges::any_of(times, [&, v = v, us = us](const auto& t) {
+      return t.first != v && t.second * 1.01 < us && bpw(t.first) >= bpw(v); });
+    if (!beaten) { ret.push_back(v); }
+  }
+  return ret.empty() ? vector{fastestOf(times)} : ret;
+}
+
+// The width variant only changes carryFused (of the kernels that run in every iteration) and the height variant only tailSquare.  So one
+// timing of the kernels ranks a width and a height variant, and the time of any combination follows from the times of the two kernels:  on a
+// TITAN V, 512:9:512 and 512:16:512, within 0.1% of its own timing.
+void Tune::rankOn(const FFTShape& test, int quick) {
+  bool const needW = !widthTimes.contains(test.width), needH = !heightTimes.contains(test.height);
+  vector<u32> const ws = needW ? variantsOf(test, false) : vector{fastestOf(widthTimes.at(test.width))};
+  vector<u32> const hs = needH ? variantsOf(test, true) : vector{fastestOf(heightTimes.at(test.height))};
+  // WMUL first, on the variant that is the fastest for another width:  with the wrong one the ranking can be far off (Radeon Pro VII, width
+  // 1K, WMUL=2:  carryFused took 525 us with variant 3 and 627 with variant 4, which are as fast as each other with WMUL=1)
+  u32 wmul = 0;
+  if (needW) {
+    u32 w = widthTimes.empty() ? 4 : fastestOf(widthTimes.begin()->second);
+    if (std::ranges::find(ws, w) == ws.end()) { w = 4; }          // not implemented for this width
+    wmul = test.width >= 4096 ? 1 : bestWmul(FFTConfig{test, variant_WMH(w, 0, hs.front()), CARRY_32}, quick);
+  }
+  u64 const exponent = primes.prevPrime(commonExp(test));
+  map<u32, double> wUs, hUs;
+  auto const time = [&](u32 w, u32 h) {
+    FFTConfig const fft{test, variant_WMH(w, 0, h), CARRY_32};
+    KernelTimes kernels;
+    double const cost = timeConfig(exponent, shared, fft, knownWmul(fft), quickFor(exponent, quick), nullptr, {}, &kernels);
+    if (!std::isfinite(cost)) { return false; }
+    // Without the times of the kernels (carryFused does not run), the whole iteration's
+    double const cf = kernelUs(kernels, {"REGCF"}), ts = kernelUs(kernels, {"REGTS"});
+    auto const record = [](map<u32, double>& times, u32 v, double us) { times[v] = times.contains(v) ? std::min(times[v], us) : us; };
+    record(wUs, w, cf > 0 ? cf : cost);
+    record(hUs, h, ts > 0 ? ts : cost);
+    log("Variants of %12s: carryFused %6.1f us, tailSquare %6.1f us\n", fft.spec().c_str(), cf, ts);
+    return true;
+  };
+  for (size_t i = 0; i < std::max(ws.size(), hs.size()); ++i) {
+    u32 const w = ws[std::min(i, ws.size() - 1)], h = hs[std::min(i, hs.size() - 1)];
+    // One of the two may be what fails
+    if (!time(w, h) && needW && needH) { time(w, 1); time(1, h); }
+  }
+  for (u32 w : ws) { if (!wUs.contains(w)) { wUs[w] = numeric_limits<double>::infinity(); } }
+  for (u32 h : hs) { if (!hUs.contains(h)) { hUs[h] = numeric_limits<double>::infinity(); } }
+  if (needW) { widthTimes[test.width] = wUs; }
+  if (needH) { heightTimes[test.height] = hUs; }
+
+  // The times are in the lines above.  The variant is as in an FFT spec, width and height, or the one digit where only one was ranked.
+  string const w = to_string(test.width), h = to_string(test.height);
+  string const size = !needH ? "Width=" + w : !needW ? "Height=" + h : test.width == test.height ? "Width/Height=" + w : "Width=" + w + ", Height=" + h;
+  string const variant = !needH ? to_string(fastestOf(wUs)) : !needW ? to_string(fastestOf(hUs)) : to_string(fastestOf(wUs)) + "0" + to_string(fastestOf(hUs));
+  log("Fastest %s is %svariant %s\n", size.c_str(), needW ? ("WMUL=" + to_string(wmul) + ", ").c_str() : "", variant.c_str());
+}
+
+void Tune::rankVariants(const FFTShape& shape, int quick) {
+  // A shape with the same width and height ranks both in the same timings, and most sizes are used for both.  2K and 4K are used by few
+  // (large) shapes:  the shape itself will do.
+  auto const testFor = [&](u32 size) {
+    return size == shape.width && size == shape.height ? FFTShape(FFT64, size, shape.middle, size)
+         : size <= 1024                                ? FFTShape(FFT64, size, size == 1024 ? 8 : 12, size)
+                                                       : FFTShape(FFT64, shape.width, shape.middle, shape.height);
+  };
+  if (!widthTimes.contains(shape.width) && shape.width <= 1024) { rankOn(testFor(shape.width), quick); }
+  if (!heightTimes.contains(shape.height)) { rankOn(testFor(shape.height), quick); }
+  if (!widthTimes.contains(shape.width)) { rankOn(testFor(shape.width), quick); }
+}
+
+u32 Tune::fastestVariant(const FFTShape& shape, int quick) {
+  rankVariants(shape, quick);
+  return variant_WMH(fastestOf(widthTimes.at(shape.width)), 0, fastestOf(heightTimes.at(shape.height)));
+}
+
+u32 Tune::bestWmul(FFTConfig fft, int quick) {
+  Args const& args = *shared.args;
+  u32 const without = args.value("WMUL", 2);
+  int const type = fft.shape.fft_type;
+  pair<int, u32> const key{type, fft.shape.width};
+  if (args.usedOnCommandLine("WMUL") || fft.shape.width >= 4096) { return without; }     // width 4K always runs with 1
+  if (auto it = wmuls.find(key); it != wmuls.end()) { return it->second; }
+  if (oneWmulPerType) { if (auto it = wmuls.lower_bound({type, 0}); it != wmuls.end() && it->first.first == type) { return it->second; } }
+
+  u64 const exponent = timingExp(primes, fft);
+  KernelClock clock{"REGCF"};
+  map<u32, double> costs;           // by the WMUL that ran:  one the FFT or device cannot use is changed (see clDefines)
+  map<u32, u32> ranAs;              // the WMUL that ran for each one asked for
+  auto const time = [&](u32 wmul) {
+    if (costs.contains(wmul)) { return; }
+    u32 used = wmul;
+    double const cost = timeOption(exponent, fft, quickFor(exponent, quick), &used, &clock, {{"WMUL", to_string(wmul)}});
+    ranAs[wmul] = used;
+    costs.try_emplace(used, cost);
+  };
+  // All of them:  4 being faster than 2 does not rule out 1 (Radeon VII, 256:12:256, carryFused:  61 us with 1, 67 with 2, 66 with 4)
+  time(2);
+  if (fft.shape.width < 1024) { time(4); }
+  time(1);
+  u32 best = fastestOf(costs);
+  if (!std::isfinite(costs.at(best))) { return without; }
+  // Where the setting there already is runs as the best one, tune.txt needs none
+  if (auto const it = ranAs.find(without); it != ranAs.end() && it->second == best) { best = without; }
+  wmuls[key] = best;
+  string text;
+  for (const auto& [wmul, cost] : costs) {
+    char buf[48];
+    snprintf(buf, sizeof(buf), "%s%u: %.1f", text.empty() ? "" : ", ", wmul, cost);
+    text += buf;
+  }
+  log("WMUL for FFT type %d, width %u (%s):  %s us/iter.  Best is %u\n", type, fft.shape.width, fft.spec().c_str(), text.c_str(), best);
+  return best;
+}
+
+vector<KeyVal> Tune::wmulUses(FFTConfig fft, int quick) {
+  u32 const wmul = bestWmul(fft, quick);
+  return wmul == u32(shared.args->value("WMUL", 2)) ? vector<KeyVal>{} : vector<KeyVal>{{"WMUL", to_string(wmul)}};
+}
+
+vector<KeyVal> Tune::knownWmul(const FFTConfig& fft) const {
+  if (shared.args->usedOnCommandLine("WMUL")) { return {}; }
+  auto it = wmuls.find({fft.shape.fft_type, fft.shape.width});
+  if (it == wmuls.end()) { it = std::ranges::find_if(wmuls, [&](const auto& w) { return w.first.first == int(fft.shape.fft_type); }); }
+  if (it == wmuls.end()) {
+    auto const isFp64 = [](int type) { return type == FFT64 || type == FFT6431; };
+    it = std::ranges::find_if(wmuls, [&](const auto& w) { return isFp64(w.first.first) == isFp64(fft.shape.fft_type); });
+  }
+  return it == wmuls.end() ? vector<KeyVal>{} : vector<KeyVal>{{"WMUL", to_string(it->second)}};
+}
+
 void Tune::tune() {
   Timer const tuneTimer;
   Args *args = shared.args;
@@ -525,9 +751,9 @@ void Tune::tune() {
   bool const AMDGPU = isAmdGpu(shared.context->deviceId());
   bool const NVIDIAGPU = isNvidiaGpu(shared.context->deviceId());
   int const NO_ASM = args->value("NO_ASM", 0);
-  // Variant zero (BCAST) needs either an AMD GPU whose OpenCL compiler has the amdgcn builtins, or an nVidia GPU
+  // FP64 variant zero (BCAST) needs either an AMD GPU whose OpenCL compiler has the amdgcn builtins, or an nVidia GPU
   // new enough for shfl.sync (sm_30+; Gpu::make otherwise runs it as variant one).  Have NO_ASM bypass variant zero.
-  bool const VARIANT0 = !NO_ASM
+  bool const hasVariant0 = !NO_ASM
     && ((AMDGPU && hasAmdBcastBuiltins(shared.context->get(), shared.context->deviceId()))
         || (NVIDIAGPU && getNvidiaComputeCapability(shared.context->deviceId()) >= 300));
 
@@ -535,6 +761,8 @@ void Tune::tune() {
   bool regs_only = false;
   retune = Args::retuneKeys("short").value();   // -tune adds FFTs with the short retune, -tune regs=<val> chooses
   bool variants_only = false;
+  optional<bool> variants;                      // -tune variants=0|1:  time the other FP64 variants of the shapes that earn an entry
+  int time_variant0 = AMDGPU;                   // On nVidia variant 0 was never the fastest (TITAN V)
   double fine_pct = 0;                          // -tune fine: FFTs within this percent of earning a tune.txt entry get their register limits tuned
   bool time_FFTs = false;
   bool time_NTTs = false;
@@ -553,8 +781,9 @@ void Tune::tune() {
   u32 warmup_secs = 15;                         // Seconds the GPU runs before the first timing (warmup=)
   // -tune level=minimal|adequate|robust (what -setup runs):  minimal times the config.txt settings that matter most and sets the others
   // to their expected best values (untimedConfigKeyVals), times one FFT family without type 2 or the mirrored shapes, and does not tune
-  // the register usage.  adequate is -tune without the register tuning; robust is -tune followed by -tune variants (FP64).
+  // the register usage.  adequate is -tune without the register tuning and the FP64 variants; robust is -tune.
   string level;
+  bool full = false;                            // -tune full:  without the shortcuts
 
   // Parse input args
   for (const string& s : split(args->tune, ',')) {
@@ -562,6 +791,12 @@ void Tune::tune() {
     if (s == "noconfig") tune_config = false;
     if (s == "regs") regs_only = true;
     if (s == "variants") variants_only = true;
+    if (s == "variants=0") variants = false;
+    if (s == "variants=1") variants = true;
+    if (s == "variant0=0") time_variant0 = 0;
+    if (s == "variant0=1") time_variant0 = 1;
+    if (s == "sharedregs=0") shareRegs = false;
+    if (s == "full") full = true;
     if (s == "fine") fine_pct = 2;
     if (s == "fp64") time_FFTs = true;
     if (s == "ntt") time_NTTs = true;
@@ -598,12 +833,16 @@ void Tune::tune() {
   }
   bool const minimal = level == "minimal";
   bool const noRegs = minimal || level == "adequate";
-  bool const robust = level == "robust";
+  bool const time_variants = fine_pct == 0 && variants.value_or(level.empty() || level == "robust");
+  variant0 = hasVariant0 && time_variant0;
+  oneWmulPerType = minimal;
   untimedConfigKeyVals.clear();
   if (!level.empty()) { log("Tune level %s:  %s\n", level.c_str(), tuneLevelText(level)); }
   quick = std::max(quick, 1);
   quick = std::min(quick, 10);
   inplaceOnly = time_inplace_only;
+  fast = !full && fine_pct == 0;
+  if (full) { log("Full tune:  every setting is timed for every FFT, and every timing is checked for errors\n"); }
 
   // A GPU slows down for minutes as it heats up (clock boost, then the fan and the power limit catch up), and every option is timed
   // once, one after the other:  timed cold, the first options look faster than the later ones.  So run the GPU until it is hot.
@@ -619,6 +858,7 @@ void Tune::tune() {
   // Only retune the settings of the existing tune.txt entries -- those of the -fft shapes, if given, and those used for the
   // exponents between minexp and maxexp, if either is given
   if (regs_only) {
+    CheckTimings const checks{!fast};
     regTune(quick, args->fftSpec.empty() ? vector<FFTShape>{} : shapes, nullptr,
             range_given ? min_exponent : 0, range_given ? max_exponent : UINT64_MAX / 2);
     return;
@@ -648,8 +888,11 @@ void Tune::tune() {
   // Only add the more accurate variants of the existing tune.txt entries -- those of the -fft shapes, if given, and for the exponents
   // between minexp and maxexp if either is given (otherwise all of tune.txt).
   if (variants_only) {
-    variantTune(quick, VARIANT0, args->fftSpec.empty() ? vector<FFTShape>{} : shapes,
-                range_given ? min_exponent : 0, range_given ? max_exponent : UINT64_MAX / 2);
+    CheckTimings const checks{!fast};
+    set<string> const added = variantTune(quick, args->fftSpec.empty() ? vector<FFTShape>{} : shapes,
+                                          range_given ? min_exponent : 0, range_given ? max_exponent : UINT64_MAX / 2);
+    // The variants were timed with the compiler's default registers, as -tune does.  Now tune the registers of those that earned an entry.
+    if (!added.empty()) { regTune(quick, {}, &added); }
     return;
   }
 
@@ -712,7 +955,7 @@ void Tune::tune() {
       log("Checking whether this GPU is better suited for double-precision FFTs or integer NTTs.\n");
       defaultFFTShape = FFTShape(FFT64, 512, 16, 512);
       defaultNTTShape = FFTShape(FFT3161, 512, 7, 512);
-      FFTConfig fft{defaultFFTShape, 101, CARRY_32};
+      FFTConfig fft{defaultFFTShape, 404, CARRY_32};         // 404:  within 1% of the fastest on a TITAN V and a Radeon Pro VII, 3% on a Radeon VII
       FFTConfig ntt{defaultNTTShape, 202, CARRY_AUTO};
       u64 probe_exponent = 141000001;
       // An exponent range without 141M (e.g. exp=10M-20M) is decided in the middle of the range, with the smallest FP64 FFT and
@@ -728,7 +971,7 @@ void Tune::tune() {
           }
           return current;
         };
-        fft = smallest(FFT64, 101, fft);
+        fft = smallest(FFT64, 404, fft);
         ntt = smallest(FFT3161, 202, ntt);
         log("Timing them at %" PRIu64 ", the middle of the exponent range\n", probe_exponent);
       }
@@ -783,21 +1026,66 @@ void Tune::tune() {
     log("Please read config.txt after -tune completes.\n");
     log("\n");
 
-    u32 const variant = (defaultShape == &defaultFFTShape) ? 101 : 202;
-    {
-      bool const otherFP64 = time_FFTs && defaultShape == &defaultNTTShape, otherNTT = time_NTTs && defaultShape == &defaultFFTShape;
-      string const other = otherFP64 ? ", the FP64 options on " + FFTConfig{defaultFFTShape, 101, CARRY_AUTO}.spec()
-                         : otherNTT ? ", the NTT options on " + FFTConfig{defaultNTTShape, 202, CARRY_AUTO}.spec() : "";
-      log("Timing the options on %s%s\n", FFTConfig{*defaultShape, variant, CARRY_AUTO}.spec().c_str(), other.c_str());
+    // Each option is timed on the FFT type that is the most sensitive to it.  For those that all types have that is an NTT, if NTTs are
+    // tuned:  on a TITAN V an FP64 FFT ran at nearly the same speed with all the LOADS and GRAPH_BATCH values tried, so timing them on it chose
+    // at random, and what it chose cost M31+M61 NTTs 5% and 2%.  WMUL, where they disagree (4 for NTTs, 2 for FP64), goes on the lines of tune.txt.
+    if (args->fftSpec.empty()) {
+      defaultShape = time_NTTs ? &defaultNTTShape : &defaultFFTShape;
+    } else {
+      defaultShape = shapes[0].fft_type == FFT64 ? &defaultFFTShape : &defaultNTTShape;
     }
-//GW: if fft spec on the command line specifies a variant then we should use that variant (I get some interesting results with 000 vs 101 vs 201 vs 202 likely due to rocm optimizer)
+    // FP64 variant 404 is close to the fastest on every GPU tried.  The fastest is found after the options that all types have:  those change
+    // which one it is (on a Radeon Pro VII they made tailSquare 12% faster, and height variant 4 faster than 3).
+    u32 const variant = defaultShape == &defaultFFTShape ? 404 : 202;
+    log("Timing the options on %s%s\n", FFTConfig{*defaultShape, variant, CARRY_AUTO}.spec().c_str(),
+        time_FFTs && defaultShape == &defaultNTTShape ? (", then the FP64 options on " + defaultFFTShape.spec()).c_str() : "");
+    if (File f = File::openRead("config.txt")) { configBeforeOptions = f.readAll(); } else { configBeforeOptions = ""; }
+
+    // Find best MULTI_Q setting (FFTs with more than one number type), first:  it changes what the kernels leave in the L2 cache, the launch
+    // overhead (GRAPH_BATCH only made a difference with MULTI_Q=1 on a TITAN V) and how much of a kernel's time another one hides.  In the CUDA
+    // build with L2PERSIST, on a GPU with persisting L2:  they interact.  retuneEntry finds the best for each tune.txt entry, as it depends on
+    // the FFT's size, but without this one the FFTs would be compared without it.
+    {
+      auto const types = [](const FFTConfig& c) { return int(c.FFT_FP64) + int(c.FFT_FP32) + int(c.NTT_GF31) + int(c.NTT_GF61); };
+      FFTConfig fft{*defaultShape, 202, CARRY_AUTO};
+      if (types(fft) < 2 && time_FFT6431) { fft = FFTConfig{rangeShape(FFT6431, 202, FFTShape(FFT6431, 512, 8, 512)), 202, CARRY_AUTO}; }
+      if (types(fft) >= 2) {
+        u64 const exponent = primes.prevPrime(fft.maxExp());
+        vector<u32> l2Values{u32(args->value("L2PERSIST", 0))};
+#ifdef CUDA_BACKEND
+        if (canTuneRegs() && regLimits(shared.context->deviceId()).maxPersistingL2 > 0) { l2Values = {0, 1}; }
+#endif
+        bool const withL2 = l2Values.size() > 1;
+        u32 const current_mq = args->value("MULTI_Q", 0), current_l2 = args->value("L2PERSIST", 0);
+        u32 best_mq = 0, best_l2 = l2Values.front();
+        double best_cost = -1.0;
+        double current_cost = -1.0;
+        for (u32 const mq : {0, 1}) {
+          for (u32 const l2 : l2Values) {
+            args->flags["MULTI_Q"] = to_string(mq);
+            if (withL2) { args->flags["L2PERSIST"] = to_string(l2); }
+            double const cost = timeOption(exponent, fft, quick);
+            string const l2Text = withL2 ? ", L2PERSIST=" + to_string(l2) : "";
+            log("Time for %12s using MULTI_Q=%u%s is %6.1f\n", fft.spec().c_str(), mq, l2Text.c_str(), cost);
+            if (mq == current_mq && l2 == current_l2) { current_cost = cost; }
+            if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_mq = mq; best_l2 = l2; }
+          }
+        }
+        string const bestL2Text = withL2 ? ", L2PERSIST " + to_string(best_l2) : "";
+        log("Best MULTI_Q is %u%s.  Default MULTI_Q is 0.  The best setting may be different for other FFT lengths.\n", best_mq, bestL2Text.c_str());
+        if (best_mq != current_mq) { configsUpdate(current_cost, best_cost, 0.000, "MULTI_Q", best_mq, newConfigKeyVals, suggestedConfigKeyVals); }
+        if (best_l2 != current_l2) { configsUpdate(current_cost, best_cost, 0.000, "L2PERSIST", best_l2, newConfigKeyVals, suggestedConfigKeyVals); }
+        args->flags["MULTI_Q"] = to_string(best_mq);
+        if (withL2) { args->flags["L2PERSIST"] = to_string(best_l2); }
+      }
+    }
+
+    if (time_NTTs) { bestWmul(FFTConfig{defaultNTTShape, 202, CARRY_AUTO}, quick); }
 
     // IN_WG/SIZEX, OUT_WG/SIZEX, PAD, MIDDLE_IN/OUT_LDS_TRANSPOSE apply only if INPLACE=0
-    // The default INPLACE, as in clDefines (Gpu.cpp): 1 on nVidia, 2 on wave32 AMD, 0 otherwise
-    u32 const default_inplace = NVIDIAGPU ? 1 : AMDGPU && getAmdWavefrontWidth(shared.context->deviceId()) == 32 ? 2 : 0;
+    u32 const default_inplace = Gpu::defaultInplace(shared.context->deviceId());
     u32 const current_inplace = args->value("INPLACE", default_inplace);
     args->flags["INPLACE"] = to_string(0);
-    if (File f = File::openRead("config.txt")) { configBeforeOptions = f.readAll(); } else { configBeforeOptions = ""; }
 
     // Find best IN_WG,IN_SIZEX,OUT_WG,OUT_SIZEX settings (a Minimal tune keeps the defaults of these and of the next three)
     if (!time_inplace_only && !minimal) {
@@ -953,8 +1241,33 @@ void Tune::tune() {
         log("Minimal tune:  LOADS=%u, STORES=%u except for the FFT data digit, which is timed\n", loads, stores);
       }
 
+      // With the PTX hints, also start from all the data that is used once loaded and stored evict first (3; the carry shuttle 4/2).  Then the
+      // L2 keeps the data that is used again.  Data of any one kind at the normal priority spoils this, so the digits below, timed one at a
+      // time from 0, never show it:  on a TITAN V M31+M61 NTTs were 3 to 6% faster with all of them than with any one of them different.
+      bool evictFirst = false;
+      if (NVIDIAGPU && !NO_ASM) {
+        FFTConfig const fft{*defaultShape, variant, CARRY_AUTO};
+        u64 const exponent = primes.prevPrime(fft.maxExp());
+        double best_cost = -1.0;
+        u32 best_loads = loads, best_stores = stores;
+        for (auto [l, s] : initializer_list<pair<u32, u32>>{{loads, stores}, {33043, stores / 100 * 100 + 23}}) {
+          if (best_cost >= 0.0 && l == loads && s == stores) { continue; }     // the current settings are this set
+          args->flags["LOADS"] = to_string(l);
+          args->flags["STORES"] = to_string(s);
+          double const cost = timeOption(exponent, fft, quick);
+          log("Time for %12s using LOADS=%u, STORES=%u is %6.1f\n", fft.spec().c_str(), l, s, cost);
+          if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_loads = l; best_stores = s; }
+        }
+        evictFirst = best_loads == 33043;
+        loads = best_loads;
+        stores = best_stores;
+        args->flags["LOADS"] = to_string(loads);
+        args->flags["STORES"] = to_string(stores);
+        log("Best starting point is LOADS=%u, STORES=%u\n", loads, stores);
+      }
+
       // Find best FFT data LOADS setting
-      if (true) {
+      if (!minimal || !evictFirst) {
         FFTConfig const fft{*defaultShape, variant, CARRY_AUTO};
         u64 const exponent = primes.prevPrime(fft.maxExp());
         u32 best_fft_load = 0;
@@ -974,7 +1287,7 @@ void Tune::tune() {
       }
 
       // Find best FFT data STORES setting
-      if (true) {
+      if (!minimal || !evictFirst) {
         FFTConfig const fft{*defaultShape, variant, CARRY_AUTO};
         u64 const exponent = primes.prevPrime(fft.maxExp());
         u32 best_fft_store = 0;
@@ -1015,14 +1328,17 @@ void Tune::tune() {
         args->flags["STORES"] = to_string(stores);
       }
 
-      // Find best TRIG frequently used data LOADS setting
-      if (!minimal) {
+      // Find best TRIG frequently used data LOADS setting.  Only the PTX hints have a value worth timing against 0.  Nontemporal (1) is wrong
+      // for data that is reused:  on a Radeon VII it made 512:15:512:202 10% slower.
+      if (!NVIDIAGPU || NO_ASM) {
+        loads = loads / 1000 * 1000 + loads % 100;
+        args->flags["LOADS"] = to_string(loads);
+      } else if (!minimal) {
         FFTConfig const fft{*defaultShape, variant, CARRY_AUTO};
         u64 const exponent = primes.prevPrime(fft.maxExp());
         u32 best_trig_load = 0;
         double best_cost = -1.0;
         for (u32 const trig_load : {0, 5}) {
-          if (trig_load >= 2 && (!NVIDIAGPU || NO_ASM)) continue;
           args->flags["LOADS"] = to_string(loads / 1000 * 1000 + trig_load * 100 + loads % 100);
           double const cost = timeOption(exponent, fft, quick);
           log("Time for %12s using Trig frequently used load=%u is %6.1f\n", fft.spec().c_str(), trig_load, cost);
@@ -1109,26 +1425,6 @@ void Tune::tune() {
 
     // A Minimal tune leaves the settings from here to CMUL61WHERE, the unrolls, 256RADIX8 and PDL at their defaults:  on an RTX 5080 and a
     // Radeon VII they made 0.5% or less.
-    // Find best TAIL_TRIGS setting
-    if (time_FFTs && !minimal) {
-      FFTConfig const fft{defaultFFTShape, 101, CARRY_AUTO};
-      u64 const exponent = primes.prevPrime(fft.maxExp());
-      u32 best_tail_trigs = 0;
-      u32 const current_tail_trigs = args->value("TAIL_TRIGS", 2);
-      double best_cost = -1.0;
-      double current_cost = -1.0;
-      for (u32 const tail_trigs : {0, 1, 2}) {
-        args->flags["TAIL_TRIGS"] = to_string(tail_trigs);
-        double const cost = timeOption(exponent, fft, quick);
-        log("Time for %12s using TAIL_TRIGS=%u is %6.1f\n", fft.spec().c_str(), tail_trigs, cost);
-        if (tail_trigs == current_tail_trigs) current_cost = cost;
-        if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_tail_trigs = tail_trigs; }
-      }
-      log("Best TAIL_TRIGS is %u.  Default TAIL_TRIGS is 2.\n", best_tail_trigs);
-      configsUpdate(current_cost, best_cost, 0.003, "TAIL_TRIGS", best_tail_trigs, newConfigKeyVals, suggestedConfigKeyVals);
-      args->flags["TAIL_TRIGS"] = to_string(best_tail_trigs);
-    }
-
     // Find best TAIL_TRIGS31 setting
     if (time_NTTs && !minimal) {
       FFTConfig fft{defaultNTTShape, 202, CARRY_AUTO};
@@ -1136,11 +1432,12 @@ void Tune::tune() {
       u64 const exponent = primes.prevPrime(fft.maxExp());
       u32 best_tail_trigs = 0;
       u32 const current_tail_trigs = args->value("TAIL_TRIGS31", 0);
+      KernelClock clock{"REGTS31"};
       double best_cost = -1.0;
       double current_cost = -1.0;
       for (u32 const tail_trigs : {0, 1}) {
         args->flags["TAIL_TRIGS31"] = to_string(tail_trigs);
-        double const cost = timeOption(exponent, fft, quick);
+        double const cost = timeOption(exponent, fft, quick, nullptr, &clock);
         log("Time for %12s using TAIL_TRIGS31=%u is %6.1f\n", fft.spec().c_str(), tail_trigs, cost);
         if (tail_trigs == current_tail_trigs) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_tail_trigs = tail_trigs; }
@@ -1157,11 +1454,12 @@ void Tune::tune() {
       u64 const exponent = primes.prevPrime(u64(fft.maxBpw() * 0.95 * fft.shape.size()));   // Back off the maxExp as different settings will have different maxBpw
       u32 best_tail_trigs = 0;
       u32 const current_tail_trigs = args->value("TAIL_TRIGS32", 2);
+      KernelClock clock{"REGTS32"};
       double best_cost = -1.0;
       double current_cost = -1.0;
       for (u32 const tail_trigs : {0, 1, 2}) {
         args->flags["TAIL_TRIGS32"] = to_string(tail_trigs);
-        double const cost = timeOption(exponent, fft, quick);
+        double const cost = timeOption(exponent, fft, quick, nullptr, &clock);
         log("Time for %12s using TAIL_TRIGS32=%u is %6.1f\n", fft.spec().c_str(), tail_trigs, cost);
         if (tail_trigs == current_tail_trigs) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_tail_trigs = tail_trigs; }
@@ -1178,11 +1476,12 @@ void Tune::tune() {
       u64 const exponent = primes.prevPrime(fft.maxExp());
       u32 best_tail_trigs = 0;
       u32 const current_tail_trigs = args->value("TAIL_TRIGS61", 0);
+      KernelClock clock{"REGTS61"};
       double best_cost = -1.0;
       double current_cost = -1.0;
       for (u32 const tail_trigs : {0, 1}) {
         args->flags["TAIL_TRIGS61"] = to_string(tail_trigs);
-        double const cost = timeOption(exponent, fft, quick);
+        double const cost = timeOption(exponent, fft, quick, nullptr, &clock);
         log("Time for %12s using TAIL_TRIGS61=%u is %6.1f\n", fft.spec().c_str(), tail_trigs, cost);
         if (tail_trigs == current_tail_trigs) current_cost = cost;
         if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_tail_trigs = tail_trigs; }
@@ -1190,26 +1489,6 @@ void Tune::tune() {
       log("Best TAIL_TRIGS61 is %u.  Default TAIL_TRIGS61 is 0.\n", best_tail_trigs);
       configsUpdate(current_cost, best_cost, 0.003, "TAIL_TRIGS61", best_tail_trigs, newConfigKeyVals, suggestedConfigKeyVals);
       args->flags["TAIL_TRIGS61"] = to_string(best_tail_trigs);
-    }
-
-    // Find best TABMUL_CHAIN setting
-    if (time_FFTs && !minimal) {
-      FFTConfig const fft{defaultFFTShape, 101, CARRY_AUTO};
-      u64 const exponent = primes.prevPrime(fft.maxExp());
-      u32 best_tabmul_chain = 0;
-      u32 const current_tabmul_chain = args->value("TABMUL_CHAIN", 0);
-      double best_cost = -1.0;
-      double current_cost = -1.0;
-      for (u32 const tabmul_chain : {0, 1}) {
-        args->flags["TABMUL_CHAIN"] = to_string(tabmul_chain);
-        double const cost = timeOption(exponent, fft, quick);
-        log("Time for %12s using TABMUL_CHAIN=%u is %6.1f\n", fft.spec().c_str(), tabmul_chain, cost);
-        if (tabmul_chain == current_tabmul_chain) current_cost = cost;
-        if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_tabmul_chain = tabmul_chain; }
-      }
-      log("Best TABMUL_CHAIN is %u.  Default TABMUL_CHAIN is 0.\n", best_tabmul_chain);
-      configsUpdate(current_cost, best_cost, 0.003, "TABMUL_CHAIN", best_tabmul_chain, newConfigKeyVals, suggestedConfigKeyVals);
-      args->flags["TABMUL_CHAIN"] = to_string(best_tabmul_chain);
     }
 
     // Find best TABMUL_CHAIN31 setting
@@ -1231,27 +1510,6 @@ void Tune::tune() {
       log("Best TABMUL_CHAIN31 is %u.  Default TABMUL_CHAIN31 is 0.\n", best_tabmul_chain);
       configsUpdate(current_cost, best_cost, 0.003, "TABMUL_CHAIN31", best_tabmul_chain, newConfigKeyVals, suggestedConfigKeyVals);
       args->flags["TABMUL_CHAIN31"] = to_string(best_tabmul_chain);
-    }
-
-    // Find best TABMUL_CHAIN32 setting
-    if (time_NTTs && time_FP32 && !minimal) {
-      FFTConfig fft{defaultNTTShape, 202, CARRY_AUTO};
-      if (!fft.FFT_FP32) fft = FFTConfig(rangeShape(FFT3261, 202, FFTShape(FFT3261, 512, 8, 512)), 202, CARRY_AUTO);
-      u64 const exponent = primes.prevPrime(u64(fft.maxBpw() * 0.95 * fft.shape.size()));   // Back off the maxExp as different settings will have different maxBpw
-      u32 best_tabmul_chain = 0;
-      u32 const current_tabmul_chain = args->value("TABMUL_CHAIN32", 0);
-      double best_cost = -1.0;
-      double current_cost = -1.0;
-      for (u32 const tabmul_chain : {0, 1}) {
-        args->flags["TABMUL_CHAIN32"] = to_string(tabmul_chain);
-        double const cost = timeOption(exponent, fft, quick);
-        log("Time for %12s using TABMUL_CHAIN32=%u is %6.1f\n", fft.spec().c_str(), tabmul_chain, cost);
-        if (tabmul_chain == current_tabmul_chain) current_cost = cost;
-        if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_tabmul_chain = tabmul_chain; }
-      }
-      log("Best TABMUL_CHAIN32 is %u.  Default TABMUL_CHAIN32 is 0.\n", best_tabmul_chain);
-      configsUpdate(current_cost, best_cost, 0.003, "TABMUL_CHAIN32", best_tabmul_chain, newConfigKeyVals, suggestedConfigKeyVals);
-      args->flags["TABMUL_CHAIN32"] = to_string(best_tabmul_chain);
     }
 
     // Find best CMUL61WHERE setting:  time 0 and each table's digit alone (1, 10, 100).  Taking the digits as independent, the best setting
@@ -1306,84 +1564,56 @@ void Tune::tune() {
       args->flags["MODM31"] = to_string(best_modm31);
     }
 
-    // Find best UNROLL_W setting
-    if (!minimal) {
-      FFTConfig const fft{*defaultShape, variant, CARRY_AUTO};
-      u64 const exponent = primes.prevPrime(fft.maxExp());
-      u32 best_unroll_w = 0;
-      u32 const current_unroll_w = args->value("UNROLL_W", 1);
-      double best_cost = -1.0;
-      double current_cost = -1.0;
-      for (u32 const unroll_w : {0, 1}) {
-        args->flags["UNROLL_W"] = to_string(unroll_w);
-        double const cost = timeOption(exponent, fft, quick);
-        log("Time for %12s using UNROLL_W=%u is %6.1f\n", fft.spec().c_str(), unroll_w, cost);
-        if (unroll_w == current_unroll_w) current_cost = cost;
-        if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_unroll_w = unroll_w; }
+    // Find the best value, 0 or 1, of an option that has a setting for the width and one for the height.  The width's only changes carryFused
+    // and the height's only tailSquare, so the same two timings serve both.
+    auto timePair = [&](const char* name, u32 dflt, FFTConfig fft, u64 exponent, bool doW, bool doH, const std::function<void()>& changed = {}) {
+      array<string, 2> const keys{name + "_W"s, name + "_H"s};
+      array<bool, 2> const doIt{doW, doH};
+      array<const char*, 2> const kernelKeys{"REGCF", "REGTS"};
+      array<array<double, 2>, 2> cost{};         // by width / height and value
+      array<u32, 2> current{};
+      auto const set = [&](u32 k, u32 value) {
+        args->flags[keys[k]] = to_string(value);
+        if (changed) { changed(); }
+      };
+      for (u32 const k : {0, 1}) { current[k] = args->value(keys[k], dflt); }
+      bool together = doW && doH && workers == 1;
+      if (together) {
+        array<KernelTimes, 2> kernels;
+        array<double, 2> whole{};
+        for (u32 const v : {0, 1}) {
+          for (u32 const k : {0, 1}) { set(k, v); }
+          whole[v] = timeConfig(exponent, shared, fft, knownWmul(fft), quick, nullptr, {}, &kernels[v]);
+        }
+        for (u32 const k : {0, 1}) {
+          double const us0 = kernelUs(kernels[0], {kernelKeys[k]}), us1 = kernelUs(kernels[1], {kernelKeys[k]});
+          if (!std::isfinite(whole[0]) || !std::isfinite(whole[1]) || us0 <= 0 || us1 <= 0) { together = false; }
+          cost[k] = {whole[0], whole[0] - us0 + us1};
+          set(k, current[k]);
+        }
       }
-      log("Best UNROLL_W is %u.  Default UNROLL_W is 1.\n", best_unroll_w);
-      configsUpdate(current_cost, best_cost, 0.003, "UNROLL_W", best_unroll_w, newConfigKeyVals, suggestedConfigKeyVals);
-      args->flags["UNROLL_W"] = to_string(best_unroll_w);
-    }
-
-    // Find best UNROLL_H setting
-    if (!minimal) {
-      FFTConfig const fft{*defaultShape, variant, CARRY_AUTO};
-      u64 const exponent = primes.prevPrime(fft.maxExp());
-      u32 best_unroll_h = 0;
-      u32 const current_unroll_h = args->value("UNROLL_H", 1);
-      double best_cost = -1.0;
-      double current_cost = -1.0;
-      for (u32 const unroll_h : {0, 1}) {
-        args->flags["UNROLL_H"] = to_string(unroll_h);
-        double const cost = timeOption(exponent, fft, quick);
-        log("Time for %12s using UNROLL_H=%u is %6.1f\n", fft.spec().c_str(), unroll_h, cost);
-        if (unroll_h == current_unroll_h) current_cost = cost;
-        if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_unroll_h = unroll_h; }
+      for (u32 const k : {0, 1}) {
+        if (!doIt[k]) { continue; }
+        KernelClock clock{kernelKeys[k]};
+        for (u32 const v : {0, 1}) {
+          if (!together) {
+            set(k, v);
+            cost[k][v] = timeOption(exponent, fft, quick, nullptr, &clock);
+          }
+          log("Time for %12s using %s=%u is %6.1f\n", fft.spec().c_str(), keys[k].c_str(), v, cost[k][v]);
+        }
+        u32 const best = cost[k][1] < cost[k][0];
+        log("Best %s is %u.  Default %s is %u.\n", keys[k].c_str(), best, keys[k].c_str(), dflt);
+        configsUpdate(cost[k][current[k] != 0], cost[k][best], 0.003, keys[k].c_str(), best, newConfigKeyVals, suggestedConfigKeyVals);
+        set(k, best);
       }
-      log("Best UNROLL_H is %u.  Default UNROLL_H is 1.\n", best_unroll_h);
-      configsUpdate(current_cost, best_cost, 0.003, "UNROLL_H", best_unroll_h, newConfigKeyVals, suggestedConfigKeyVals);
-      args->flags["UNROLL_H"] = to_string(best_unroll_h);
-    }
+    };
 
-    // Find best 256RADIX8_W setting.  It only matters at a width of 256, so time the default shape with width and height 256.
+    // Find best 256RADIX8_W and 256RADIX8_H settings.  They only matter at a width / height of 256, so time the default shape with those.
+    // FP64:  variant 4, which both radixes have and which is close to the fastest.  Radix 8 has a lower max exponent for some variants.
     if (!minimal) {
       FFTConfig const fft{FFTShape(defaultShape->fft_type, 256, defaultShape->middle, 256), variant, CARRY_AUTO};
-      u64 const exponent = primes.prevPrime(fft.maxExp());
-      u32 best_radix8_w = 0;
-      u32 const current_radix8_w = args->value("256RADIX8_W", 0);
-      double best_cost = -1.0;
-      double current_cost = -1.0;
-      for (u32 const radix8_w : {0, 1}) {
-        args->flags["256RADIX8_W"] = to_string(radix8_w);
-        double const cost = timeOption(exponent, fft, quick);
-        log("Time for %12s using 256RADIX8_W=%u is %6.1f\n", fft.spec().c_str(), radix8_w, cost);
-        if (radix8_w == current_radix8_w) current_cost = cost;
-        if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_radix8_w = radix8_w; }
-      }
-      log("Best 256RADIX8_W is %u.  Default 256RADIX8_W is 0.\n", best_radix8_w);
-      configsUpdate(current_cost, best_cost, 0.003, "256RADIX8_W", best_radix8_w, newConfigKeyVals, suggestedConfigKeyVals);
-      args->flags["256RADIX8_W"] = to_string(best_radix8_w);
-    }
-
-    // Find best 256RADIX8_H setting.  It only matters at a height of 256, so time the default shape with height and width 256.
-    if (!minimal) {
-      FFTConfig const fft{FFTShape(defaultShape->fft_type, 256, defaultShape->middle, 256), variant, CARRY_AUTO};
-      u64 const exponent = primes.prevPrime(fft.maxExp());
-      u32 best_radix8_h = 0;
-      u32 const current_radix8_h = args->value("256RADIX8_H", 0);
-      double best_cost = -1.0;
-      double current_cost = -1.0;
-      for (u32 const radix8_h : {0, 1}) {
-        args->flags["256RADIX8_H"] = to_string(radix8_h);
-        double const cost = timeOption(exponent, fft, quick);
-        log("Time for %12s using 256RADIX8_H=%u is %6.1f\n", fft.spec().c_str(), radix8_h, cost);
-        if (radix8_h == current_radix8_h) current_cost = cost;
-        if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_radix8_h = radix8_h; }
-      }
-      log("Best 256RADIX8_H is %u.  Default 256RADIX8_H is 0.\n", best_radix8_h);
-      configsUpdate(current_cost, best_cost, 0.003, "256RADIX8_H", best_radix8_h, newConfigKeyVals, suggestedConfigKeyVals);
-      args->flags["256RADIX8_H"] = to_string(best_radix8_h);
+      timePair("256RADIX8", 0, fft, primes.prevPrime(u64(fft.maxExp() * 0.98)), true, true, [&] { args->setBpwRadix8(); });
     }
 
     // A Minimal tune sets ZEROHACK_W, ZEROHACK_H, L1CUDA and TAIL_KERNELS to the values expected to be best
@@ -1395,68 +1625,6 @@ void Tune::tune() {
     if (minimal) {
       untimed("ZEROHACK_W", 1);
       untimed("ZEROHACK_H", 1);
-    }
-
-    // Find best ZEROHACK_W setting
-    if (!minimal) {
-      FFTConfig const fft{*defaultShape, variant, CARRY_AUTO};
-      u64 const exponent = primes.prevPrime(fft.maxExp());
-      u32 best_zerohack_w = 0;
-      u32 const current_zerohack_w = args->value("ZEROHACK_W", 1);
-      double best_cost = -1.0;
-      double current_cost = -1.0;
-      for (u32 const zerohack_w : {0, 1}) {
-        args->flags["ZEROHACK_W"] = to_string(zerohack_w);
-        double const cost = timeOption(exponent, fft, quick);
-        log("Time for %12s using ZEROHACK_W=%u is %6.1f\n", fft.spec().c_str(), zerohack_w, cost);
-        if (zerohack_w == current_zerohack_w) current_cost = cost;
-        if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_zerohack_w = zerohack_w; }
-      }
-      log("Best ZEROHACK_W is %u.  Default ZEROHACK_W is 1.\n", best_zerohack_w);
-      configsUpdate(current_cost, best_cost, 0.003, "ZEROHACK_W", best_zerohack_w, newConfigKeyVals, suggestedConfigKeyVals);
-      args->flags["ZEROHACK_W"] = to_string(best_zerohack_w);
-    }
-
-    // Find best ZEROHACK_H setting
-    if (!minimal) {
-      FFTConfig const fft{*defaultShape, variant, CARRY_AUTO};
-      u64 const exponent = primes.prevPrime(fft.maxExp());
-      u32 best_zerohack_h = 0;
-      u32 const current_zerohack_h = args->value("ZEROHACK_H", 1);
-      double best_cost = -1.0;
-      double current_cost = -1.0;
-      for (u32 const zerohack_h : {0, 1}) {
-        args->flags["ZEROHACK_H"] = to_string(zerohack_h);
-        double const cost = timeOption(exponent, fft, quick);
-        log("Time for %12s using ZEROHACK_H=%u is %6.1f\n", fft.spec().c_str(), zerohack_h, cost);
-        if (zerohack_h == current_zerohack_h) current_cost = cost;
-        if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_zerohack_h = zerohack_h; }
-      }
-      log("Best ZEROHACK_H is %u.  Default ZEROHACK_H is 1.\n", best_zerohack_h);
-      configsUpdate(current_cost, best_cost, 0.003, "ZEROHACK_H", best_zerohack_h, newConfigKeyVals, suggestedConfigKeyVals);
-      args->flags["ZEROHACK_H"] = to_string(best_zerohack_h);
-    }
-
-    // Find best WMUL setting
-    if (true && defaultShape->width != 4096) {
-      FFTConfig const fft{*defaultShape, variant, CARRY_AUTO};
-      u64 const exponent = primes.prevPrime(fft.maxExp());
-      u32 best_wmul = 0;
-      u32 const current_wmul = args->value("WMUL", 2);
-      double best_cost = -1.0;
-      double current_cost = -1.0;
-      for (u32 const wmul : {1, 2, 4}) {
-        args->flags["WMUL"] = to_string(wmul);
-        // A WMUL this FFT or device cannot use is lowered (e.g. 4 to 2 for a 1K width).  Score and save the value that ran.
-        u32 used = wmul;
-        double const cost = timeOption(exponent, fft, quick, &used);
-        log("Time for %12s using WMUL=%u is %6.1f\n", fft.spec().c_str(), used, cost);
-        if (wmul == current_wmul) current_cost = cost;
-        if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_wmul = used; }
-      }
-      log("Best WMUL is %u.  Default WMUL is 2.\n", best_wmul);
-      configsUpdate(current_cost, best_cost, 0.000, "WMUL", best_wmul, newConfigKeyVals, suggestedConfigKeyVals);
-      args->flags["WMUL"] = to_string(best_wmul);
     }
 
     // Find best CUDA compiler options
@@ -1558,6 +1726,75 @@ void Tune::tune() {
       args->flags["TAIL_KERNELS"] = to_string(best_tail_kernels);
     }
 
+    // The FP64 options.  First the fastest variants, with ZEROHACK on, which is faster nearly everywhere (without it variant 304 was 7%
+    // slower on a Radeon Pro VII).
+    u32 fp64Variant = 404;
+    if (time_FFTs && !minimal) {
+      map<string, int> current;
+      for (const char* key : {"ZEROHACK_W", "ZEROHACK_H"}) {
+        current[key] = args->value(key, 1);
+        args->flags[key] = "1";
+      }
+      fp64Variant = fastestVariant(defaultFFTShape, quick);
+      for (const auto& [key, value] : current) { args->flags[key] = to_string(value); }
+      log("Timing the FP64 options on %s\n", FFTConfig{defaultFFTShape, fp64Variant, CARRY_AUTO}.spec().c_str());
+    }
+
+    // Find best ZEROHACK_W and ZEROHACK_H settings, on an FP64 FFT if there are any:  an NTT ran at the same speed with and without
+    if (!minimal) {
+      FFTConfig const fft = time_FFTs ? FFTConfig{defaultFFTShape, fp64Variant, CARRY_AUTO} : FFTConfig{defaultNTTShape, 202, CARRY_AUTO};
+      timePair("ZEROHACK", 1, fft, primes.prevPrime(fft.maxExp()), true, true);
+    }
+
+    // Find best UNROLL_W and UNROLL_H settings.  The FP64 variants above 1 have no loop to unroll.
+    if (!minimal) {
+      bool const ntt = defaultShape == &defaultNTTShape;
+      FFTConfig const fft{*defaultShape, ntt ? 202 : fp64Variant, CARRY_AUTO};
+      bool const doW = ntt || variant_W(fp64Variant) <= 1, doH = ntt || variant_H(fp64Variant) <= 1;
+      if (doW || doH) { timePair("UNROLL", 1, fft, primes.prevPrime(fft.maxExp()), doW, doH); }
+    }
+
+    // Find best TAIL_TRIGS setting
+    if (time_FFTs && !minimal) {
+      FFTConfig const fft{defaultFFTShape, fp64Variant, CARRY_AUTO};
+      u64 const exponent = primes.prevPrime(fft.maxExp());
+      u32 best_tail_trigs = 0;
+      u32 const current_tail_trigs = args->value("TAIL_TRIGS", 2);
+      KernelClock clock{"REGTS64"};
+      double best_cost = -1.0;
+      double current_cost = -1.0;
+      for (u32 const tail_trigs : {0, 1, 2}) {
+        args->flags["TAIL_TRIGS"] = to_string(tail_trigs);
+        double const cost = timeOption(exponent, fft, quick, nullptr, &clock);
+        log("Time for %12s using TAIL_TRIGS=%u is %6.1f\n", fft.spec().c_str(), tail_trigs, cost);
+        if (tail_trigs == current_tail_trigs) current_cost = cost;
+        if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_tail_trigs = tail_trigs; }
+      }
+      log("Best TAIL_TRIGS is %u.  Default TAIL_TRIGS is 2.\n", best_tail_trigs);
+      configsUpdate(current_cost, best_cost, 0.003, "TAIL_TRIGS", best_tail_trigs, newConfigKeyVals, suggestedConfigKeyVals);
+      args->flags["TAIL_TRIGS"] = to_string(best_tail_trigs);
+    }
+
+    // Find best TABMUL_CHAIN setting.  Only variant 1 uses it.
+    if (time_FFTs && !minimal && (variant_W(fp64Variant) == 1 || variant_H(fp64Variant) == 1)) {
+      FFTConfig const fft{defaultFFTShape, fp64Variant, CARRY_AUTO};
+      u64 const exponent = primes.prevPrime(fft.maxExp());
+      u32 best_tabmul_chain = 0;
+      u32 const current_tabmul_chain = args->value("TABMUL_CHAIN", 0);
+      double best_cost = -1.0;
+      double current_cost = -1.0;
+      for (u32 const tabmul_chain : {0, 1}) {
+        args->flags["TABMUL_CHAIN"] = to_string(tabmul_chain);
+        double const cost = timeOption(exponent, fft, quick);
+        log("Time for %12s using TABMUL_CHAIN=%u is %6.1f\n", fft.spec().c_str(), tabmul_chain, cost);
+        if (tabmul_chain == current_tabmul_chain) current_cost = cost;
+        if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_tabmul_chain = tabmul_chain; }
+      }
+      log("Best TABMUL_CHAIN is %u.  Default TABMUL_CHAIN is 0.\n", best_tabmul_chain);
+      configsUpdate(current_cost, best_cost, 0.003, "TABMUL_CHAIN", best_tabmul_chain, newConfigKeyVals, suggestedConfigKeyVals);
+      args->flags["TABMUL_CHAIN"] = to_string(best_tabmul_chain);
+    }
+
     // Output new settings to config.txt
     CycleFile configFile{"config.txt"};   // replaces the settings saved so far (savePartialConfig) when done
     File& config = *configFile;
@@ -1601,30 +1838,19 @@ void Tune::tune() {
   // These should be computed automatically and saved in the tune.txt or config.txt file.
   // Tune.txt file should have a version number.
 
-  // A command line option to run more combinations (higher number skips more combos)
-  int skip_some_WH_variants = 1;                // 0 = skip nothing, 1 = skip slower widths/heights unless they have better Z, 2 = only run fastest widths/heights
-
   // The width = height = 512 FFT shape is so good, we probably don't need to time the width = 1024, height = 256 shape.  Even more true for 2K and 256!
   bool skip_2K_256 = true;
   bool skip_2K_512 = true;
-
-// make command line args for this? 
-skip_some_WH_variants = 2;   // should default be 1??
-
-  // For each width, time the 001, 101, and 201 FP64 variants to find the fastest width variant.
-  // In an ideal world we'd use the -time feature and look at the kCarryFused timing.  Then we'd save this info in config.txt or tune.txt.
-  map<int, u32> fastest_width_variants;
-
-  // For each height, time the 100, 101, and 102 FP64 variants to find the fastest height variant.
-  // In an ideal world we'd use the -time feature and look at the tailSquare timing.  Then we'd save this info in config.txt or tune.txt.
-  map<int, u32> fastest_height_variants;
 
   vector<TuneEntry> results = TuneEntry::readTuneFile(*args);
   set<string> oldSpecs;
   for (const TuneEntry& e : results) { oldSpecs.insert(e.fft.spec()); }
   set<string> addedSpecs;                       // the entries this run added (the register limits are tuned for these)
 
+  // The config.txt settings above were timed with the error check
+  CheckTimings const checks{!fast};
   RegLimits const sm = regLimits(shared.context->deviceId());
+  vector<TuneEntry> sweptNtts;      // every NTT timed below, for the near ties
 
   // Time FFT shapes smallest-to-largest exponent handled
   std::ranges::stable_sort(shapes, [](const FFTShape& a, const FFTShape& b) { return a.maxExp() < b.maxExp(); });
@@ -1642,8 +1868,8 @@ skip_some_WH_variants = 2;   // should default be 1??
   if (!level.empty()) {
     u32 const n = fftPhaseTimings({.fp64 = time_FFTs, .ntt = time_NTTs, .fp6431 = time_FFT6431 != 0, .fp32 = time_FP32 != 0,
                                    .k1k256 = time_1K_256 != 0, .m61 = time_M61 != 0, .pfa = time_PFA != 0, .minimal = minimal,
-                                   .variant0 = VARIANT0, .minExp = min_exponent, .maxExp = max_exponent});
-    logRemaining(n, noRegs ? 0 : n / 3, robust && (time_FFTs || time_FFT6431), isAmdGpu(shared.context->deviceId()));
+                                   .variant0 = variant0, .minExp = min_exponent, .maxExp = max_exponent});
+    logRemaining(n, noRegs ? 0 : n / 3, time_variants && (time_FFTs || time_FFT6431), isAmdGpu(shared.context->deviceId()));
   }
 
   // Loop through all possible FFT shapes
@@ -1674,132 +1900,61 @@ skip_some_WH_variants = 2;   // should default be 1??
     }
 
     // Time an exponent that's good for all variants and carry-config.
-    u64 const exponent = primes.prevPrime(FFTConfig{shape, shape.width <= 1024 ? 0u : 100u, CARRY_32}.maxExp());
-    u32 adjusted_quick = (exponent < 50000000) ? quick - 1 : (exponent < 170000000) ? quick : (exponent < 350000000) ? quick + 1 : quick + 2;
-    adjusted_quick = std::max<u32>(adjusted_quick, 1);
-    adjusted_quick = std::min<u32>(adjusted_quick, 10);
+    u64 const exponent = primes.prevPrime(commonExp(shape));
 
-    // Loop through all possible variants
-    for (u32 variant = 0; variant <= LAST_VARIANT; variant = next_variant (variant)) {
+    // Reject shapes that won't be used to test exponents in the user's desired range.
+    // We need to test significantly higher than max_exponent in search of a favored FFT shape that produces the best timing.
+    auto const inRange = [&](const FFTConfig& fft) { return fft.maxExp() >= min_exponent && fft.maxExp() <= 1.2 * max_exponent; };
+    bool const isFp64 = FFTConfig{shape, 202, CARRY_AUTO}.FFT_FP64;
+    if (!inRange(FFTConfig{shape, 505, CARRY_AUTO}) && !inRange(FFTConfig{shape, isFp64 ? 303u : 202u, CARRY_AUTO})) { continue; }
 
-      // Only FP64 code supports variants.  Middle variant 1 (more accurate, slower) is timed after this sweep, only for the variants
-      // that earned an entry.
-      if (variant != 202 && !FFTConfig{shape, variant, CARRY_AUTO}.FFT_FP64) continue;
-      if (variant_M(variant) == 1) continue;
+    // If only one shape was specified on the command line, time it.  This lets the user time any shape, including non-favored ones.
+    if (shapes.size() > 1) {
+      // Skip less-favored shapes
+      if (!shape.isFavoredShape()) continue;
 
-      // Only AMD GPUs profitably support variant zero (BCAST) and only if width <= 1024.  CLANG doesn't support builtins.  Have NO_ASM bypass variant zero.
-      // nVidia now supports variant zero, but is slower on TitanV
-      if (variant_W(variant) == 0) {
-        if (!VARIANT0) continue;
-        if (!shape.hasVariant0W(shared.args->radix8At256(false))) continue;
+      // Skip some combinations that are unlikely to be fruitful
+      if (shape.width == 256 && shape.height == 2048 && skip_2K_256) continue;
+      if (shape.width == 2048 && shape.height == 256 && skip_2K_256) continue;
+      if (shape.width == 512 && shape.height == 2048 && skip_2K_512) continue;
+      if (shape.width == 2048 && shape.height == 512 && skip_2K_512) continue;
+    }
+
+    // Only FP64 code has many variants.  Here an FP64 shape is timed with the fastest variants for its width and height.  The others, among
+    // them middle variant 1 (more accurate, slower), are timed after this sweep, only for the shapes that earned an entry.
+    u32 const variant = isFp64 ? fastestVariant(shape, quick) : 202;
+    if (isFp64 && !inRange(FFTConfig{shape, variant, CARRY_AUTO})) { continue; }
+    vector<KeyVal> const uses = wmulUses(FFTConfig{shape, variant, CARRY_AUTO}, quick);
+
+    // FP32's accurate variant has a higher max exponent than its variant 1, and is up to 3% slower
+    vector<FFTConfig> toTime{{shape, variant, shape.fft_type == FFT64 ? CARRY_32 : CARRY_AUTO}};
+    if (toTime[0].FFT_FP32) { toTime.emplace_back(shape, 505, CARRY_AUTO); }
+    if (shape.fft_type == FFT64) {
+      // We need to test both carry-32 and carry-64 only when the carry transition is within the BPW range.
+      if (FFTConfig{shape, variant, CARRY_64}.maxBpw() > FFTConfig{shape, variant, CARRY_32}.maxBpw()) {
+        toTime.emplace_back(shape, variant, CARRY_64);
       }
+    }
 
-      // Only AMD GPUs profitably support variant zero (BCAST) and only if height <= 1024.
-      // nVidia now supports variant zero, but is slower on TitanV
-      if (variant_H(variant) == 0) {
-        if (!VARIANT0) continue;
-        if (!shape.hasVariant0H(shared.args->radix8At256(true))) continue;
+    double cost1 = 0;     // FP32 variant 1's time
+    for (const FFTConfig& fft : toTime) {
+      // Not when a larger FFT is faster than about what the accurate variant will take
+      if (fft.FFT_FP32 && cost1 != 0 && !(std::isfinite(cost1) && TuneEntry{cost1 * 0.98, fft, uses}.willUpdate(results))) { continue; }
+      double const cost = timeConfig(exponent, shared, fft, {}, quick, nullptr, uses);
+      if (fft.FFT_FP32 && cost1 == 0) { cost1 = cost; }
+      TuneEntry entry{cost, fft, uses};
+      // -tune fine: an FFT that earns a tune.txt entry, or comes within fine_pct of one, gets its best register limits.  Then it
+      // has to earn the entry with them.
+      if (fine_pct > 0 && std::isfinite(cost) && TuneEntry{cost * (1 - fine_pct / 100), fft, {}}.willUpdate(results)) {
+        log("~ %6.1f %12s %9" PRIu64 " is within %g%% of a tune.txt entry: tuning its register limits\n", cost, fft.spec().c_str(), fft.maxExp(), fine_pct);
+        entry = retuneEntry(entry, quick, sm);
       }
-
-      // Reject shapes that won't be used to test exponents in the user's desired range.
-      // We need to test significantly higher than max_exponent in search of a favored FFT shape that produces the best timing.
-      {
-        FFTConfig const fft{shape, variant, CARRY_AUTO};
-        if (fft.maxExp() < min_exponent) continue;
-        if (fft.maxExp() > 1.2*max_exponent) continue;
-      }
-
-      // If only one shape was specified on the command line, time it.  This lets the user time any shape, including non-favored ones.
-      if (shapes.size() > 1) {
-
-        // Skip less-favored shapes
-        if (!shape.isFavoredShape()) continue;
-
-        // Skip some combinations that are unlikely to be fruitful
-        if (shape.width == 256 && shape.height == 2048 && skip_2K_256) continue;
-        if (shape.width == 2048 && shape.height == 256 && skip_2K_256) continue;
-        if (shape.width == 512 && shape.height == 2048 && skip_2K_512) continue;
-        if (shape.width == 2048 && shape.height == 512 && skip_2K_512) continue;
-
-        // Skip variants where width or height are not using the fastest variant.
-        // NOTE: We ought to offer a tune=option where we also test more accurate variants to extend the FFT's max exponent.
-        if (skip_some_WH_variants && FFTConfig{shape, variant, CARRY_AUTO}.FFT_FP64) {
-          u32 fastest_width = 1;
-          if (auto it = fastest_width_variants.find(shape.width); it != fastest_width_variants.end()) {
-            fastest_width = it->second;
-          } else {
-            FFTShape const test = FFTShape(FFT64, shape.width, 12, 256);
-            double cost, min_cost = -1.0;
-            for (u32 w = 0; w < N_VARIANT_W; w++) {
-              if (w == 0 && !VARIANT0) continue;
-              if (w == 0 && !test.hasVariant0W(shared.args->radix8At256(false))) continue;
-              FFTConfig const fft{test, variant_WMH (w, 0, 1), CARRY_32};
-              cost = timeConfig(primes.prevPrime(fft.maxExp()), shared, fft, {}, adjusted_quick);
-              log("Fast width search %6.1f %12s\n", cost, fft.spec().c_str());
-              if (min_cost < 0.0 || cost < min_cost) { min_cost = cost; fastest_width = w; }
-            }
-            fastest_width_variants[shape.width] = fastest_width;
-          }
-          if (skip_some_WH_variants == 2 && variant_W(variant) != fastest_width) continue;
-          if (skip_some_WH_variants == 1 &&
-              FFTConfig{shape, variant, CARRY_32}.maxBpw() <
-                  FFTConfig{shape, variant_WMH (fastest_width, variant_M(variant), variant_H(variant)), CARRY_32}.maxBpw()) continue;
-        }
-        if (skip_some_WH_variants && FFTConfig{shape, variant, CARRY_AUTO}.FFT_FP64) {
-          u32 fastest_height = 1;
-          if (auto it = fastest_height_variants.find(shape.height); it != fastest_height_variants.end()) {
-            fastest_height = it->second;
-          } else {
-            FFTShape const test = FFTShape(FFT64, shape.height, 12, shape.height);
-            double cost, min_cost = -1.0;
-            for (u32 h = 0; h < N_VARIANT_H; h++) {
-              if (h == 0 && !VARIANT0) continue;
-              if (h == 0 && !test.hasVariant0H(shared.args->radix8At256(true))) continue;
-              FFTConfig const fft{test, variant_WMH (1, 0, h), CARRY_32};
-              cost = timeConfig(primes.prevPrime(fft.maxExp()), shared, fft, {}, quick);
-              log("Fast height search %6.1f %12s\n", cost, fft.spec().c_str());
-              if (min_cost < 0.0 || cost < min_cost) { min_cost = cost; fastest_height = h; }
-            }
-            fastest_height_variants[shape.height] = fastest_height;
-          }
-          if (skip_some_WH_variants == 2 && variant_H(variant) != fastest_height) continue;
-          if (skip_some_WH_variants == 1 &&
-              FFTConfig{shape, variant, CARRY_32}.maxBpw() <
-                  FFTConfig{shape, variant_WMH (variant_W(variant), variant_M(variant), fastest_height), CARRY_32}.maxBpw()) continue;
-        }
-      }
-
-//GW: If variant is specified on command line, time it (and only it)??  Or an option to only time one variant number??
-
-      vector carryToTest{CARRY_AUTO};
-      if (shape.fft_type == FFT64) {
-        carryToTest[0] = CARRY_32;
-        // We need to test both carry-32 and carry-64 only when the carry transition is within the BPW range.
-        if (FFTConfig{shape, variant, CARRY_64}.maxBpw() > FFTConfig{shape, variant, CARRY_32}.maxBpw()) {
-          carryToTest.push_back(CARRY_64);
-        }
-      }
-
-      for (auto carry : carryToTest) {
-        FFTConfig const fft{shape, variant, carry};
-
-        // Skip middle = 1, CARRY_32 if maximum exponent would be the same as middle = 0, CARRY_32
-        if (variant_M(variant) > 0 && carry == CARRY_32 && fft.maxExp() <= FFTConfig{shape, variant - 10, CARRY_32}.maxExp()) continue;
-
-        double const cost = timeConfig(exponent, shared, fft, {}, quick);
-        TuneEntry entry{cost, fft, {}};
-        // -tune fine: an FFT that earns a tune.txt entry, or comes within fine_pct of one, gets its best register limits.  Then it
-        // has to earn the entry with them.
-        if (fine_pct > 0 && std::isfinite(cost) && TuneEntry{cost * (1 - fine_pct / 100), fft, {}}.willUpdate(results)) {
-          log("~ %6.1f %12s %9" PRIu64 " is within %g%% of a tune.txt entry: tuning its register limits\n", cost, fft.spec().c_str(), fft.maxExp(), fine_pct);
-          entry = retuneEntry(entry, quick, sm);
-        }
-        bool const isUseful = std::isfinite(entry.cost) && entry.update(results);
-        log("%c %6.1f %12s %9" PRIu64 "\n", isUseful ? '*' : ' ', entry.cost, fft.spec().c_str(), fft.maxExp());
-        if (isUseful) {
-          TuneEntry::writeTuneFile(results);
-          addedSpecs.insert(fft.spec());
-        }
+      if (!fft.FFT_FP64 && std::isfinite(cost)) { sweptNtts.push_back(entry); }
+      bool const isUseful = std::isfinite(entry.cost) && entry.update(results);
+      log("%c %6.1f %12s %9" PRIu64 "\n", isUseful ? '*' : ' ', entry.cost, fft.spec().c_str(), fft.maxExp());
+      if (isUseful) {
+        TuneEntry::writeTuneFile(results);
+        addedSpecs.insert(fft.spec());
       }
     }
   }
@@ -1823,10 +1978,25 @@ skip_some_WH_variants = 2;   // should default be 1??
   };
   pruneAbove();
 
+  // The NTTs that missed an entry by so little that their own settings (NTT_WEIGHT_TABLE, TILE64, MULTI_Q=2 ...) may win it, which are worth
+  // up to 10%.  On an RTX 5080 4:512:6:512 lost to 4:256:12:512 by 0.4% here and was 4% faster once both were tuned.
+  vector<TuneEntry> nearTies;
+  if (fine_pct == 0 && !noRegs) {
+    for (const TuneEntry& t : sweptNtts) {
+      bool const has = std::ranges::any_of(results, [&](const TuneEntry& e) { return e.fft.spec() == t.fft.spec(); });
+      TuneEntry const better{t.cost * (1 - NEAR_TIE), t.fft, t.uses};
+      if (has || !better.willUpdate(results)) { continue; }
+      // Above max_exponent only one entry is kept:  this one has to beat it
+      if (!results.empty() && results.back().fft.maxExp() >= max_exponent && t.fft.maxExp() > results.back().fft.maxExp()
+          && better.cost >= results.back().cost) { continue; }
+      nearTies.push_back(t);
+    }
+  }
+
   // Middle variant 1 handles a slightly higher max exponent than middle variant 0, usually at a small cost (on a TITAN V about 1%
   // in the middle kernels).  Time it for the middle variant 0 FFTs below max_exponent that earned an entry above: it may earn the
-  // next one.
-  {
+  // next one.  (With the variants, below, it is one of them.)
+  if (!time_variants) {
     vector<FFTConfig> m1;
     for (const TuneEntry& e : results) {
       FFTConfig const& fft = e.fft;
@@ -1837,11 +2007,10 @@ skip_some_WH_variants = 2;   // should default be 1??
     }
     if (!m1.empty()) { log("Timing middle variant 1 of the %u new tune.txt entries with middle variant 0\n", u32(m1.size())); }
     for (const FFTConfig& fft : m1) {
-      u64 const exponent = primes.prevPrime(FFTConfig{fft.shape, fft.shape.width <= 1024 ? 0u : 100u, CARRY_32}.maxExp());
-      u32 adjusted_quick = (exponent < 50000000) ? quick - 1 : (exponent < 170000000) ? quick : (exponent < 350000000) ? quick + 1 : quick + 2;
-      adjusted_quick = std::clamp<u32>(adjusted_quick, 1, 10);
-      double const cost = timeConfig(exponent, shared, fft, {}, adjusted_quick);
-      bool const isUseful = std::isfinite(cost) && TuneEntry{cost, fft, {}}.update(results);
+      u64 const exponent = primes.prevPrime(commonExp(fft.shape));
+      vector<KeyVal> const uses = wmulUses(fft, quick);
+      double const cost = timeConfig(exponent, shared, fft, {}, quickFor(exponent, quick), nullptr, uses);
+      bool const isUseful = std::isfinite(cost) && TuneEntry{cost, fft, uses}.update(results);
       log("%c %6.1f %12s %9" PRIu64 "\n", isUseful ? '*' : ' ', cost, fft.spec().c_str(), fft.maxExp());
       if (isUseful) {
         TuneEntry::writeTuneFile(results);
@@ -1851,14 +2020,52 @@ skip_some_WH_variants = 2;   // should default be 1??
   }
   pruneAbove();      // a middle variant 1 may now be the cheapest above max_exponent
 
+  // The other variants of the FP64 shapes that earned an entry.  Again up to 20% above max_exponent, as one of them may be the cheapest that
+  // handles it.
+  if (time_variants) {
+    vector<FFTShape> fp64Shapes;
+    for (const TuneEntry& e : results) {
+      if (addedSpecs.contains(e.fft.spec()) && e.fft.FFT_FP64
+          && std::ranges::none_of(fp64Shapes, [&](const FFTShape& s) { return s.spec() == e.fft.shape.spec(); })) { fp64Shapes.push_back(e.fft.shape); }
+    }
+    if (!fp64Shapes.empty()) {
+      addedSpecs.merge(variantTune(quick, fp64Shapes, min_exponent, max_exponent + max_exponent / 5, addedSpecs));
+      results = TuneEntry::readTuneFile(*args);
+      pruneAbove();
+    }
+  }
+
   // The FFTs were timed with the compiler's default registers.  Now find the best register limits for the entries this run
   // added.  The other entries keep theirs (-tune regs retunes them).  -tune fine has already done this for every FFT that earned an entry.
   // The Minimal and Adequate levels leave them for a later -tune regs.
   if (fine_pct == 0 && !noRegs) { regTune(quick, args->fftSpec.empty() ? vector<FFTShape>{} : shapes, &addedSpecs); }
 
-  // Robust:  the more accurate variants of the FP64 FFTs, as -tune variants
+  // Then the near ties, which have to earn their entry with their best settings
+  if (!nearTies.empty() && !retune.empty()) {
+    log("\n");
+    log("Tuning %u FFTs that missed a tune.txt entry by at most %g%%\n", u32(nearTies.size()), NEAR_TIE * 100);
+    results = TuneEntry::readTuneFile(*args);
+    for (const TuneEntry& t : nearTies) {
+      TuneEntry const entry = checkedEntry(retuneEntry(t, quick, sm), quick, sm);
+      bool const isUseful = std::isfinite(entry.cost) && entry.update(results);
+      log("%c %6.1f %12s %9" PRIu64 "\n", isUseful ? '*' : ' ', entry.cost, entry.fft.spec().c_str(), entry.fft.maxExp());
+      if (isUseful) { TuneEntry::writeTuneFile(results); addedSpecs.insert(entry.fft.spec()); }
+    }
+    pruneAbove();
+  }
+
+  // regTune checked the entries it tuned.  Without it they are as the sweep left them.
+  if (fast && (noRegs || retune.empty())) {
+    vector<TuneEntry> kept;
+    for (const TuneEntry& e : TuneEntry::readTuneFile(*args)) {
+      TuneEntry const c = addedSpecs.contains(e.fft.spec()) ? checkedEntry(e, quick, sm) : e;
+      if (std::isfinite(c.cost)) { c.update(kept); }
+    }
+    results = std::move(kept);
+    TuneEntry::writeTuneFile(results);
+  }
+
   bool const fp64Entries = std::ranges::any_of(results, [](const TuneEntry& e) { return e.fft.FFT_FP64; });
-  if (robust && fp64Entries) { variantTune(quick, VARIANT0, args->fftSpec.empty() ? vector<FFTShape>{} : shapes, min_exponent, max_exponent); }
 
   if (!level.empty()) {
     string const range = range_given ? ",exp="s + expText(min_exponent) + '-' + expText(max_exponent) : "";
@@ -1873,68 +2080,199 @@ skip_some_WH_variants = 2;   // should default be 1??
   log("Tuning finished in %s\n", minutesText(tuneTimer.at() / 60).c_str());
 }
 
-void Tune::variantTune(int quick, bool variant0, const vector<FFTShape>& onlyShapes, u64 minExp, u64 maxExp) {
+set<string> Tune::variantTune(int quick, const vector<FFTShape>& onlyShapes, u64 minExp, u64 maxExp, const set<string>& timedSpecs) {
   vector<TuneEntry> results = TuneEntry::readTuneFile(*shared.args);
   if (results.empty()) {
     log("-tune variants: tune.txt has no entries\n");
-    return;
+    return {};
   }
-  set<string> specs;                  // the FFTs in tune.txt, which are not timed again
+  vector<TuneEntry> const initial = results;
   vector<FFTShape> shapes;            // the shapes to time the variants of, once each
-  for (const TuneEntry& e : results) {
-    specs.insert(e.fft.spec());
+  for (const TuneEntry& e : initial) {
     FFTShape const& shape = e.fft.shape;
     if (!e.fft.FFT_FP64) { continue; }      // Only FP64 code supports variants
     if (!onlyShapes.empty() && std::ranges::none_of(onlyShapes, [&](const FFTShape& s) { return s.spec() == shape.spec(); })) { continue; }
     if (std::ranges::none_of(shapes, [&](const FFTShape& s) { return s.spec() == shape.spec(); })) { shapes.push_back(shape); }
   }
-  // As -tune times an FFT shape, but every variant: middle variant 1 too, and the width/height variants -tune skips as slower
-  vector<vector<FFTConfig>> candidates(shapes.size());
-  for (size_t i = 0; i < shapes.size(); ++i) {
-    FFTShape const& shape = shapes[i];
-    for (u32 variant = 0; variant <= LAST_VARIANT; variant = next_variant(variant)) {
-      if (variant_W(variant) == 0 && (!variant0 || !shape.hasVariant0W(shared.args->radix8At256(false)))) { continue; }
-      if (variant_H(variant) == 0 && (!variant0 || !shape.hasVariant0H(shared.args->radix8At256(true)))) { continue; }
-      vector carries{CARRY_AUTO};
-      if (shape.fft_type == FFT64) {
-        carries = {CARRY_32};
-        if (FFTConfig{shape, variant, CARRY_64}.maxBpw() > FFTConfig{shape, variant, CARRY_32}.maxBpw()) { carries.push_back(CARRY_64); }
-      }
-      for (auto carry : carries) {
-        FFTConfig const fft{shape, variant, carry};
-        if (specs.contains(fft.spec())) { continue; }
-        // Unlike -tune, nothing above maxExp: tune.txt already has the entry that handles maxExp
-        if (fft.maxExp() < minExp || fft.maxExp() > maxExp) { continue; }
-        // Skip middle = 1, CARRY_32 if maximum exponent would be the same as middle = 0, CARRY_32
-        if (variant_M(variant) > 0 && carry == CARRY_32 && fft.maxExp() <= FFTConfig{shape, variant - 10, CARRY_32}.maxExp()) { continue; }
-        candidates[i].push_back(fft);
+  log("Timing the variants of %u FP64 FFT shapes in tune.txt\n", u32(shapes.size()));
+
+  set<string> added;
+  for (const FFTShape& shape : shapes) {
+    auto const inRange = [&](const FFTConfig& fft) { return fft.maxExp() >= minExp && fft.maxExp() <= maxExp; };
+    u32 const base = fastestVariant(shape, quick);
+    vector<u32> const ws = usefulVariants(shape, false), hs = usefulVariants(shape, true);
+    struct Candidate { FFTConfig fft; double cost; };
+    vector<Candidate> candidates;
+    bool anyM1 = false, any64 = false;
+    for (u32 const w : ws) {
+      for (u32 const m : {0, 1}) {
+        for (u32 const h : hs) {
+          u32 const variant = variant_WMH(w, m, h);
+          vector carries{CARRY_AUTO};
+          if (shape.fft_type == FFT64) {
+            carries = {CARRY_32};
+            if (FFTConfig{shape, variant, CARRY_64}.maxBpw() > FFTConfig{shape, variant, CARRY_32}.maxBpw()) { carries.push_back(CARRY_64); }
+          }
+          for (auto const carry : carries) {
+            FFTConfig const fft{shape, variant, carry};
+            if (!inRange(fft)) { continue; }
+            // Skip middle = 1, CARRY_32 if maximum exponent would be the same as middle = 0, CARRY_32
+            if (m > 0 && carry == CARRY_32 && fft.maxExp() <= FFTConfig{shape, variant - 10, CARRY_32}.maxExp()) { continue; }
+            candidates.push_back({fft, 0});
+            anyM1 = anyM1 || m;
+            any64 = any64 || carry == CARRY_64;
+          }
+        }
       }
     }
-  }
-  u32 const nShapes = std::ranges::count_if(candidates, [](const auto& c) { return !c.empty(); });
-  log("Timing the other variants of %u FFT shapes in tune.txt, as -tune does.  Then the register usage of those that earn\n", nShapes);
-  log("a tune.txt entry is tuned.\n");
+    if (candidates.empty()) { continue; }
+    log("\nVariants of %s:  width %s, height %s\n", shape.spec().c_str(), listText(ws).c_str(), listText(hs).c_str());
 
-  set<string> addedSpecs;
-  for (size_t i = 0; i < shapes.size(); ++i) {
-    if (candidates[i].empty()) { continue; }
-    FFTShape const& shape = shapes[i];
-    u64 const exponent = primes.prevPrime(FFTConfig{shape, shape.width <= 1024 ? 0u : 100u, CARRY_32}.maxExp());
-    u32 adjusted_quick = (exponent < 50000000) ? quick - 1 : (exponent < 170000000) ? quick : (exponent < 350000000) ? quick + 1 : quick + 2;
-    adjusted_quick = std::clamp<u32>(adjusted_quick, 1, 10);
-    for (const FFTConfig& fft : candidates[i]) {
-      double const cost = timeConfig(exponent, shared, fft, {}, adjusted_quick);
-      bool const isUseful = std::isfinite(cost) && TuneEntry{cost, fft, {}}.update(results);
+    // The settings of the shape's fastest entry, which its other variants share except for the register limits of the kernels they change.
+    // From the initial entries:  the variants of another shape may have pushed out all of this one's.
+    vector<TuneEntry> old;
+    for (const TuneEntry& e : initial) { if (e.fft.shape.spec() == shape.spec()) { old.push_back(e); } }
+    vector<KeyVal> uses = wmulUses(FFTConfig{shape, base, CARRY_AUTO}, quick);
+    for (const KeyVal& kv : old.front().uses) {
+      if (kv.first != "WMUL" && !kv.first.starts_with("REGCF") && !kv.first.starts_with("REGTS")) { uses.push_back(kv); }
+    }
+
+    // The times of the kernels:  each width variant's carryFused and each height variant's tailSquare, for middle variants 0 and 1 apart, as
+    // most middles' variant 1 is a Good-Thomas transform, which changes both (on a Radeon VII tailSquare is 17 to 20% slower with it at height
+    // 1K, 3% at 512), then what the 64-bit carry adds to carryFused.  On AMD a kernel with a few registers too many for one more wave per
+    // SIMD is timed with that wave too:  such a kernel can be 20% slower than it has to be, and its variant would never get as far as
+    // having its registers tuned (Radeon VII, 512:15:1K:515, 86 VGPRs:  tailSquare takes 769 us with 2 waves, 650 with 3).
+    u64 const exponent = primes.prevPrime(commonExp(shape));
+    u32 const adjustedQuick = quickFor(exponent, quick);
+    struct Best { double us; int reg; };             // the kernel's fastest time, and the REGxxxx value it had (0:  the compiler's default)
+    map<pair<u32, u32>, Best> cf, ts;                // by middle and width / height variant
+    array<double, 2> sumRest{}, n{};                 // the rest of the iteration, by middle variant
+    double add64 = 0;
+    bool const tryRegs = canTuneRegs() && retune.contains("REGS");
+    RegLimits const sm = tryRegs ? regLimits(shared.context->deviceId()) : RegLimits{};
+    // One timing of the kernels, and on AMD one with another wave for those of the two that are close to it.
+    auto const time = [&](u32 variant, enum CARRY_KIND carry, Best& c, Best& t, double& rest) {
+      FFTConfig const fft{shape, variant, carry};
+      vector<KeyVal> regs;
+      for (int pass = 0; pass < 2; ++pass) {
+        KernelTimes kernels;
+        double const cost = timeConfig(exponent, shared, fft, regs, adjustedQuick, nullptr, uses, &kernels);
+        double const cUs = kernelUs(kernels, {"REGCF"}), tUs = kernelUs(kernels, {"REGTS64"});
+        if (!std::isfinite(cost) || cUs <= 0) { return pass > 0; }
+        string asked;
+        for (const auto& [k, v] : regs) { asked += (asked.empty() ? "  with " : ",") + k + '=' + v; }
+        log("%12s: carryFused %6.1f us, tailSquare %6.1f us, middle %6.1f us%s\n", fft.spec().c_str(), cUs, tUs, kernelUs(kernels, {"REGMI", "REGMO"}),
+            asked.c_str());
+        auto const regOf = [&](const char* prefix) {
+          for (const auto& [k, v] : regs) { if (k.starts_with(prefix)) { return atoi(v.c_str()); } }
+          return 0;
+        };
+        if (pass == 0) {
+          c = {cUs, 0};
+          t = {tUs, 0};
+          rest = cost - cUs - tUs;
+          if (!tryRegs) { break; }
+          for (const auto& [key, k] : kernels) {
+            if (!key.starts_with("REGCF") && key != "REGTS64") { continue; }
+            if (int const waves = nearbyWaves(k.res, sm)) { regs.emplace_back(key, to_string(waves)); }
+          }
+          if (regs.empty()) { break; }
+        } else {
+          if (regOf("REGCF") && cUs < c.us) { c = {cUs, regOf("REGCF")}; }
+          if (regOf("REGTS") && tUs < t.us) { t = {tUs, regOf("REGTS")}; }
+        }
+      }
+      return true;
+    };
+    auto const record = [](map<pair<u32, u32>, Best>& times, u32 m, u32 v, const Best& b) {
+      // A variant timed more than once (the lists differ in length):  its fastest time
+      auto const [it, isNew] = times.try_emplace({m, v}, b);
+      if (!isNew && b.us < it->second.us) { it->second = b; }
+    };
+    enum CARRY_KIND const carry0 = shape.fft_type == FFT64 ? CARRY_32 : CARRY_AUTO;
+    for (u32 m = 0; m < (anyM1 ? 2 : 1); ++m) {
+      for (size_t i = 0; i < std::max(ws.size(), hs.size()); ++i) {
+        u32 const w = ws[std::min(i, ws.size() - 1)], h = hs[std::min(i, hs.size() - 1)];
+        Best c{}, t{};
+        double rest = 0;
+        if (!time(variant_WMH(w, m, h), carry0, c, t, rest)) { continue; }
+        record(cf, m, w, c);
+        record(ts, m, h, t);
+        sumRest[m] += rest;
+        ++n[m];
+      }
+    }
+    if (cf.empty()) { continue; }
+    if (any64) {
+      auto const [mw, fastest] = *std::ranges::min_element(cf, {}, [](const auto& x) { return x.second.us; });
+      auto const h = std::ranges::find_if(ts, [&, m = mw.first](const auto& x) { return x.first.first == m; })->first.second;
+      Best c{}, t{};
+      double rest = 0;
+      add64 = time(variant_WMH(mw.second, mw.first, h), CARRY_64, c, t, rest) ? std::max(0.0, c.us - fastest.us) : numeric_limits<double>::infinity();
+    }
+
+    // Predict every combination.  Only one that no other beats, with a higher max exponent than all the faster ones, can earn an entry.
+    for (Candidate& c : candidates) {
+      u32 const m = variant_M(c.fft.variant);
+      auto const itW = cf.find({m, variant_W(c.fft.variant)}), itH = ts.find({m, variant_H(c.fft.variant)});
+      c.cost = itW == cf.end() || itH == ts.end() ? numeric_limits<double>::infinity()
+             : sumRest[m] / n[m] + itW->second.us + itH->second.us + (c.fft.carry == CARRY_64 ? add64 : 0);
+    }
+    std::erase_if(candidates, [](const Candidate& c) { return !std::isfinite(c.cost); });
+    std::ranges::stable_sort(candidates, [](const Candidate& a, const Candidate& b) { return a.cost < b.cost; });
+    vector<Candidate> front;
+    for (const Candidate& c : candidates) { if (front.empty() || c.fft.maxExp() > front.back().fft.maxExp()) { front.push_back(c); } }
+
+    // Time them.  The shape's old entries are timed again too, unless this run just did:  their times may be from another version.
+    vector<TuneEntry> updated = results;
+    std::erase_if(updated, [&](const TuneEntry& e) { return e.fft.shape.spec() == shape.spec(); });
+    bool anyTimed = false;
+    optional<double> offset;          // the predictions are times with -time, which are higher
+    set<string> seen;
+    // A combination's settings:  the shape's, with the registers its carryFused and tailSquare were the fastest with
+    auto const usesOf = [&](const FFTConfig& fft) {
+      vector<KeyVal> ret = uses;
+      u32 const m = variant_M(fft.variant);
+      if (int const reg = cf.at({m, variant_W(fft.variant)}).reg; reg && fft.carry != CARRY_64) { ret.emplace_back("REGCF64", to_string(reg)); }
+      if (int const reg = ts.at({m, variant_H(fft.variant)}).reg) { ret.emplace_back("REGTS64", to_string(reg)); }
+      return ret;
+    };
+    // -tune variants alone:  the old entries it times again are not checked later
+    CheckTimings const checks{checkTimings || timedSpecs.empty()};
+    auto const timeEntry = [&](const FFTConfig& fft, const vector<KeyVal>& fftUses) {
+      seen.insert(fft.spec());
+      double const cost = timeConfig(exponent, shared, fft, {}, adjustedQuick, nullptr, fftUses);
+      bool const isUseful = std::isfinite(cost) && TuneEntry{cost, fft, fftUses}.update(updated);
+      anyTimed = anyTimed || std::isfinite(cost);
       log("%c %6.1f %12s %9" PRIu64 "\n", isUseful ? '*' : ' ', cost, fft.spec().c_str(), fft.maxExp());
-      if (isUseful) {
-        TuneEntry::writeTuneFile(results);
-        addedSpecs.insert(fft.spec());
+      return cost;
+    };
+    for (const Candidate& c : front) {
+      auto const it = std::ranges::find_if(old, [&](const TuneEntry& e) { return e.fft.spec() == c.fft.spec(); });
+      // Not one that an FFT of another shape beats anyway
+      if (it == old.end() && offset && !TuneEntry{(c.cost + *offset) * 0.99, c.fft, {}}.willUpdate(updated)) {
+        log("  %6.1f %12s %9" PRIu64 " (predicted) would not earn an entry\n", c.cost + *offset, c.fft.spec().c_str(), c.fft.maxExp());
+        continue;
       }
+      // An entry from before this run keeps its settings
+      double const cost = timeEntry(c.fft, it == old.end() || timedSpecs.contains(c.fft.spec()) ? usesOf(c.fft) : it->uses);
+      if (!offset && std::isfinite(cost)) { offset = cost - c.cost; }
+    }
+    for (const TuneEntry& e : old) {
+      if (seen.contains(e.fft.spec())) { continue; }
+      if (timedSpecs.contains(e.fft.spec())) { e.update(updated); } else { timeEntry(e.fft, e.uses); }
+    }
+    if (!anyTimed) { continue; }
+    results = std::move(updated);
+    TuneEntry::writeTuneFile(results);
+    for (const Candidate& c : front) {
+      string const spec = c.fft.spec();
+      if (std::ranges::none_of(old, [&](const TuneEntry& e) { return e.fft.spec() == spec; })) { added.insert(spec); }
     }
   }
-
-  // The variants were timed with the compiler's default registers, as -tune does.  Now tune the registers of those that earned an entry.
-  regTune(quick, {}, &addedSpecs);
+  // Those that later shapes did not push out
+  std::erase_if(added, [&](const string& spec) { return std::ranges::none_of(results, [&](const TuneEntry& e) { return e.fft.spec() == spec; }); });
+  return added;
 }
 
 bool Tune::canTuneRegs() {
@@ -1948,13 +2286,13 @@ bool Tune::canTuneRegs() {
 
 void Tune::regTune(int quick, const vector<FFTShape>& onlyShapes, const set<string>* onlySpecs, u64 minExp, u64 maxExp) {
   // Where the register limits can't be tuned, the settings timed with the default registers still are (retuneEntry:  INPLACE,
-  // NTT_WEIGHT_TABLE, TILE64/TILE32, MULTI_Q);  the register limits and what is tuned together with them (TAIL_KERNELS, WMUL) are not
+  // NTT_WEIGHT_TABLE, TILE64/TILE32, MULTI_Q, WMUL);  the register limits and what is tuned together with them (TAIL_KERNELS) are not
   bool const canRegs = canTuneRegs();
   if (!canRegs) {
     // Only -tune regs says so
     if (!onlySpecs) { log("-tune regs: register limits are only tuned in the CUDA build and on AMD GPUs whose runtime reports VGPRs and whose compiler "
                             "applies amdgpu_waves_per_eu\n"); }
-    for (const char* k : {"REGS", "TAIL_KERNELS", "WMUL"}) { retune.erase(k); }
+    for (const char* k : {"REGS", "TAIL_KERNELS"}) { retune.erase(k); }
     if (retune.empty()) { return; }
   }
   vector<TuneEntry> const entries = TuneEntry::readTuneFile(*shared.args);
@@ -1963,13 +2301,12 @@ void Tune::regTune(int quick, const vector<FFTShape>& onlyShapes, const set<stri
     return;
   }
   RegLimits const sm = canRegs ? regLimits(shared.context->deviceId()) : RegLimits{};
-  // Leave out what this build and GPU never tune:  L2PERSIST is CUDA only and needs persisting L2, and WMUL (its odd-blocks WMUL=1)
-  // is tuned only in the CUDA build
+  // Leave out what this build and GPU never tune:  L1CUDA and L2PERSIST are CUDA only and L2PERSIST needs persisting L2
 #ifdef CUDA_BACKEND
   if (sm.maxPersistingL2 <= 0) { retune.erase("L2PERSIST"); }
 #else
   retune.erase("L2PERSIST");
-  retune.erase("WMUL");
+  retune.erase("L1CUDA");
 #endif
   if (retune.empty()) {
     log("-tune regs: none of the selected settings are tuned on this GPU\n");
@@ -1999,7 +2336,15 @@ void Tune::regTune(int quick, const vector<FFTShape>& onlyShapes, const set<stri
     bool const selected = (onlyShapes.empty() || std::ranges::any_of(onlyShapes, [&](const FFTShape& s) { return s.spec() == e.fft.shape.spec(); }))
                           && (!onlySpecs || onlySpecs->contains(e.fft.spec()))
                           && e.fft.maxExp() >= minExp && lowestExp <= maxExp;
-    done.push_back(selected ? retuneEntry(e, quick, sm) : e);
+    TuneEntry const entry = selected ? checkedEntry(retuneEntry(e, quick, sm), quick, sm) : e;
+    if (std::isfinite(entry.cost)) {
+      done.push_back(entry);
+    } else if (onlySpecs) {
+      log("%s fails its error check, removed from tune.txt\n", e.fft.spec().c_str());
+    } else {
+      log("%s fails its error check, its tune.txt entry is left as it was\n", e.fft.spec().c_str());
+      done.push_back(e);
+    }
 
     // Rewrite tune.txt after each entry: the entries done so far, and the rest as they were
     vector<TuneEntry> results;
@@ -2093,8 +2438,14 @@ struct KernelSearch {
   map<int, double> us;              // the time of each candidate tried, by REGxxxx value
   int fwd = 0;                      // forwarded mode (fwdDir != 0, see Tune::regTuneEntry): the other TAIL_KERNELS choice's best occupancy
   int fwdDir = 0;
+  optional<int> known{};            // the best setting of the same kernel in an earlier entry (see regId):  tried first
+  bool knownTried = false, knownFailed = false;
+  int within = INT_MAX;             // AMD: only try more waves where the kernel has at most this many registers too many for them (REG_NEAR)
 
   [[nodiscard]] bool amd() const { return occ.granule != 0; }
+
+  // Whether more blocks (AMD: waves) than the default can be tried
+  [[nodiscard]] bool canTryMore(int blocks) const { return occ.canTry(blocks) && (!amd() || base.res.regs - occ.regsFor(blocks) <= within); }
 
   // A forwarded candidate: two kernels (fwdDir > 0) look for more occupancy, so nothing below this kernel's own default
   [[nodiscard]] bool fwdOk(int blocks) const { return blocks >= 1 && occ.canTry(blocks) && (fwdDir < 0 || blocks >= occ.k0); }
@@ -2109,8 +2460,29 @@ struct KernelSearch {
     return best;
   }
 
+  // Whether the known setting can be tried.  On AMD one that can't be is an occupancy that the default already has.
+  [[nodiscard]] bool canTryKnown() const { return *known && (*known > Gpu::REG_MAX_OCCUPANCY || occ.canTry(*known)); }
+
   // The next candidate to time, 0 when the search is done
   int next() {
+    if (known && !fwdDir && !knownFailed) {
+      if (!knownTried) {
+        knownTried = true;
+        if (canTryKnown()) { return *known; }
+        if (*known == 0 || amd()) { return 0; }
+      } else if (!canTryKnown() && (*known == 0 || amd())) {
+        return 0;
+      } else if (usOf(*known) < base.usPerCall * 1.003) {
+        return 0;                   // a gain, or no difference beyond the noise
+      }
+      knownFailed = true;           // it is slower here (e.g. it spills):  the full search
+    }
+    int v;
+    do { v = nextOfSearch(); } while (v && us.contains(v));
+    return v;
+  }
+
+  int nextOfSearch() {
     if (fwdDir) {
       while (step < 3) {
         switch (step++) {
@@ -2126,8 +2498,8 @@ struct KernelSearch {
       switch (step++) {
       case 0: if (!amd() && occ.canTry(k0)) { return k0; } break;
       case 1: if (!amd() && occ.canTry(k0 - 1)) { return k0 - 1; } break;
-      case 2: if (occ.canTry(k0 + 1)) { return k0 + 1; } break;
-      case 3: if (occ.canTry(k0 + 2) && usOf(k0 + 1) < std::min(usOf(k0), base.usPerCall)) { return k0 + 2; } break;
+      case 2: if (canTryMore(k0 + 1)) { return k0 + 1; } break;
+      case 3: if (canTryMore(k0 + 2) && usOf(k0 + 1) < std::min(usOf(k0), base.usPerCall)) { return k0 + 2; } break;
       case 4: if (int const regs = occ.regsFor(bestBlocks()); !amd() && regs > Gpu::REG_MAX_OCCUPANCY && !us.contains(regs)) { return regs; } break;
       }
     }
@@ -2138,6 +2510,10 @@ struct KernelSearch {
   [[nodiscard]] string plan() const {
     int const k0 = occ.k0;
     string s;
+    if (known && !fwdDir) {
+      if (canTryKnown()) { return to_string(*known) + (*known > Gpu::REG_MAX_OCCUPANCY ? " registers" : amd() ? " waves" : " blocks") + ", the best for this kernel before"; }
+      if (*known == 0 || amd()) { return ""; }
+    }
     if (fwdDir) {
       for (int k : {fwd, fwd + fwdDir}) { if (fwdOk(k)) { s += (s.empty() ? "" : ", ") + to_string(k); } }
       if (s.empty()) { return ""; }
@@ -2145,9 +2521,9 @@ struct KernelSearch {
       return s + (amd() ? " waves" : " blocks");
     }
     if (amd()) {
-      if (!occ.canTry(k0 + 1)) { return ""; }
+      if (!canTryMore(k0 + 1)) { return ""; }
       s = to_string(k0 + 1);
-      if (occ.canTry(k0 + 2)) { s += " (" + to_string(k0 + 2) + ")"; }
+      if (canTryMore(k0 + 2)) { s += " (" + to_string(k0 + 2) + ")"; }
       return s + " waves";
     }
     for (int k : {k0 - 1, k0, k0 + 1}) { if (occ.canTry(k)) { s += (s.empty() ? "" : ", ") + to_string(k); } }
@@ -2158,6 +2534,15 @@ struct KernelSearch {
   }
 };
 
+int nearbyWaves([[maybe_unused]] const KernelResources& res, [[maybe_unused]] const RegLimits& sm) {
+#ifdef CUDA_BACKEND
+  return 0;
+#else
+  Occupancy const o = occupancy(res, sm);
+  return o.k0 && o.canTry(o.k0 + 1) && res.regs - o.regsFor(o.k0 + 1) <= REG_NEAR ? o.k0 + 1 : 0;
+#endif
+}
+
 // A candidate as "R regs ", "K blocks" or "W waves ", all 9 characters for lining up the log
 string regValueName(int v, bool amd) {
   char buf[32];
@@ -2167,18 +2552,19 @@ string regValueName(int v, bool amd) {
 
 } // namespace
 
-// The settings selected by retune, in the order they depend on each other.  First those that change the kernels whose register limits
-// are tuned: INPLACE (the tiles apply to its in-place transforms), NTT_WEIGHT_TABLE, TILE64 and TILE32 (the in-place middle kernels'
-// threads per block), and LDSSWIZ_W/H (regs=long, and only where the device's local-memory limit drops LDSPAD), each timed with the compiler's default
-// registers.  Then MULTI_Q with (CUDA) L2PERSIST, also with the default
-// registers if they are tuned next.  Then the register limits with WMUL and TAIL_KERNELS (regTuneEntry), also when one of the first
-// changed: the line's limits were tuned for the old kernels.  A setting not selected keeps its value on the line.  A setting is written to the line only where it differs from
-// what the FFT gets without it (config.txt or the default), so that a later change of the default reaches the line.
+// The settings selected by retune, in the order they depend on each other.  First MULTI_Q with (CUDA) L2PERSIST, then (CUDA) L1CUDA, with
+// the default registers if those are tuned below.  Then those that change the kernels whose register limits are tuned: WMUL (as found for the
+// type and width), INPLACE (the tiles apply to its in-place transforms), NTT_WEIGHT_TABLE, TILE64 and TILE32 (the in-place middle kernels'
+// threads per block), and LDSSWIZ_W/H (regs=long, and only where the device's local-memory limit drops LDSPAD), each timed with the
+// compiler's default registers.  Then the register limits with TAIL_KERNELS and WMUL=1 (regTuneEntry), also when one of the first changed the
+// kernels: the line's limits were tuned for the old ones.
+// A setting not selected keeps its value on the line.  A setting is written to the line only where it differs from what the FFT gets without it
+// (config.txt or the default), so that a later change of the default reaches the line.
 TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) {
   Args* args = shared.args;
   int const requestedExponent = args->value("TUNE_EXP", 0);
   if (requestedExponent > 0 && (u64)requestedExponent > e.fft.maxExp()) { return e; }
-  u64 const exponent = primes.prevPrime(e.fft.maxExp());      // timeConfig measures at TUNE_EXP, if given
+  u64 const exponent = timingExp(primes, e.fft);              // timeConfig measures at TUNE_EXP, if given
   string const spec = e.fft.spec();
   TuneEntry out = e;
 
@@ -2197,50 +2583,68 @@ TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) 
     return uses;
   };
 
+#ifdef CUDA_BACKEND
+  bool const isNvidiaBuild = true;
+#else
+  bool const isNvidiaBuild = false;
+#endif
   // A new value of a setting that changes the kernels must win again with register limits (kernelsChanged below)
   bool kernelsChanged = false;
-  auto search = [&](const string& key, int builtIn, const vector<int>& values, const char* retuneKey = nullptr) {
+  // INPLACE and the tiles are about the middle kernels, which the width and height variants of an FP64 shape share:  the first of them that
+  // is tuned decides for the others (shapeSettings).  So it does for L1CUDA.
+  string const shapeKey = e.fft.shape.spec() + ':' + to_string(variant_M(e.fft.variant));
+  // changesKernels:  false for a setting that only the host uses.  Such a new value needs no comparison with the old kernels, and without a
+  // register tune to follow it is timed with the line's register limits.
+  bool const oddWmul = isNvidiaBuild && retune.contains("WMUL");       // regTuneEntry tries WMUL=1 for an odd number of blocks
+  bool const regs = retune.contains("REGS") || oddWmul || retune.contains("TAIL_KERNELS");
+  // The times of the last search's values, empty if they were not timed
+  map<int, double> searched;
+  auto search = [&](const string& key, int builtIn, const vector<int>& values, const char* retuneKey = nullptr, bool changesKernels = true) {
+    searched.clear();
     if (!retune.contains(retuneKey ? retuneKey : key)) { return; }
     int const without = args->value(key, builtIn);
+    bool const defaultRegs = changesKernels || regs;
+    if (shareRegs && e.fft.FFT_FP64) {
+      if (auto it = shapeSettings.find(shapeKey); it != shapeSettings.end() && it->second.contains(key)) {
+        log("%-18s %s=%d, as for the shape's other variants\n", spec.c_str(), key.c_str(), it->second.at(key));
+        int const old = lineValue(key).value_or(without);
+        setOnLine(key, it->second.at(key), without);
+        if (!defaultRegs && it->second.at(key) != old) {
+          double const cost = timeConfig(exponent, shared, e.fft, {}, quick, nullptr, out.uses);
+          if (std::isfinite(cost)) { out.cost = cost; }
+        }
+        return;
+      }
+    }
     int const current = lineValue(key).value_or(without);
     vector<KeyVal> const uses = usesBut(key);
     double bestCost = numeric_limits<double>::infinity();
     int best = current;
     string times;
     for (int v : values) {
-      double const cost = timeConfig(exponent, shared, e.fft, {{"NOREG", "1"}, {key, to_string(v)}}, quick, nullptr, uses);
+      vector<KeyVal> with{{key, to_string(v)}};
+      if (defaultRegs) { with.emplace_back("NOREG", "1"); }
+      double const cost = timeConfig(exponent, shared, e.fft, with, quick, nullptr, uses);
       char buf[48];
       snprintf(buf, sizeof(buf), "%s%d: %.1f", times.empty() ? "" : ", ", v, cost);
       times += buf;
+      searched[v] = cost;
       if (cost < bestCost) { bestCost = cost; best = v; }
     }
-    log("%-18s %s %s us/iter (default registers): %s=%d%s\n", spec.c_str(), key.c_str(), times.c_str(), key.c_str(), best,
-        best != current ? ", changed" : "");
-    if (best != current) { kernelsChanged = true; }
+    log("%-18s %s %s us/iter%s: %s=%d%s\n", spec.c_str(), key.c_str(), times.c_str(), defaultRegs ? " (default registers)" : "", key.c_str(),
+        best, best != current ? ", changed" : "");
+    if (best != current && changesKernels) { kernelsChanged = true; }
+    if (!defaultRegs && std::isfinite(bestCost)) { out.cost = bestCost; }
     setOnLine(key, best, without);
   };
 
   log("\n");
   TuneEntry const original = e;
-  int const defaultInPlace = isNvidiaGpu(shared.context->deviceId()) ? 1 : 0;     // as clDefines
-  search("INPLACE", defaultInPlace, inplaceOnly ? vector{1, 2, 3} : vector{0, 1, 2, 3});
-  bool const inPlace = lineValue("INPLACE").value_or(args->value("INPLACE", defaultInPlace)) != 0;
-  if (!inPlace) { std::erase_if(out.uses, [](const KeyVal& kv) { return kv.first == "TILE64" || kv.first == "TILE32"; }); }
-  if (e.fft.NTT_GF31 || e.fft.NTT_GF61) { search("NTT_WEIGHT_TABLE", 0, {0, 1, 2}); }
-  if (inPlace && (e.fft.FFT_FP64 || e.fft.NTT_GF61)) { search("TILE64", isAmdGpu(shared.context->deviceId()) ? 16 : 8, {8, 16}); }     // the defaults as base.cl
-  if (inPlace && (e.fft.FFT_FP32 || e.fft.NTT_GF31)) { search("TILE32", 16, {8, 16}); }
-  if (retune.contains("LDSSWIZ")) {
-    Gpu::LdsSwizzleEligible const swiz = Gpu::ldsSwizzleEligible(*args, shared.context->deviceId(), e.fft, out.uses);
-    if (swiz.w) { search("LDSSWIZ_W", 0, {0, 1}, "LDSSWIZ"); }
-    if (swiz.h) { search("LDSSWIZ_H", 0, {0, 1}, "LDSSWIZ"); }
-  }
-
-  bool const regs = retune.contains("REGS") || retune.contains("WMUL") || retune.contains("TAIL_KERNELS");
-
   // MULTI_Q (FFTs with more than one number type) and, in the CUDA build on a GPU with persisting L2, L2PERSIST (0 or 1, the main data
   // buffer).  Both are about what stays in the L2 cache, and they interact (RTX 5080, type 1 512:7:512: MULTI_Q=1 was only faster with
-  // L2PERSIST=1), so all their combinations are timed, before the register limits, which depend on MULTI_Q (it changes the kernel that
-  // runs before each one and what that leaves in the L2).  FP32+M31+M61 (three number types) where MULTI_Q=1 won is timed once more
+  // L2PERSIST=1), so all their combinations are timed.  First, as the settings below and the register limits depend on MULTI_Q:  it changes the
+  // kernel that runs before each one and what that leaves in the L2 (TITAN V, type 1 512:8:512: TILE32=8 was 1.2% slower with MULTI_Q=1, 0.2%
+  // without).  FP32+M31+M61 (three number types) where MULTI_Q=1 won is timed once more
   // with MULTI_Q=2 (a queue for each number type, see the Gpu constructor) and the winner's L2PERSIST:  2 adds to what 1 does, so it
   // is not tried where 0 won (RTX 5080, 4:512:6:512: MULTI_Q=1 224.6 us/iter, 2 220.9, both with L2PERSIST=1).  The winner of an FFT
   // whose data (FFT size times 4 to 16 bytes) is well under (at most half) or well over (at least twice) the L2 is remembered for the
@@ -2366,11 +2770,56 @@ TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) 
     }
   }
 
+  // The best one depends on the FFT:  on an RTX 5080 3 was 1 to 2% faster than 0 for 4:512:6:512, and 1.5% slower for 1:512:7:512
+  search("L1CUDA", 0, {0, 1, 3}, nullptr, false);
+  if (retune.contains("WMUL") && !args->usedOnCommandLine("WMUL")) {
+    int const without = args->value("WMUL", 2), current = lineValue("WMUL").value_or(without), best = bestWmul(e.fft, quick);
+    // An entry that was just timed has it already.  Widths of 1K and 4K run with at most 2 and 1.
+    int const most = e.fft.shape.width >= 4096 ? 1 : e.fft.shape.width >= 1024 ? 2 : 4;
+    if (std::min(best, most) != std::min(current, most)) {
+      log("%-18s WMUL=%d, was %d\n", spec.c_str(), best, current);
+      setOnLine("WMUL", best, without);
+      // regTuneEntry tries 1 in place of 2 anyway, so no comparison with the old settings is needed
+      kernelsChanged = !(isNvidiaBuild && best == 2 && current == 1);
+    }
+  }
+  int const defaultInPlace = int(Gpu::defaultInplace(shared.context->deviceId()));
+  search("INPLACE", defaultInPlace, inplacesToTime(e.fft));
+  recordInplaces(e.fft, searched);
+  bool const inPlace = lineValue("INPLACE").value_or(args->value("INPLACE", defaultInPlace)) != 0;
+  if (!inPlace) { std::erase_if(out.uses, [](const KeyVal& kv) { return kv.first == "TILE64" || kv.first == "TILE32"; }); }
+  if (e.fft.NTT_GF31 || e.fft.NTT_GF61) { search("NTT_WEIGHT_TABLE", 0, {0, 1, 2}); }
+  // The larger tile wins for all but the smallest FFTs on AMD, and for most types on nVidia.  Once it has won a few times in a row for an FFT type
+  // it is used untimed for the larger FFTs of that type.  The smaller one winning says nothing about larger FFTs (Radeon VII, FP64:  8 won
+  // the first five, up to 256:5:256, and then never again, 16 being up to 10% faster).
+  bool const amd = isAmdGpu(shared.context->deviceId());
+  auto const searchTile = [&](const string& key, int builtIn) {
+    if (!retune.contains(key)) { return; }
+    int& wins = tileWins[key + ':' + to_string(int(e.fft.shape.fft_type))];
+    if (fast && wins >= (amd ? 2 : 3)) {
+      int const without = args->value(key, builtIn);
+      if (lineValue(key).value_or(without) != 16) { kernelsChanged = true; }
+      setOnLine(key, 16, without);
+      return;
+    }
+    search(key, builtIn, {8, 16});
+    if (searched.size() == 2) { wins = searched.at(16) < searched.at(8) ? wins + 1 : 0; }
+    if (fast && wins == (amd ? 2 : 3)) { log("%-18s %s=16 won %d times in a row, using it for the larger FFTs of this type\n", "", key.c_str(), wins); }
+  };
+  if (inPlace && (e.fft.FFT_FP64 || e.fft.NTT_GF61)) { searchTile("TILE64", amd ? 16 : 8); }     // the defaults as base.cl
+  if (inPlace && (e.fft.FFT_FP32 || e.fft.NTT_GF31)) { searchTile("TILE32", 16); }
+  if (retune.contains("LDSSWIZ")) {
+    Gpu::LdsSwizzleEligible const swiz = Gpu::ldsSwizzleEligible(*args, shared.context->deviceId(), e.fft, out.uses);
+    if (swiz.w) { search("LDSSWIZ_W", 0, {0, 1}, "LDSSWIZ"); }
+    if (swiz.h) { search("LDSSWIZ_H", 0, {0, 1}, "LDSSWIZ"); }
+  }
+
   if (kernelsChanged) {
     // The new kernels won with the compiler's default registers, which flatters a setting that saves registers (on a TITAN V
     // NTT_WEIGHT_TABLE=1 was 7% faster so, but no faster once the limits were tuned).  So the new kernels with their own register
     // limits have to beat the old ones with theirs: the line's, or retuned if the register limits are selected.
-    // Where the register limits can't be tuned (see regTune), both sides are timed with the default registers
+    // Where the register limits can't be tuned (see regTune), both sides are timed with the default registers.  The fast tune times the
+    // old kernels with the registers the line has.
     bool const canRegs = canTuneRegs();
     TuneEntry changed = out;
     if (canRegs) {
@@ -2379,7 +2828,7 @@ TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) 
       changed.cost = timeConfig(exponent, shared, e.fft, {}, quick, nullptr, out.uses);
     }
     TuneEntry kept = original;
-    if (regs && canRegs) {
+    if (regs && canRegs && !fast) {
       kept = regTuneEntry(original, quick, sm);
     } else {
       kept.cost = timeConfig(exponent, shared, e.fft, {}, quick, nullptr, original.uses);
@@ -2391,15 +2840,90 @@ TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) 
   } else if (regs) {
     out = regTuneEntry(out, quick, sm);
   }
+  if (shareRegs && e.fft.FFT_FP64) {
+    for (auto [key, builtIn] : {pair{"INPLACE", defaultInPlace}, pair{"TILE64", isAmdGpu(shared.context->deviceId()) ? 16 : 8}, pair{"TILE32", 16},
+                                pair{"L1CUDA", 0}}) {
+      if (retune.contains(key)) { shapeSettings[shapeKey][key] = lineValue(key).value_or(args->value(key, builtIn)); }
+    }
+  }
 
   return out;
+}
+
+// The INPLACE values are tracked by FFT type and height, and middle 16 apart from the others:  on a Radeon Pro VII INPLACE=0 is 5 to 6%
+// slower than 3 for 512:15:512, and 10 to 11% faster for 512:16:512.  In the logs of a Radeon VII (72 FFTs), a Radeon Pro VII, a TITAN V and an
+// RTX 5080 the height said more about which one wins than the width did, and there are too few FFTs of each width and height to track both.
+// A value that was at least INPLACE_LOSS slower than the best INPLACE_LOSSES times in a row is no longer timed, but at least two are.
+constexpr double INPLACE_LOSS = 0.03;
+constexpr int INPLACE_LOSSES = 3;
+
+map<int, int>& Tune::inplaceLossesOf(const FFTConfig& fft) {
+  string const key = to_string(int(fft.shape.fft_type)) + ':' + to_string(fft.shape.height) + (fft.shape.middle == 16 ? ":16" : "");
+  auto const [it, isNew] = inplaceLosses.try_emplace(key);
+  if (isNew) {
+    // The usual losers need to lose only once:  1 and 2 on wave64 AMD, 2 on nVidia
+    cl_device_id const id = shared.context->deviceId();
+    if (isNvidiaGpu(id)) { it->second = {{2, INPLACE_LOSSES - 1}}; }
+    if (isAmdGpu(id) && getAmdWavefrontWidth(id) == 64) { it->second = {{1, INPLACE_LOSSES - 1}, {2, INPLACE_LOSSES - 1}}; }
+  }
+  return it->second;
+}
+
+vector<int> Tune::inplacesToTime(const FFTConfig& fft) {
+  vector<int> const all = inplaceOnly ? vector{1, 2, 3} : vector{0, 1, 2, 3};
+  if (!fast) { return all; }
+  map<int, int>& losses = inplaceLossesOf(fft);
+  vector<int> order = all;
+  std::ranges::stable_sort(order, {}, [&](int v) { return losses[v]; });
+  vector<int> ret;
+  for (int const v : all) { if (losses[v] < INPLACE_LOSSES || v == order[0] || v == order[1]) { ret.push_back(v); } }
+  return ret;
+}
+
+void Tune::recordInplaces(const FFTConfig& fft, const map<int, double>& costs) {
+  double best = numeric_limits<double>::infinity();
+  for (const auto& [v, cost] : costs) { best = std::min(best, cost); }
+  if (!fast || !std::isfinite(best)) { return; }
+  map<int, int>& losses = inplaceLossesOf(fft);
+  for (const auto& [v, cost] : costs) {
+    int& n = losses[v];
+    n = cost < best * (1 + INPLACE_LOSS) ? 0 : n + 1;
+    if (n == INPLACE_LOSSES) { log("%-18s INPLACE=%d keeps losing by %g%% or more, no longer timing it for FFTs like this\n", "", v, INPLACE_LOSS * 100); }
+  }
+}
+
+// The fast tune times without the error check (see checkTimings), so the entry it arrives at is timed once more with it, which gives the cost for
+// tune.txt.  Settings that fail it (they compute wrongly on this GPU or driver) are tuned again from the start with every timing checked.
+// The cost is infinite if the FFT fails that too.
+TuneEntry Tune::checkedEntry(const TuneEntry& e, int quick, const RegLimits& sm) {
+  if (!fast || checkTimings) { return e; }
+  CheckTimings const checks{true};
+  auto const check = [&](TuneEntry x) {
+    x.cost = timeConfig(timingExp(primes, x.fft), shared, x.fft, {}, quick, nullptr, x.uses);
+    return x;
+  };
+  TuneEntry const ret = check(e);
+  if (std::isfinite(ret.cost)) {
+    log("%-18s %.1f us/iter, checked\n", e.fft.spec().c_str(), ret.cost);
+    return ret;
+  }
+  log("%s fails its error check with these settings.  Tuning it again, checking every timing.\n", e.fft.spec().c_str());
+  TuneEntry plain{e.cost, e.fft, wmulUses(e.fft, quick)};
+  if (retune.empty()) { return check(plain); }
+  // Nothing remembered from unchecked timings
+  fast = false;
+  knownRegs.clear();
+  shapeSettings.clear();
+  TuneEntry const again = retuneEntry(plain, quick, sm);
+  fast = true;
+  return check(again);
 }
 
 TuneEntry Tune::regTuneEntry(const TuneEntry& e, int quick, const RegLimits& sm, bool tailOnly, const map<string, int>* fwdOcc, int fwdDir) {
   Args* args = shared.args;
   int const requestedExponent = args->value("TUNE_EXP", 0);
   if (requestedExponent > 0 && (u64)requestedExponent > e.fft.maxExp()) return e;
-  u64 const exponent = requestedExponent > 0 ? (u64)requestedExponent : primes.prevPrime(e.fft.maxExp());
+  u64 const exponent = requestedExponent > 0 ? (u64)requestedExponent : timingExp(primes, e.fft);
   string const spec = e.fft.spec();
 
 #ifdef CUDA_BACKEND
@@ -2408,13 +2932,13 @@ TuneEntry Tune::regTuneEntry(const TuneEntry& e, int quick, const RegLimits& sm,
   bool const amd = true;
 #endif
 
-  // The line's settings other than the register limits apply to every timing.  On CUDA WMUL is decided here too (see below).
+  // The line's settings other than the register limits apply to every timing.  On CUDA WMUL=1 may replace WMUL=2 (see below).
   // tailOnly keeps WMUL and the other kernels' register limits (fixed) and searches only the tail kernels'.
   vector<KeyVal> uses;
   map<string, string> fixed;
   for (const KeyVal& kv : e.uses) {
     if (!Args::isRegisterKey(kv.first)) {
-      if (amd || tailOnly || kv.first != "WMUL" || !retune.contains("WMUL")) { uses.push_back(kv); }
+      uses.push_back(kv);
     } else if (tailOnly && !kv.first.starts_with("REGTS")) {
       fixed[kv.first] = kv.second;
     }
@@ -2434,7 +2958,7 @@ TuneEntry Tune::regTuneEntry(const TuneEntry& e, int quick, const RegLimits& sm,
     try {
       auto gpu = Gpu::make(exponent, shared, e.fft, regConf, false, uses);
       if (wmul) { *wmul = gpu->effectiveWmul(); }
-      bool const ok = std::isfinite(gpu->timePRP(quick));
+      bool const ok = std::isfinite(gpu->timePRP(quick, checkTimings));
       anyCandidateRan = true;
       if (!ok) { return {}; }
       return gpu->regTunables();
@@ -2463,12 +2987,36 @@ TuneEntry Tune::regTuneEntry(const TuneEntry& e, int quick, const RegLimits& sm,
   vector<string> allKeys;             // every kernel's key: those not searched stay at the compiler's default
   vector<string> defaultCapKeys;      // AMD: the kernels that have a cap of their own without a REGxxxx value
   map<string, int> tailOcc;           // each tail kernel's occupancy with its best setting, for the other TAIL_KERNELS choices
+  // What determines a kernel's code and how it runs, so that entries with the same can share its register limit.  The FP64 variants 3 to 5
+  // differ only in how many of their trig values they load, and count as the same on nVidia.  On AMD that changes the registers they use by enough
+  // to change the occupancy (Radeon VII, carryFused of width 512:  49 to 77 VGPRs), as does a Good-Thomas middle, by middle.
+  auto const useValue = [&](const string& key, int dflt) {
+    for (const KeyVal& kv : uses) { if (kv.first == key) { return atoi(kv.second.c_str()); } }
+    return args->value(key, dflt);
+  };
   u32 wmul = 0;
+  auto const regId = [&](const string& key) {
+    FFTShape const& shape = e.fft.shape;
+    auto const same = [&](u32 variant) { return !e.fft.FFT_FP64 ? 0 : amd ? int(variant) : int(std::min(variant, 3u)); };
+    string id = key + ':' + to_string(int(shape.fft_type)) + ':' + to_string(useValue("MULTI_Q", 0)) + ':' + to_string(shape.isPfa());
+    auto const add = [&](int v) { id += ':' + to_string(v); };
+    if (amd) { add(e.fft.isPfa() ? int(shape.middle) : 0); add(useValue("INPLACE", -1)); }
+    if (key.starts_with("REGCF")) {
+      for (int v : {int(shape.width), same(variant_W(e.fft.variant)), int(e.fft.carry), int(wmul), int(args->radix8At256(false))}) { add(v); }
+    } else if (key.starts_with("REGTS")) {
+      for (int v : {int(shape.height), key == "REGTS64" ? same(variant_H(e.fft.variant)) : 0, useValue("TAIL_KERNELS", 2), int(args->radix8At256(true))}) { add(v); }
+    } else {
+      for (int v : {int(shape.width), int(shape.middle), int(shape.height), int(variant_M(e.fft.variant)), useValue("INPLACE", -1), useValue("TILE64", -1),
+                    useValue("TILE32", -1)}) { add(v); }
+    }
+    return id;
+  };
   for (const Gpu::RegTunable& t : timeKernels(baseConf, &wmul)) {
     if (tailOnly && !t.key.starts_with("REGTS")) { allKeys.push_back(t.key); continue; }
     allKeys.push_back(t.key);
     if (t.defaultCap) { defaultCapKeys.push_back(t.key); }
     KernelSearch k{t, occupancy(t.res, sm), 0, {}};
+    if (fast) { k.within = REG_NEAR; }
     if (t.key.starts_with("REGTS")) { tailOcc[t.key] = k.occ.k0; }
     if (fwdOcc && fwdDir) {
       auto const it = fwdOcc->find(t.key);
@@ -2476,6 +3024,7 @@ TuneEntry Tune::regTuneEntry(const TuneEntry& e, int quick, const RegLimits& sm,
       k.fwd = it->second;
       k.fwdDir = fwdDir;
     }
+    if (shareRegs && !tailOnly) { if (auto const it = knownRegs.find(regId(t.key)); it != knownRegs.end()) { k.known = it->second; } }
     string const plan = k.occ.k0 ? k.plan() : "";
     if (amd) {
       log("%-18s%3d VGPRs, %d waves, %d threads, %d bytes LDS:%6.1f us.  %s%s\n", t.kernelName.c_str(), t.res.regs, k.occ.k0,
@@ -2484,7 +3033,8 @@ TuneEntry Tune::regTuneEntry(const TuneEntry& e, int quick, const RegLimits& sm,
       log("%-18s%3d regs, %d threads, %d bytes shared:%6.1f us.  %s%s\n", t.kernelName.c_str(), t.res.regs, t.res.threads,
           t.res.sharedBytes, t.usPerCall, plan.empty() ? "Nothing to try" : "Will try ", plan.c_str());
     }
-    if (!plan.empty()) { searches.push_back(std::move(k)); }
+    // carryFused stays for WMUL=1, which its known setting says nothing about
+    if (!plan.empty() || (k.known && !amd && t.key.starts_with("REGCF"))) { searches.push_back(std::move(k)); }
   }
 
   // Each pass times every kernel's next candidate, those whose search is done at the compiler's default
@@ -2525,6 +3075,7 @@ TuneEntry Tune::regTuneEntry(const TuneEntry& e, int quick, const RegLimits& sm,
   }
 
   // WMUL=1 halves carryFused's threads per block, so it can run an odd number of blocks per SM: an occupancy WMUL=2 can't have.
+  // (bestWmul found WMUL=2 to be the best for this width, but with the compiler's default registers.)
   // Try launch bounds of 2 * lbcf + 1 blocks with WMUL=1, lbcf being the best blocks per SM with WMUL=2.  A failure is remembered for
   // the rest of the tune, for the FFTs with the same carryFused (FFT type, width, width variant, carry) and the same lbcf: on the
   // TITAN V most fail, and this saves their pass.  A success is timed again for each FFT, the decision needs its per-kernel time.
@@ -2598,6 +3149,7 @@ TuneEntry Tune::regTuneEntry(const TuneEntry& e, int quick, const RegLimits& sm,
   };
   vector<const Win*> accepted;
   for (const Win& w : wins) { accepted.push_back(&w); }
+  if (!tailOnly) { for (size_t i = 0; i < searches.size(); ++i) { knownRegs[regId(searches[i].base.key)] = bestValue[i]; } }
 
   // tune.txt costs are whole iterations without profiling
   double baseCost = timeConfig(exponent, shared, e.fft, baseConf, quick, nullptr, uses);
@@ -2624,6 +3176,8 @@ TuneEntry Tune::regTuneEntry(const TuneEntry& e, int quick, const RegLimits& sm,
       if (keep) {
         accepted = std::move(trial);
         tunedCost = cost;
+      } else if (!tailOnly) {
+        for (const auto& [key, val] : w->settings) { if (Args::isRegisterKey(key)) { knownRegs[regId(key)] = 0; } }
       }
     }
   } else if (!wins.empty()) {
@@ -2659,6 +3213,7 @@ TuneEntry Tune::regTuneEntry(const TuneEntry& e, int quick, const RegLimits& sm,
   out.uses.insert(out.uses.end(), fixed.begin(), fixed.end());
   if (tunedCost < baseCost) {
     out.cost = tunedCost;
+    std::erase_if(out.uses, [&](const KeyVal& kv) { return std::ranges::any_of(winners, [&](const KeyVal& w) { return w.first == kv.first; }); });
     out.uses.insert(out.uses.end(), winners.begin(), winners.end());
   }
   // AMD: a kernel left at the compiler's default that would otherwise get a cap of its own (see Gpu::amdRegisterOption) says so

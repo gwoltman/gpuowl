@@ -631,8 +631,10 @@ T OVERLOAD addq(T a, T b) { return add(a, b); }
 T OVERLOAD subq(T a, T b) { return sub(a, b); }
 T2 OVERLOAD addq(T2 a, T2 b) { return add(a, b); }
 T2 OVERLOAD subq(T2 a, T2 b) { return sub(a, b); }
-T OVERLOAD addsubq(T a, T b, u32 lowMe, u32 halfWG) { return fma(b, lowHalf(lowMe, halfWG) ? 1.0 : -1.0, a); }
-T2 OVERLOAD addsubq(T2 a, T2 b, u32 lowMe, u32 halfWG) { return U2(addsubq(a.x, b.x, lowMe, halfWG), addsubq(a.y, b.y, lowMe, halfWG)); }
+// a + mul * b.  With mul from addsubMul:  a + b in lanes lowMe < halfWG, a - b in the others.
+T OVERLOAD addsubMul(T unused, u32 lowMe, u32 halfWG) { return lowHalf(lowMe, halfWG) ? 1.0 : -1.0; }
+T OVERLOAD addsubq(T a, T b, u32 lowMe, u32 halfWG, T mul) { return fma(b, mul, a); }
+T2 OVERLOAD addsubq(T2 a, T2 b, u32 lowMe, u32 halfWG, T mul) { return U2(fma(b.x, mul, a.x), fma(b.y, mul, a.y)); }
 
 #endif
 
@@ -782,8 +784,10 @@ F OVERLOAD addq(F a, F b) { return add(a, b); }
 F OVERLOAD subq(F a, F b) { return sub(a, b); }
 F2 OVERLOAD addq(F2 a, F2 b) { return add(a, b); }
 F2 OVERLOAD subq(F2 a, F2 b) { return sub(a, b); }
-F OVERLOAD addsubq(F a, F b, u32 lowMe, u32 halfWG) { return fma(b, lowHalf(lowMe, halfWG) ? 1.0f : -1.0f, a); }
-F2 OVERLOAD addsubq(F2 a, F2 b, u32 lowMe, u32 halfWG) { return U2(addsubq(a.x, b.x, lowMe, halfWG), addsubq(a.y, b.y, lowMe, halfWG)); }
+// a + mul * b, see FP64's
+F OVERLOAD addsubMul(F unused, u32 lowMe, u32 halfWG) { return lowHalf(lowMe, halfWG) ? 1.0f : -1.0f; }
+F OVERLOAD addsubq(F a, F b, u32 lowMe, u32 halfWG, F mul) { return fma(b, mul, a); }
+F2 OVERLOAD addsubq(F2 a, F2 b, u32 lowMe, u32 halfWG, F mul) { return U2(fma(b.x, mul, a.x), fma(b.y, mul, a.y)); }
 
 #endif
 
@@ -1073,6 +1077,10 @@ Z31 OVERLOAD addsubq(Z31 a, Z31 b, u32 lowMe, u32 halfWG) {
 GF31 OVERLOAD addq(GF31 a, GF31 b) { return add(a, b); }
 GF31 OVERLOAD subq(GF31 a, GF31 b) { return sub(a, b); }
 GF31 OVERLOAD addsubq(GF31 a, GF31 b, u32 lowMe, u32 halfWG) { return U2(addsubq(a.x, b.x, lowMe, halfWG), addsubq(a.y, b.y, lowMe, halfWG)); }
+// The 32-bit shufl_and_fft2 passes a multiplier for b, which only FP32 uses
+Z31 OVERLOAD addsubMul(Z31 unused, u32 lowMe, u32 halfWG) { return 0; }
+Z31 OVERLOAD addsubq(Z31 a, Z31 b, u32 lowMe, u32 halfWG, Z31 mul) { return addsubq(a, b, lowMe, halfWG); }
+GF31 OVERLOAD addsubq(GF31 a, GF31 b, u32 lowMe, u32 halfWG, Z31 mul) { return addsubq(a, b, lowMe, halfWG); }
 
 // Quick (unreduced) GF31 arithmetic for the radix-PFA DFTs (fftN.cl).  A Z31q holds a sum of products below 0xFFFFFFFF7FFFFFFF, modM31(u64)'s
 // limit, reduced once by modM31.  Structs, so these overloads cannot collide with Z61's / GF61's u64 / ulong2 ones.
@@ -1649,6 +1657,10 @@ Z61 OVERLOAD addsubq(Z61 a, Z61 b, u32 lowMe, u32 halfWG) {
 GF61 OVERLOAD addq(GF61 a, GF61 b) { return a + b; }
 GF61 OVERLOAD subq(GF61 a, GF61 b) { return a - b; }
 GF61 OVERLOAD addsubq(GF61 a, GF61 b, u32 lowMe, u32 halfWG) { return U2(addsubq(a.x, b.x, lowMe, halfWG), addsubq(a.y, b.y, lowMe, halfWG)); }
+// The 64-bit shufl_and_fft2 passes a multiplier for b, which only FP64 uses
+Z61 OVERLOAD addsubMul(Z61 unused, u32 lowMe, u32 halfWG) { return 0; }
+Z61 OVERLOAD addsubq(Z61 a, Z61 b, u32 lowMe, u32 halfWG, Z61 mul) { return addsubq(a, b, lowMe, halfWG); }
+GF61 OVERLOAD addsubq(GF61 a, GF61 b, u32 lowMe, u32 halfWG, Z61 mul) { return addsubq(a, b, lowMe, halfWG); }
 // Add m61_count * M61 (to make a later subtraction's result positive).  i32, not u32, so an int literal is an exact match rather than ambiguous with addq(Z61, Z61)
 Z61 OVERLOAD addq(Z61 a, const i32 m61_count) { return a + m61_count * M61; }
 GF61 OVERLOAD addq(GF61 a, const i32 m61_count) { return U2(addq(a.x, m61_count), addq(a.y, m61_count)); }

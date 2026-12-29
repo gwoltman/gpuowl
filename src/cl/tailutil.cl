@@ -54,9 +54,9 @@ F2 OVERLOAD pfaTailTrig(TrigFP32 smallTrig, u32 e, u32 line, u32 lowMe) {
 #if TAIL_TRIGS32 == 2
   return slowTrig_N(pfaFpTailTrigBase(line) + lowMe * (WIDTH * MIDDLE), 2 * ND);
 #elif TAIL_TRIGS32 == 1
-  return cmulFancy(TSLOAD(&smallTrig[SMALL_HEIGHT * 5 + G_H + e]), TFLOAD(&smallTrig[SMALL_HEIGHT * 5 + lowMe]));
+  return cmulFancy(TSLOAD(&smallTrig[SMALL_HEIGHT * 2 + G_H + e]), TFLOAD(&smallTrig[SMALL_HEIGHT * 2 + lowMe]));
 #else
-  return TOLOAD(&smallTrig[SMALL_HEIGHT * 5 + e * G_H + lowMe]);
+  return TOLOAD(&smallTrig[SMALL_HEIGHT * 2 + e * G_H + lowMe]);
 #endif
 }
 #endif

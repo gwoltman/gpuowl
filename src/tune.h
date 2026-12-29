@@ -74,7 +74,49 @@ private:
 
   int workers = 1;              // -tune workers=N: time -use options with N concurrent workers
 
-  double timeOption(u64 exponent, FFTConfig fft, int quick, u32* usedWmul = nullptr);
+  // Whether to time the FP64 variant 0 (BCAST):  the device runs it, and by default only on AMD (-tune variant0=0|1)
+  bool variant0 = false;
+  // The time per call of carryFused with each FP64 width variant and of tailSquare with each height variant, by width / height (rankVariants)
+  std::map<u32, std::map<u32, double>> widthTimes, heightTimes;
+  // The best WMUL by FFT type and width (bestWmul)
+  std::map<std::pair<int, u32>, u32> wmuls;
+  bool oneWmulPerType = false;                          // -tune level=minimal:  only time WMUL at a type's first width
+
+  // Register limits and other settings found for one tune.txt entry are used for the others with the same kernels:  the limits as the
+  // first thing to try, with a full search only if they are slower there (-tune sharedregs=0 for a full search each time).
+  bool shareRegs = true;
+  std::map<std::string, int> knownRegs;                 // by regId (tune.cpp), 0 = the compiler's default registers
+  std::map<std::string, std::map<std::string, int>> shapeSettings;   // INPLACE and the tiles, by FP64 shape and middle variant
+
+  // Take the shortcuts that hardly change the result (-tune full does not):  check only the final entries for errors (checkedEntry), don't
+  // time the INPLACE values and tiles that keep losing (inplacesToTime, tileWins), don't tune the registers of settings that lost,
+  // and on AMD only try register limits close to the registers a kernel uses
+  bool fast = true;
+  std::map<std::string, std::map<int, int>> inplaceLosses;           // how often each INPLACE value lost in a row, see inplaceLossesOf
+  std::map<std::string, int> tileWins;                               // how often TILE64=16 or TILE32=16 won in a row, by FFT type
+
+  // An option that only changes one kernel is timed by that kernel, which varies less than a whole iteration.  key:  the start of the
+  // kernel's REGxxxx key.  rest:  the rest of the iteration, from the option's first timing.
+  struct KernelClock { std::string key; double rest = -1; };
+
+  double timeOption(u64 exponent, FFTConfig fft, int quick, u32* usedWmul = nullptr, KernelClock* clock = nullptr,
+                    const std::vector<KeyVal>& config = {});
+
+  // The FP64 variants of a shape's width or height that are worth timing on this device
+  [[nodiscard]] std::vector<u32> variantsOf(const FFTShape& shape, bool height) const;
+  // Those not beaten by a variant that is at least as accurate and faster (as ranked by rankVariants)
+  [[nodiscard]] std::vector<u32> usefulVariants(const FFTShape& shape, bool height) const;
+  // Fill in widthTimes and heightTimes for this shape's width and height where they are missing
+  void rankVariants(const FFTShape& shape, int quick);
+  void rankOn(const FFTShape& test, int quick);
+  // The fastest FP64 variant for this shape's width and height, with middle variant 0
+  u32 fastestVariant(const FFTShape& shape, int quick);
+
+  // The best WMUL for this FFT's type and width, timed once.  wmulUses:  as a tune.txt setting if it differs from what the FFT gets
+  // without it.  knownWmul:  without timing, the best one known for this type or, failing that, for this kind of FFT (FP64 or not).
+  u32 bestWmul(FFTConfig fft, int quick);
+  std::vector<KeyVal> wmulUses(FFTConfig fft, int quick);
+  [[nodiscard]] std::vector<KeyVal> knownWmul(const FFTConfig& fft) const;
 
   float maxBpw(FFTConfig fft);
   float zForBpw(float bpw, FFTConfig fft, u32);
@@ -95,6 +137,14 @@ private:
   // the new entry.
   TuneEntry retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm);
 
+  // The entry with its cost from a timing with the error check, or an infinite one if it fails (see tune.cpp)
+  TuneEntry checkedEntry(const TuneEntry& e, int quick, const RegLimits& sm);
+
+  // The INPLACE values worth timing for this FFT, from how they did for similar ones
+  std::map<int, int>& inplaceLossesOf(const FFTConfig& fft);
+  std::vector<int> inplacesToTime(const FFTConfig& fft);
+  void recordInplaces(const FFTConfig& fft, const std::map<int, double>& costs);
+
 public:
   Tune(GpuCommon shared) : shared{shared} {}
 
@@ -114,8 +164,9 @@ public:
   void regTune(int quick, const vector<FFTShape>& onlyShapes, const std::set<std::string>* onlySpecs = nullptr,
                u64 minExp = 0, u64 maxExp = UINT64_MAX / 2);
 
-  // Time the other variants of the FFT shapes in tune.txt (or only onlyShapes) as -tune times a shape, add those that earn an entry,
-  // then tune their register usage.  variant0 is whether this device runs variant 0 (BCAST).  Variants with a max exponent outside
-  // [minExp, maxExp] are skipped.
-  void variantTune(int quick, bool variant0, const vector<FFTShape>& onlyShapes, u64 minExp, u64 maxExp);
+  // For each FP64 FFT shape in tune.txt (or only onlyShapes), predict the time of every combination of variants from a few timings of the
+  // kernels they change, time those predicted to be the fastest for some exponent, and add those that earn an entry.  Variants with a max
+  // exponent outside [minExp, maxExp] are skipped.  Returns the new entries (FFTConfig specs).  timedSpecs:  entries timed in this run.
+  std::set<std::string> variantTune(int quick, const vector<FFTShape>& onlyShapes, u64 minExp, u64 maxExp,
+                                    const std::set<std::string>& timedSpecs = {});
 };

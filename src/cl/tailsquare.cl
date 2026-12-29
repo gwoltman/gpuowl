@@ -526,7 +526,7 @@ KERNEL_CAP(G_H) tailSquare(PA_TS(T2) out, CPA_TS(T2) in, u32 base, Trig smallTri
 #elif TAIL_TRIGS32 == 1
   // Calculate number of trig values used by fft_HEIGHT (see genSmallTrigCombo in trigBufCache.cpp)
   // The trig values used here are pre-computed and stored after the fft_HEIGHT trig values.
-  u32 height_trigs = SMALL_HEIGHT*5;
+  u32 height_trigs = SMALL_HEIGHT*2;
   // Read a hopefully cached line of data and one non-cached F2 per line
   F2 trig = TFLOAD(&smallTrigF2[height_trigs + me]);                    // Trig values for line zero, should be cached
   F2 mult = TSLOAD(&smallTrigF2[height_trigs + G_H + line1]);           // Line multiplier
@@ -536,7 +536,7 @@ KERNEL_CAP(G_H) tailSquare(PA_TS(T2) out, CPA_TS(T2) in, u32 base, Trig smallTri
 #else
   // Calculate number of trig values used by fft_HEIGHT (see genSmallTrigCombo in trigBufCache.cpp)
   // The trig values used here are pre-computed and stored after the fft_HEIGHT trig values.
-  u32 height_trigs = SMALL_HEIGHT*5;
+  u32 height_trigs = SMALL_HEIGHT*2;
   // Read pre-computed trig values
   F2 trig = TOLOAD(&smallTrigF2[height_trigs + line1*G_H + me]);
 #endif
@@ -632,7 +632,7 @@ KERNEL_CAP(G_H * 2) tailSquare(PA_TS(T2) out, CPA_TS(T2) in, u32 base, Trig smal
 #elif TAIL_TRIGS32 == 1
   // Calculate number of trig values used by fft_HEIGHT (see genSmallTrigCombo in trigBufCache.cpp)
   // The trig values used here are pre-computed and stored after the fft_HEIGHT trig values.
-  u32 height_trigs = SMALL_HEIGHT*5;
+  u32 height_trigs = SMALL_HEIGHT*2;
   // Read a hopefully cached line of data and one non-cached F2 per line
   F2 trig = TFLOAD(&smallTrigF2[height_trigs + lowMe]);                                 // Trig values for line zero, should be cached
   F2 mult = TSLOAD(&smallTrigF2[height_trigs + G_H + line_u*2 + isSecondHalf]);         // Two multipliers.  One for line u, one for line v.
@@ -642,7 +642,7 @@ KERNEL_CAP(G_H * 2) tailSquare(PA_TS(T2) out, CPA_TS(T2) in, u32 base, Trig smal
 #else
   // Calculate number of trig values used by fft_HEIGHT (see genSmallTrigCombo in trigBufCache.cpp)
   // The trig values used here are pre-computed and stored after the fft_HEIGHT trig values.
-  u32 height_trigs = SMALL_HEIGHT*5;
+  u32 height_trigs = SMALL_HEIGHT*2;
   // Read pre-computed trig values
   F2 trig = TOLOAD(&smallTrigF2[height_trigs + line_u*G_H*2 + me]);
 #endif

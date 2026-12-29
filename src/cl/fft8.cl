@@ -191,6 +191,17 @@ void OVERLOAD fft8_4(T2 *u) {
   fft4by(u, 1, 2, 8);
 }
 
+// For FUSE_WEIGHT_BUTTERFLY.  Same as fft8_4, but the caller has already done the first butterfly's adds/subs of u[i] and u[i+4] (see carryfused.cl),
+// the same pairs as in an fft8.  This is fft4_skip1 on the even and on the odd u values.
+void OVERLOAD fft8_4_skip1(T2 *u) {
+  X2(u[0], u[2]);
+  X2t4(u[4], u[6]);
+  SWAP(u[2], u[4]);
+  X2(u[1], u[3]);
+  X2t4(u[5], u[7]);
+  SWAP(u[3], u[5]);
+}
+
 // Perform the last three levels of a radix-16 butterfly.  The initial radix-2 has already been performed and shufl'ed.
 // This is used by SIZE=1K, RADIX=8 fft.  There are two versions, one for the first eight radix-16 values and one for the second eight radix-16 values.
 void OVERLOAD fft8_16a(T2 *u) {
@@ -235,6 +246,16 @@ void OVERLOAD fft8_16b(T2 *u) {
 void OVERLOAD fft8_4(F2 *u) {
   fft4by(u, 0, 2, 8);
   fft4by(u, 1, 2, 8);
+}
+
+// For FUSE_WEIGHT_BUTTERFLY, see the FP64 version above
+void OVERLOAD fft8_4_skip1(F2 *u) {
+  X2(u[0], u[2]);
+  X2t4(u[4], u[6]);
+  SWAP(u[2], u[4]);
+  X2(u[1], u[3]);
+  X2t4(u[5], u[7]);
+  SWAP(u[3], u[5]);
 }
 
 // Perform the last three levels of a radix-16 butterfly.  The initial radix-2 has already been performed and shufl'ed.

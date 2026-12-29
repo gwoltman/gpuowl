@@ -394,6 +394,10 @@ public:
   // The WMUL this Gpu runs with, after clDefines lowered a requested value the FFT or device cannot use
   [[nodiscard]] u32 effectiveWmul() const { return wmul; }
 
+  // The INPLACE an FFT gets without the setting:  1 (nVidia friendly layout) on nVidia, 2 (AMD friendly layout) on wave32 AMD (RDNA), and
+  // not in place on the others, including wave64 AMD.  Must match base.cl.
+  static u32 defaultInplace(cl_device_id id) { return isNvidiaGpu(id) ? 1 : isAmdGpu(id) && getAmdWavefrontWidth(id) == 32 ? 2 : 0; }
+
   // Whether the width / height side loses LDSPAD under this device's local-memory limit while still allowing LDSSWIZ
   // (LDSMUL <= 1 and workgroup >= 64).  Used by -tune so LDSSWIZ_W/H is timed only on entries that actually drop LDSPAD.
   struct LdsSwizzleEligible { bool w{}, h{}; };
@@ -407,9 +411,9 @@ public:
   // With -use PM1_JACOBI=1, gcd computes the Jacobi symbols that check a loaded savefile and the final residue.
   PM1Result pm1Stage1(const Task& task, Gcd& gcd);
 
-  double timePRP(int quick = 7);
+  double timePRP(int quick = 7, bool check = true);
   // Start compiling the kernels a PRP test runs (squaring, modMul, the check), so that they compile in parallel
-  void prefetchPRPKernels();
+  void prefetchPRPKernels(bool squaringsOnly = false);
 
   // REGxxxx values up to this are an occupancy: minimum blocks per SM (CUDA launch bounds) or waves per SIMD (AMD).  Larger values
   // are a register count.  20 is the most waves per SIMD of any AMD GPU (RDNA1); no kernel runs usefully in so few registers.

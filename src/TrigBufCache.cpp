@@ -243,6 +243,47 @@ static vector<double2> genSmallTrigFP64(u32 size, u32 radix) {
 
     // Convert to a vector of double2
     for (u32 i = 0; i < tab1.size(); i += 2) tab.emplace_back(tab1[i], tab1[i+1]);
+
+    // Variants 3 to 5 (see "Variants 3, 4 and 5" in fftbase.cl) use the unused space after each set.  A radix step that follows an FFT of length p needs
+    // powers of w = root(p * radix)^col, col < p.
+    vector<u32> const steps = size == 256 ? (radix == 4 ? vector<u32>{4, 16, 64} : vector<u32>{4, 32}) : size == 512 ? vector<u32>{8, 64} :
+                              size == 1024 ? vector<u32>{8, 128} : size == 2048 ? vector<u32>{16, 256} : vector<u32>{8, 64, 512};
+    if (size > 256) { tab.resize(tab.size() + 64); }    // TWIDDLE_GAP in fftbase.cl
+    if (!save_one_more_mul) {
+      // Cosine and sine/cosine.  Radix 8:  lines of w^4, w^2, w, w * w8.  Radix 4:  lines of w^2, w.
+      for (u32 const p : steps) {
+        for (u32 power = radix / 2; power; power /= 2) {
+          for (u32 col = 0; col < p; ++col) { tab.push_back(root1over(size, power * (WG / p) * col)); }
+        }
+        if (radix == 8) for (u32 col = 0; col < p; ++col) { tab.push_back(root1over(size, WG / p * col + size / 8)); }
+      }
+      // 1K and 2K also do radix-2 steps, with twiddles root(2*p)^k, k < p.  For k >= p/2 the kernels use i * root(2*p)^(k - p/2).
+      // First the sine/cosines for the last radix-2:  2 lines of p/8 pairs, k = 2*i * p/8 + col and k = (2*i + 1) * p/8 + col.
+      if (size == 1024 || size == 2048) {
+        u32 const p = WG / 2;
+        for (u32 k = 0; k < p / 2; k += p / 4) {
+          for (u32 col = 0; col < p / 8; ++col) { tab.push_back({root1over(2 * p, k + col).second, root1over(2 * p, k + p / 8 + col).second}); }
+        }
+      }
+      // Then the cosines, negated for the a - w * b half.  The two halves must be exactly minus one another.
+      auto addCosines = [&](u32 p) {
+        auto cosine = [&](u32 k) { double const c = root1over(2 * p, k % (p / 2)).first; return k < p ? c : -c; };
+        for (u32 k = 0; k < 2 * p; k += 2) { tab.push_back({cosine(k), cosine(k + 1)}); }
+      };
+      if (size == 2048) { addCosines(8); }
+      if (size == 1024 || size == 2048) { addCosines(WG / 2); }
+      assert(tab.size() <= 3*size);
+    } else {
+      // For TWIDDLE_LOADS < radix / 2.  Radix 8:  lines of w as (cosine - 1, sine), w^4, w.  The last is for TWIDDLE_FANCY=0.  Radix 4:  w.
+      for (u32 const p : steps) {
+        if (radix == 8) {
+          for (u32 col = 0; col < p; ++col) { tab.push_back(root1Fancy(size, WG / p * col)); }
+          for (u32 col = 0; col < p; ++col) { tab.push_back(root1(size, 4 * (WG / p) * col)); }
+        }
+        for (u32 col = 0; col < p; ++col) { tab.push_back(root1(size, WG / p * col)); }
+      }
+      assert(tab.size() <= 5*size);
+    }
   }
 
   tab.resize(5*size);
@@ -411,56 +452,29 @@ float2 root1FP32(u32 N, u32 k) {
  
 }
 
-// Epsilon value, 2^-50, should have an exact representation as a float.  Used to avoid divide-by-zero in root1overFP32.
-const double epsilonFP32 = 8.8817841970012523233890533447266e-16;  // Protect against divide by zero
-
-// Returns the primitive root of unity of order N, to the power k.  Returned format is cosine, sine/cosine.
+// Returns the primitive root of unity of order N, to the power k, as (cosine, sine/cosine).  Of the floats on either side of each value it takes the
+// pair whose twiddle, cosine * (1 + i * sine/cosine), has the length closest to one.  (As roundTrig does for cosine and sine.)  The round-off error of
+// variants 4 and 5 was 13% higher with each value rounded to the nearest, and 7% with the sine divided by the rounded cosine as root1over does for FP64.
+// Why:  an error in the length that all twiddles share counts twice as much as a random one.  On average this rule makes the twiddles a little too long,
+// which offsets float(sqrt(1/2)) being too small.  In FP64 sqrt(1/2) is rounded up and the same rule raised the round-off error by 6%.
 static float2 root1overFP32(u32 N, u32 k) {
   assert(k < N);
 
-  double const angle = M_PI * k / (N / 2);
-  double c = cos(angle);
-  double s = sin(angle);
-
-  if (c > -1.0e-15 && c < 1.0e-15) c = epsilonFP32;
-  s = s / c;
-  return {float(c), float(s)};
-}
-
-// Returns the primitive root of unity of order N, to the power k.  Returns only the cosine value.
-static float root1cosFP32(u32 N, u32 k) {
-  assert(k < N);
+  // For a zero cosine 2^-30:  small enough to add nothing to a float, and (type 4's data gets large) far from an infinity when multiplied by 1/2^-30
+  if (k % (N / 2) == N / 4) { return {0x1p-30f, float((k < N / 2 ? 1 : -1) * 0x1p30f)}; }
 
   double const angle = M_PI * k / (N / 2);
-  double c = cos(angle);
-
-  if (c > -1.0e-15 && c < 1.0e-15) c = epsilonFP32;
-  return float(c);
-}
-
-// Returns the primitive root of unity of order N, to the power k.  Returns only the cosine value divided by another cosine value.
-static float root1cosoverFP32(u32 N, u32 k, double over) {
-  assert(k < N);
-
-  double const angle = M_PI * k / (N / 2);
-  double c = cos(angle);
-
-  if (c > -1.0e-15 && c < 1.0e-15) c = epsilonFP32;
-  return float(c / over);
-}
-
-// Interleave two lines of trig values so that AMD GPUs can use global_load_dwordx4 instructions
-static void F2shuffle(u32 size, u32 radix, u32 line, vector<float> &tab) {
-  vector<float> line1, line2;
-  u32 const line_size = size / radix;
-  for (u32 col = 0; col < line_size; ++col) {
-    line1.push_back(tab[line*line_size + col]);
-    line2.push_back(tab[(line+1)*line_size + col]);
+  double const c = cos(angle), t = sin(angle) / c;
+  auto otherSide = [](float f, double x) { return std::nextafter(f, f < x ? INFINITY : -INFINITY); };
+  float2 best{float(c), float(t)};
+  double bestError = 1;
+  for (float const tryC : {float(c), otherSide(float(c), c)}) {
+    for (float const tryT : {float(t), otherSide(float(t), t)}) {
+      double const error = abs(double(tryC) * tryC * (1 + double(tryT) * tryT) - 1);
+      if (error < bestError) { best = {tryC, tryT}; bestError = error; }
+    }
   }
-  for (u32 col = 0; col < line_size; ++col) {
-    tab[line*line_size + 2*col] = line1[col];
-    tab[line*line_size + 2*col + 1] = line2[col];
-  }
+  return best;
 }
 
 static vector<float2> genSmallTrigFP32(u32 size, u32 radix) {
@@ -501,73 +515,32 @@ static vector<float2> genSmallTrigFP32(u32 size, u32 radix) {
   }
   tab.resize(size);
 
-// New fft_WIDTH and fft_HEIGHT
-// We need two versions of trig values.  One where we save one more mul and one where we don't.
-// In theory, we should always use save one more mul but the rocm optimizer is doing something weird in fft_WIDTH.
-
-  for (u32 save_one_more_mul = 0; save_one_more_mul <= 1; ++save_one_more_mul) {
-    vector<float> tab1;
-    if (save_one_more_mul) tab.resize(3*size);
-
-    // Sine/cosine values for first fft4 or fft8
-    for (u32 line = 1; line < radix; ++line) {
-      for (u32 col = 0; col < WG; ++col) {
-        float2 const root = root1overFP32(size, col * line);
-        tab1.push_back(root.second);
-      }
+  // Variants 4 and 5 (see "FP32 variants 4 and 5" in fftbase.cl), laid out as FP64's variant 5.  A radix step that follows an FFT of length p needs powers of
+  // w = root(p * radix)^col, col < p, as (cosine, sine/cosine).  Radix 8:  lines of w^4, w^2, w, w * w8.  Radix 4:  lines of w^2, w.
+  vector<u32> const steps = size == 256 ? (radix == 4 ? vector<u32>{4, 16, 64} : vector<u32>{4, 32}) : size == 512 ? vector<u32>{8, 64} :
+                            size == 1024 ? vector<u32>{8, 128} : size == 2048 ? vector<u32>{16, 256} : vector<u32>{8, 64, 512};
+  for (u32 const p : steps) {
+    for (u32 power = radix / 2; power; power /= 2) {
+      for (u32 col = 0; col < p; ++col) { tab.push_back(root1overFP32(size, power * (WG / p) * col)); }
     }
-
-    // Sine/cosine values for later fft4 or fft8
-    for (u32 line = 0; line < radix; ++line) {
-      for (u32 col = 0; col < WG; col += radix) {
-        float2 const root = root1overFP32(size, col * line);
-        tab1.push_back(root.second);
-      }
-    }
-
-    // Cosine values for first fft4 or fft8 (output in post-shufl order)
-    for (u32 grp = 0; grp < WG; ++grp) {
-      u32 const line = grp / (WG/radix);  // Output "line" number, where each line multiplies a different u[i].  There are radix lines.  Each line has WG values.
-      for (u32 col = 0; col < radix; ++col) {
-        float divide_by = 1.0;
-        // Compute cosine3 / cosine1
-        if ((radix == 4 && line == 3) || (radix == 8 && save_one_more_mul && line == 3)) {
-          divide_by = root1cosFP32(size, col * (grp - 2*(WG/radix)));
-        }
-        // Compute cosine5 / cosine1, cosine6 / cosine2, cosine7 / cosine3
-        if (radix == 8 && ((save_one_more_mul && line == 5) || line == 6 || line == 7)) {
-          divide_by = root1cosFP32(size, col * (grp - 4*(WG/radix)));
-        }
-        tab1.push_back(root1cosoverFP32(size, col * grp, divide_by));
-      }
-    }
-
-    // Cosine values for later fft4 or fft8 (output in post-shufl order).  Similar to cosines above but output every radix-th value.
-    for (u32 grp = 0; grp < radix; ++grp) {
-      for (u32 col = 0; col < WG; col += radix) {
-        u32 const line = col / (WG/radix);
-        double divide_by = 1.0;
-        // Compute cosine3 / cosine1
-        if ((radix == 4 && line == 3) || (radix == 8 && save_one_more_mul && line == 3)) {
-          divide_by = root1cosFP32(size, grp * (col - 2*(WG/radix)));
-        }
-        // Compute cosine5 / cosine1, cosine6 / cosine2, cosine7 / cosine3
-        if (radix == 8 && ((save_one_more_mul && line == 5) || line == 6 || line == 7)) {
-          divide_by = root1cosFP32(size, grp * (col - 4*(WG/radix)));
-        }
-        tab1.push_back(root1cosoverFP32(size, grp * col, divide_by));
-      }
-    }
-
-    // Interleave first fft4 or fft8 trig values for faster AMD GPU access
-    for (u32 i = 0; i < radix-2; i += 2) F2shuffle(size, radix, i, tab1);
-    for (u32 i = radix; i < 2*radix; i += 2) F2shuffle(size, radix, i, tab1);
-
-    // Convert to a vector of float2
-    for (u32 i = 0; i < tab1.size(); i += 2) tab.emplace_back(tab1[i], tab1[i+1]);
+    if (radix == 8) for (u32 col = 0; col < p; ++col) { tab.push_back(root1overFP32(size, WG / p * col + size / 8)); }
   }
+  // 1K and 2K also do radix-2 steps, see genSmallTrigFP64
+  if (size == 1024 || size == 2048) {
+    u32 const p = WG / 2;
+    for (u32 k = 0; k < p / 2; k += p / 4) {
+      for (u32 col = 0; col < p / 8; ++col) { tab.push_back({root1overFP32(2 * p, k + col).second, root1overFP32(2 * p, k + p / 8 + col).second}); }
+    }
+  }
+  auto addCosines = [&](u32 p) {
+    auto cosine = [&](u32 k) { float const c = root1overFP32(2 * p, k % (p / 2)).first; return k < p ? c : -c; };
+    for (u32 k = 0; k < 2 * p; k += 2) { tab.push_back({cosine(k), cosine(k + 1)}); }
+  };
+  if (size == 2048) { addCosines(8); }
+  if (size == 1024 || size == 2048) { addCosines(WG / 2); }
+  assert(tab.size() <= 2*size);
 
-  tab.resize(5*size);
+  tab.resize(2*size);
   return tab;
 }
 

@@ -60,16 +60,17 @@ void OVERLOAD fft7(T2 *u) { return fft7by(u, 0, 1, 7); }
 
 // 38 FMA + 18 ADD.  The method of fft11.cl (prime95's gwnum/zr11.mac): pair inputs k and 7-k, then each output pair j, 7-j is
 // (u0 + sum_k cos(j*k*tau/7) sum_k) +- sum_k sin(j*k*tau/7) dif_k, with w = e^(2*pi*i/7).  cbase = u0 + cos(2*tau/7) * sum zeroes one
-// term per cos row (the cosine nearest the middle of the range: the smallest coefficients), and the sin rows are scaled by sin(3*tau/7),
-// the most accurately represented sine.
+// term per cos row (the cosine nearest the middle of the range: the smallest coefficients), and the sin rows are scaled by sin(3*tau/7).
+// The constants are not simply the FP64 ones rounded:  the subtracted cosine and the scaling sine are the best floats near the exact values,
+// and the others are computed from those two floats, so that the resulting cosines and sines come closest to the exact ones.
 // Accumulation order (a double-precision study: a few percent less round-off than index order): cos terms by |coef| rank 1,0 (largest first), sin terms smallest first.
 void OVERLOAD fft7by(F2 *u, u32 base, u32 step, u32 M) {
-  const float COS2 = -0.2225209339563144042889f;   // cos(2*tau/7): subtracted from every cos coefficient, it zeroes one term per cos row
-  const float C1_C2 = 0.8460107358150479348139f;   // cos(1*tau/7) - cos(2*tau/7)
-  const float C3_C2 = -0.6784479339461047219472f;  // cos(3*tau/7) - cos(2*tau/7)
-  const float SIN3 = 0.4338837391175581204758f;    // sin(3*tau/7): factored out of the sin rows, it makes one term per row a plain add
-  const float S1_S3 = 1.8019377358048382524722f;   // sin(1*tau/7) / sin(3*tau/7)
-  const float S2_S3 = 2.2469796037174670610500f;   // sin(2*tau/7) / sin(3*tau/7)
+  const float COS2 = -0.22252095f;                 // cos(2*tau/7): subtracted from every cos coefficient, it zeroes one term per cos row
+  const float C1_C2 = 0.84601074f;                 // cos(1*tau/7) - cos(2*tau/7)
+  const float C3_C2 = -0.6784479f;                 // cos(3*tau/7) - cos(2*tau/7)
+  const float SIN3 = 0.43388373f;                  // sin(3*tau/7): factored out of the sin rows, it makes one term per row a plain add
+  const float S1_S3 = 1.8019378f;                  // sin(1*tau/7) / sin(3*tau/7)
+  const float S2_S3 = 2.2469797f;                  // sin(2*tau/7) / sin(3*tau/7)
 
   X2_mul_t4(A(1), A(6));
   X2_mul_t4(A(2), A(5));

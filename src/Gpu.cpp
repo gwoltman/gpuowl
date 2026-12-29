@@ -150,7 +150,118 @@ vector<u32> nttWeightTable(FFTConfig fft, u64 E, u32 W, u32 H, u32 nW, bool nvid
   return table;
 }
 
-Weights genWeights(FFTConfig fft, u64 E, u32 W, u32 H, u32 nW, bool nvidiaGpu, int nttTable) {
+
+// Gain correction.  The rounded constants of an FFT (twiddles, sqrt(1/2), the constants of the odd middles, fftMiddleOut's scale factor, the
+// weights) have length errors that do not average to zero, so one squaring multiplies every result by 1 + gain, with a gain of up to 3 units
+// of the last place (2^-53 or 2^-24).  Unlike the random round-off it is the same for all words, and the per-thread inverse weights can take
+// it out without any change to the kernels.  It lowers ROEavg by up to 16%, most where the gain is large (FP64 variants 0, 2, 4, FP32 variant 1).
+// The gain is a sum of two parts:  shapeGain depends only on the FFT, exponentGain is calculated for the exponent.  A gain error of 0.3 units
+// costs only 0.2% of ROE, so the tables need not be exact.
+
+// The gain of an FFT without its weights and scale factor.  Measured from the output of fftW against the exact integers, averaged over all the
+// words, with exponentGain subtracted (repeatable to 0.1 units in FP64, 0.3 in FP32).  The forward transform's gain counts twice (squaring).
+// Changing twiddle tables or the constants of a small FFT changes these values.
+static double shapeGain(const FFTConfig& fft, u32 nW, u32 nH, bool tabmulChain) {
+  // Per side, by size:  256 (radix 4), 256 (radix 8), 512, 1K, 2K, 4K
+  using Sizes = array<float, 6>;
+  static constexpr Sizes SIDE64[6] = {
+    { 2.3f,  0.0f,  0.7f,  1.6f,  0.0f,  0.0f},        // Variant 0
+    { 0.3f,  0.6f,  0.5f,  1.6f,  0.9f,  1.0f},        // Variant 1
+    {-0.6f,  0.6f,  1.0f,  1.5f,  0.9f,  1.5f},        // Variant 2
+    {-0.3f, -0.6f,  0.6f,  0.4f,  1.5f,  1.0f},        // Variant 3:  0.4 less than measured.  Its errors are uneven, which gave a lower ROE
+    {-0.1f,  0.7f,  1.4f,  1.3f,  1.5f,  2.0f},        // Variant 4
+    {-0.1f, -0.1f,  0.2f,  0.2f,  0.3f,  0.2f},        // Variant 5
+  };
+  static constexpr Sizes SIDE64_NOCHAIN = {-0.1f,  1.1f,  1.4f,  1.4f,  1.0f,  2.0f};      // Variant 1 with TABMUL_CHAIN=0
+  static constexpr Sizes SIDE32[2] = {
+    {-0.3f, -0.2f, -0.8f, -0.2f, -0.5f, -1.1f},                 // Variant 1
+    {-0.3f, -0.2f, -0.1f,  0.0f,  0.0f, -0.2f},                 // Variants 4 and 5
+  };
+  // By MIDDLE, from 1.  FP64's second row is for middle variant 1
+  static constexpr float MIDDLE64[2][16] = {
+    {-0.2f, 0.2f, -0.2f, 0.5f, 0.8f, -0.7f, 0.4f, 0.5f, -0.2f, 0.8f,  0.0f, -0.7f, 0.1f, 0.3f, 0.1f, 0.4f},
+    {-0.2f, 0.2f, -0.5f, 0.3f, 0.8f, -0.4f, 0.4f, 0.5f, -0.2f, 1.0f,  0.0f, -0.3f, 0.1f, 0.5f, 0.3f, 0.2f},
+  };
+  static constexpr float MIDDLE32[16] =
+    { 0.5f, 0.3f,  0.3f, 0.5f, -0.1f, -0.3f, -0.1f, -0.4f, 0.2f, 0.1f, -0.4f, -0.6f, -0.6f, -0.1f, -0.5f, 0.1f};
+
+  auto side = [&](u32 size, u32 radix, u32 variant) {
+    u32 const i = size == 256 ? (radix == 8 ? 1 : 0) : std::countr_zero(size) - 7;
+    if (fft.FFT_FP32) { return SIDE32[variant >= 4][i]; }
+    // Variant 2 runs variant 1's code at 2K and at 256 with radix 8 (see FFTShape::hasVariant2W)
+    if (variant == 2 && (i == 1 || i == 4)) { variant = 1; }
+    // Variant 0 at 256 (radix 4) computes its twiddle with slowTrig_N, whose coefficients are better for a multiple of 5 (see trigCoefs)
+    if (variant == 0 && i == 0 && fft.shape.middle % 5 == 0) { return 0.3f; }
+    return variant == 1 && !tabmulChain ? SIDE64_NOCHAIN[i] : SIDE64[variant][i];
+  };
+  u32 const m = fft.shape.middle - 1;
+  return side(fft.shape.width, nW, variant_W(fft.variant)) + side(fft.shape.height, nH, variant_H(fft.variant)) +
+         (fft.FFT_FP32 ? MIDDLE32[m] : MIDDLE64[variant_M(fft.variant) == 1][m]);
+}
+
+// 2^-(k/N), k <= N, to about 58 bits as an unevaluated sum of two doubles.  long double is only a double with MSVC.  As in fancyMul, the extra
+// bits come from a factor's distance to one:  2^-(k/N) = 2^-(i/8) * (1 + m1), with |m1| < 0.045.
+struct HiLo { double hi, lo; };
+static HiLo invPow2(u32 k, u32 N) {
+  static constexpr HiLo EIGHTHS[9] = {          // 2^-(i/8)
+    {1.0, 0.0}, {0.9170040432046712, 1.6415536121228136e-17}, {0.8408964152537145, 4.099505010290748e-17},
+    {0.7711054127039704, 3.9749174048488104e-17}, {0.7071067811865476, -4.833646656726457e-17}, {0.6484197773255048, 1.2691251397444157e-17},
+    {0.5946035575013605, 1.991007615732823e-17}, {0.5452538663326288, -1.5233910399062356e-17}, {0.5, 0.0},
+  };
+  u32 const i = (u64(k) * 8 + N / 2) / N;
+  double const m1 = std::expm1(-M_LN2 * (double(k) * 8 - double(i) * N) / (8.0 * N));
+  return {EIGHTHS[i].hi, std::fma(EIGHTHS[i].hi, m1, EIGHTHS[i].lo)};
+}
+
+// The gain of the weights and of fftMiddleOut's scale factor for an exponent.  T holds the (inverse weight, weight) pairs of genWeights.  Follows
+// carryFused's roundings on a sample of the lines.  Each word counts by the energy its weight error is multiplied with:  that of the weighted
+// word for the weight (times two for the squaring), of the result for the inverse weight.
+template<typename F>
+static double exponentGain(const FFTConfig& fft, u32 N, u64 E, u32 W, u32 H, u32 nW, const F* T) {
+  bool const pfa = fft.isPfa();
+  u32 const BH = pfa ? H / fft.shape.pfaRadix() : H, lines = pfa ? W : W / nW;           // The tables' line entries start at lines
+  u32 const gw = pfa && (fft.NTT_GF31 || fft.NTT_GF61) ? W : W / nW;                      // The PFA hybrids read every pair from the tables
+  auto stepOf = [&](u32 k) { return extra(N, E, k % N); };             // The weight of word k is 2^(stepOf(k) / N)
+
+  double sum[2]{}, norm[2]{};
+  for (int inv : {0, 1}) {
+    auto stepM1 = [&](u32 k) { return F(expm1l((inv ? -M_LN2l : M_LN2l) * stepOf(k) / N)); };
+    F const wordStep = stepM1(1);
+    vector<u32> dist;                                     // From a thread's pair 0 to its pair i, see fweightStep and pfaFWeightStep.  With PFA
+    vector<F> steps;                                      // the pairs are in different rows, always a multiple of 1 / nW of all the pairs apart
+    for (u32 i = 0; i < W / gw; ++i) {
+      u32 d = i * gw * BH;
+      while (gw < W && d % (N / 2 / nW)) { d += W * BH; }
+      dist.push_back(d);
+      steps.push_back(stepM1(2 * d));
+    }
+
+    u32 const samples = std::clamp(32768 / W, 8u, 64u);
+    for (u32 s = 0; s < samples; ++s) {
+      u32 const line = s * (H / samples) + s * 7 % (H / samples);
+      for (u32 x = 0; x < W; ++x) {
+        u32 const word = 2 * (x % gw * BH + line % BH + line / BH * (W * BH) + dist[x / gw]);
+        F const t = T[2 * (x % gw) + 1 - inv];
+        F w = std::fma(t, T[2 * (lines + line) + 1 - inv], t);
+        if (x >= gw) { w = std::fma(w, steps[x / gw], w); }
+        for (u32 k = word; k < word + 2; ++k) {
+          if (k != word) { w = std::fma(w, wordStep, w); }
+          HiLo const exact = invPow2(inv ? stepOf(k) : N - stepOf(k), N);     // w is this times 1 + error and a power of two
+          double const scaled = std::ldexp(double(w), -int(std::lrint(std::log2(w / exact.hi))));
+          double const error = (scaled - exact.hi - exact.lo) / exact.hi;
+          double const energy = exp2(2 * (inv ? -double(stepOf(k)) : double(stepOf(k + 1))) / N);
+          sum[inv] += energy * error;
+          norm[inv] += energy;
+        }
+      }
+    }
+  }
+  double const divisor = (fft.FFT_FP64 ? 16.0 : 2.0) * N;                    // fftMiddleOut's, its inverse is exact unless MIDDLE has an odd factor
+  double const scaleError = std::fma(double(F(1 / divisor)), divisor, -1.0);
+  return (2 * sum[0] / norm[0] + sum[1] / norm[1] + scaleError) * exp2(std::numeric_limits<F>::digits);
+}
+
+Weights genWeights(FFTConfig fft, u64 E, u32 W, u32 H, u32 nW, u32 nH, bool nvidiaGpu, int nttTable, bool tabmulChain) {
   u32 const N = 2u * W * H;
   u32 const groupWidth = W / nW;
 
@@ -163,6 +274,17 @@ Weights genWeights(FFTConfig fft, u64 E, u32 W, u32 H, u32 nW, bool nvidiaGpu, i
   bool const pfa = fft.isPfa();
   u32 const pfaR = fft.shape.pfaRadix(), pfaBH = H / pfaR, pfaL = W * pfaBH;
   auto pfaK = [&](u32 i) { return i < W ? i * pfaBH : i - W - (i - W) / pfaBH * pfaBH + (i - W) / pfaBH * pfaL; };  // word k / 2 of entry i
+
+  // Takes the FFT's gain (see shapeGain) out of the per-thread inverse weights, before their rounding.  tab holds the finished tables
+  auto correctGain = [&]<typename F>(vector<F>& tab, double unscale) {
+    int const digits = std::numeric_limits<F>::digits;
+    double const gain = shapeGain(fft, nW, nH, tabmulChain) + exponentGain(fft, N, E, W, H, nW, tab.data());
+    for (u32 i = 0; i < (pfa ? W : groupWidth); ++i) {
+      HiLo const iw = invPow2(extra(N, E, pfa ? 2 * pfaK(i) : kAt(H, 0, i)), N);
+      double const corrected = iw.hi + (iw.lo - (iw.hi + iw.lo) * gain * exp2(-digits));       // One rounding
+      tab[2 * i] = F(unscale * (digits == 53 ? boundUnderOne(corrected) : corrected));
+    }
+  };
 
   if (fft.FFT_FP64 && pfa) {
     for (u32 i = 0; i < W; ++i) {
@@ -222,7 +344,7 @@ Weights genWeights(FFTConfig fft, u64 E, u32 W, u32 H, u32 nW, bool nvidiaGpu, i
     for (u32 thread = 0; thread < groupWidth; ++thread) {
       auto iw = invWeight32(N, E, H, 0, thread, 0) ;
       auto w = weight32(N, E, H, 0, thread, 0) ;
-      // Weights are scaled by 2^-24 and 2^48 so that multiplicaton by 1/epsilon does not generate infinty results (width and height variant 2).
+      // Weights are scaled by 2^-24 and 2^48 so that multiplicaton by 1/epsilon does not generate infinty results (width and height variants 4 and 5).
       iw = iw * 281474976710656.0f;
       w = w * 0.000000059604644775390625f;
       weightsIF32.push_back(iw);
@@ -249,12 +371,16 @@ Weights genWeights(FFTConfig fft, u64 E, u32 W, u32 H, u32 nW, bool nvidiaGpu, i
       }
     }
 
+    correctGain(weightsIF32, 281474976710656.0);
+
     // Copy the float vectors to the double vectors
     weightsIF.resize(weightsIF32.size() / 2);
     memcpy((double *) weightsIF.data(), weightsIF32.data(), weightsIF32.size() * sizeof(float));
     weightsConstIF.resize(weightsConstIF32.size() / 2);
     memcpy((double *) weightsConstIF.data(), weightsConstIF32.data(), weightsConstIF32.size() * sizeof(float));
   }
+
+  if (fft.FFT_FP64) { correctGain(weightsIF, 2); }
 
   // The NTT weight table goes after the FP weights (carryFused finds it there, see weight.cl).  The NTT-only types take bufWeights
   // as an argument even without the table, which needs a non-empty buffer.
@@ -453,9 +579,7 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
   // Default value for -use options that must also be parsed in C++ code
   tail_single_wide = false, tail_single_kernel = true;         // Default tailSquare is double-wide in one kernel
   zero_q = false;
-  // Default is in-place: 1 (nVidia friendly layout) for nVidia, 2 (AMD friendly layout) for wave32 AMD (RDNA); not in-place for the others,
-  // including wave64 AMD (Radeon VII, where George found nothing as good as INPLACE=0).  Must match base.cl and -tune's default.
-  in_place = isNvidiaGpu(id) ? 1 : isAmdGpu(id) && getAmdWavefrontWidth(id) == 32 ? 2 : 0;
+  in_place = Gpu::defaultInplace(id);
   wmul = 2;                                             // Default is carryFused processes two lines at a time
   pad_size = isAmdGpu(id) ? 256 : 0;                    // Default is 256 bytes for AMD, 0 for others
 
@@ -491,6 +615,7 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
                               "MIDDLE_CHAIN61",
                               "TABMUL_CHAIN61",         // 1: tabMul's GF61 twiddles chained (see base.cl)
                               "CMUL61",                 // How the GF61 twiddle tables are stored (see base.cl), to be tuned
+                              "TWIDDLE_FANCY",          // Experimental, 0: variants 3 and 4 read w as (cosine, sine), not (cosine - 1, sine) (see fftbase.cl)
                               "CS_FENCE",               // Device-scope fences in carryFused's hand-offs (see carryfused.cl).  Required for Intel Arc GPUs.
                               "CS_ATOMIC",              // Experimental: carryFused's carry shuttle accessed with atomics (see carryfused.cl)
                               "PRPPM1",                 // Developer: PRPPM1=0, no P-1 inside PRP tests (Task.cpp, prpPm1Bounds)
@@ -547,6 +672,9 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
 #endif
     } else if (!isValid) {
       log("Warning: unrecognized -use key '%s'\n", k.c_str());
+    }
+    if (k == "TABMUL_CHAIN32" && v != "1") {
+      log("Note: -use TABMUL_CHAIN32=%s no longer does anything.  FP32's variant 1 always chains, variants 4 and 5 are the more accurate ones\n", v.c_str());
     }
     if (k == "TABMUL_CHAIN61" && v != "0" && v != "1") {
       log("Warning: -use TABMUL_CHAIN61=%s:  only 0 and 1 now.  The Karatsuba terms (2) and the scaled tables are CMUL61WHERE and CMUL61\n", v.c_str());
@@ -1465,7 +1593,8 @@ Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, boo
   bufTrigM{shared.bufCache->middleTrig(&args, fft, SMALL_H, BIG_H / SMALL_H, WIDTH, msplit)},
   bufTrigW{shared.bufCache->smallTrig(&args, fft, WIDTH, nW, fft.shape.middle, SMALL_H, nH, tail_single_wide)},
 
-  weights{genWeights(fft, E, WIDTH, BIG_H, nW, isNvidiaGpu(shared.context->deviceId()), args.value("NTT_WEIGHT_TABLE", 0))},
+  weights{genWeights(fft, E, WIDTH, BIG_H, nW, nH, isNvidiaGpu(shared.context->deviceId()), args.value("NTT_WEIGHT_TABLE", 0),
+                     args.value("TABMUL_CHAIN", 0) != 0)},
   bufConstWeights{shared.context, std::move(weights.weightsConstIF)},
   bufWeights{shared.context,      std::move(weights.weightsIF)},
 
@@ -3342,23 +3471,29 @@ tuple<bool, u64, RoeInfo, RoeInfo> Gpu::measureROE(bool  /*quick*/) {
 // kernels of an FP32+M31+M61 FFT took about 9 seconds one after another and 5 in parallel:  NVRTC holds a lock of its own for much
 // of a compile (most threads wait on a mutex inside nvrtcCompileProgram).  A kernel left out still loads on its first run, and
 // one put in that is not run costs only its compile.
-void Gpu::prefetchPRPKernels() {
+// squaringsOnly:  just the kernels of a squaring that leads into the next (timePRP without its check).
+void Gpu::prefetchPRPKernels(bool squaringsOnly) {
+  auto const start = [&](initializer_list<Kernel*> squaring, initializer_list<Kernel*> others) {
+    for (Kernel* k : squaring) { k->prefetch(); }
+    if (!squaringsOnly) { for (Kernel* k : others) { k->prefetch(); } }
+  };
   kfftP.prefetch();
   if (!useLongCarry) { kCarryFused.prefetch(); }
-  if (fft.FFT_FP64 || fft.FFT_FP32) { for (Kernel* k : {&kfftMidIn, &ktailSquare, &ktailMul, &kfftMidOut, &kfftW}) { k->prefetch(); } }
-  if (fft.NTT_GF31) {
-    for (Kernel* k : {&kfftMidInGF31, &ktailSquareGF31, &ktailMulGF31, &kfftMidOutGF31, &kfftWGF31}) { k->prefetch(); }
-  }
-  if (fft.NTT_GF61) {
-    for (Kernel* k : {&kfftMidInGF61, &ktailSquareGF61, &ktailMulGF61, &kfftMidOutGF61, &kfftWGF61}) { k->prefetch(); }
-  }
+  if (fft.FFT_FP64 || fft.FFT_FP32) { start({&kfftMidIn, &ktailSquare, &kfftMidOut}, {&ktailMul, &kfftW}); }
+  if (fft.NTT_GF31) { start({&kfftMidInGF31, &ktailSquareGF31, &kfftMidOutGF31}, {&ktailMulGF31, &kfftWGF31}); }
+  if (fft.NTT_GF61) { start({&kfftMidInGF61, &ktailSquareGF61, &kfftMidOutGF61}, {&ktailMulGF61, &kfftWGF61}); }
+  if (squaringsOnly) { return; }
   for (Kernel* k : {&kCarryA, &kCarryM, &carryB, &carryNorm, &transpIn, &readResidue, &kernIsEqual}) { k->prefetch(); }
 }
 
 // The timing lasts about the same on any FFT and GPU:  quick=7 times about a second, 1 about 17 seconds, 10 a third of a second.  The
 // iterations are set from the speed measured in the settle (below).  These were once iteration counts, the same for every FFT (7 was
 // 1200 iterations, a quarter second on an RTX 5080 at 140M, a second on a GPU four times slower), so that small FFTs got timed briefly.
-double Gpu::timePRP(int quick) {        // Quick varies from 1 (slowest, longest) to 10 (quickest, shortest)
+//
+// check=false:  time squarings alone, of made-up words, without the error check at the end.  That leaves out the kernels that only the
+// check and the block ends use (tailMul, fftW, the carry kernels and more), which take longer to compile than the squaring's.  The work
+// at the block ends adds about half a percent, so these times compare only with each other.
+double Gpu::timePRP(int quick, bool check) {        // Quick varies from 1 (slowest, longest) to 10 (quickest, shortest)
   u32 blockSize{};
   double targetSecs{};
   u32 const warmup = 20;
@@ -3375,26 +3510,31 @@ double Gpu::timePRP(int quick) {        // Quick varies from 1 (slowest, longest
   else if (quick == 2) targetSecs = 10,    blockSize = 1000;
   else if (quick == 1) targetSecs = 17,    blockSize = 1000;
   u32 iters = 0;    // the timed iterations, a whole number of blocks:  set when the settle ends
-  prefetchPRPKernels();
+  if (useLongCarry) { check = true; }     // the squarings of a long carry FFT need the other kernels anyway
+  prefetchPRPKernels(!check);
 
   u32 k = 0;
-  PRPState const state{.exponent=E, .k=0, .blockSize=blockSize, .res64=3, .check=makeWords(E, 1), .nErrors=0};
-  writeState(state.k, state.check, state.blockSize);
-  // A setting that computes wrongly on this GPU (or driver) can already fail here, on the first modMul.  Treat it like a failed check
-  // at the end: the timing never wins, and -tune moves on instead of aborting.
-  if (u64 const res = dataResidue(); res != state.res64) {
-    log("Error on load: %016" PRIx64 " vs. %016" PRIx64 "\n", res, state.res64);
-    return std::numeric_limits<double>::infinity();
-  }
-
   enum LEAD_TYPE leadIn = LEAD_NONE;
-  modMul(bufCheck, bufData, leadIn);
-  leadIn = LEAD_MIDDLE;
-
   enum LEAD_TYPE const leadOut = useLongCarry ? LEAD_NONE : LEAD_WIDTH;
-  square(bufData, bufData, leadIn, leadOut);
-  leadIn = leadOut;
-  ++k;
+  PRPState const state{.exponent=E, .k=0, .blockSize=blockSize, .res64=3, .check=makeWords(E, 1), .nErrors=0};
+  if (check) {
+    writeState(state.k, state.check, state.blockSize);
+    // A setting that computes wrongly on this GPU (or driver) can already fail here, on the first modMul.  Treat it like a failed check
+    // at the end: the timing never wins, and -tune moves on instead of aborting.
+    if (u64 const res = dataResidue(); res != state.res64) {
+      log("Error on load: %016" PRIx64 " vs. %016" PRIx64 "\n", res, state.res64);
+      return std::numeric_limits<double>::infinity();
+    }
+    modMul(bufCheck, bufData, leadIn);
+    leadIn = LEAD_MIDDLE;
+  } else {
+    // Any words of about the right size will do, as the carry makes proper ones from the first squaring on
+    int const bits = std::max(2, int(E / N) - 1);
+    vector<Word> words(N);
+    u64 x = E;
+    for (Word& w : words) { x = x * 6364136223846793005u + 1442695040888963407u; w = Word(i64(x) >> (64 - bits)); }
+    writeWords(bufData, words);
+  }
 
   while (k < warmup) {
     square(bufData, bufData, leadIn, leadOut);
@@ -3436,14 +3576,17 @@ double Gpu::timePRP(int quick) {        // Quick varies from 1 (slowest, longest
       leadIn = leadOut;
       ++k;
     }
-    square(bufData, bufData, leadIn, LEAD_NONE);
-    leadIn = LEAD_NONE;
+    enum LEAD_TYPE const blockEnd = check ? LEAD_NONE : leadOut;
+    square(bufData, bufData, leadIn, blockEnd);
+    leadIn = blockEnd;
     ++k;
 
     if (timing && k - timedFrom >= iters) { break; }
 
-    modMul(bufCheck, bufData, leadIn);
-    leadIn = LEAD_MIDDLE;
+    if (check) {
+      modMul(bufCheck, bufData, leadIn);
+      leadIn = LEAD_MIDDLE;
+    }
     if (Signal::stopRequested()) { throw "stop requested"; }
     if (!timing) {
       queue.finish();
@@ -3464,6 +3607,7 @@ double Gpu::timePRP(int quick) {        // Quick varies from 1 (slowest, longest
   double secsPerIt = t.reset() / (k - timedFrom);
 
   if (Signal::stopRequested()) { throw "stop requested"; }
+  if (!check) { return secsPerIt * 1e6; }
 
   u64 const res = dataResidue();
   // doCheck() passes when no kernel ran at all:  bufCheck and bufAux start as copies of the same words, and isEqual only writes on a

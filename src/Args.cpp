@@ -130,7 +130,7 @@ std::optional<u64> Args::parseExponent(const string& s) {
 }
 
 std::optional<std::set<string>> Args::retuneKeys(const string& val) {
-  std::set<string> const shortKeys{"INPLACE", "NTT_WEIGHT_TABLE", "TILE64", "TILE32", "MULTI_Q", "REGS", "WMUL", "L2PERSIST"};
+  std::set<string> const shortKeys{"INPLACE", "NTT_WEIGHT_TABLE", "TILE64", "TILE32", "MULTI_Q", "REGS", "WMUL", "L2PERSIST", "L1CUDA"};
   if (val.empty() || val == "short") { return shortKeys; }
   if (val == "long") {
     std::set<string> keys = shortKeys;
@@ -138,7 +138,7 @@ std::optional<std::set<string>> Args::retuneKeys(const string& val) {
     keys.insert("LDSSWIZ");
     return keys;
   }
-  std::set<string> const known{"INPLACE", "NTT_WEIGHT_TABLE", "TILE64", "TILE32", "LDSSWIZ", "MULTI_Q", "REGS", "WMUL", "TAIL_KERNELS", "L2PERSIST"};
+  std::set<string> const known{"INPLACE", "NTT_WEIGHT_TABLE", "TILE64", "TILE32", "LDSSWIZ", "MULTI_Q", "REGS", "WMUL", "TAIL_KERNELS", "L2PERSIST", "L1CUDA"};
   std::set<string> keys;
   for (const string& k : split(val, '+')) {
     if (!known.contains(k)) { return {}; }
@@ -153,7 +153,8 @@ static void checkTuneOptions(const string& options) {
   vector<string> const all = split(options, ',');
   for (const string& s : all) {
     if (s.empty() || s == "noconfig" || s == "regs" || s == "variants" || s == "fine" || s == "fp64" || s == "ntt" || s == "fp6431" || s == "nofp32" || s == "fp32" || s == "inplace"
-        || s == "1k256" || s == "m61" || s == "pfa") { continue; }
+        || s == "1k256" || s == "m61" || s == "pfa" || s == "variants=0" || s == "variants=1" || s == "variant0=0" || s == "variant0=1"
+        || s == "sharedregs=0" || s == "sharedregs=1" || s == "full") { continue; }
     if (s == "level=minimal" || s == "level=adequate" || s == "level=robust") {
       if (std::ranges::any_of(all, [](const string& o) {
             string const k = o.substr(0, o.find('='));
@@ -176,7 +177,7 @@ static void checkTuneOptions(const string& options) {
     if (pos != string::npos && key == "regs") {
       if (!Args::retuneKeys(s.substr(pos + 1))) {
         log("-tune regs expects short, long or settings joined by '+' from INPLACE, NTT_WEIGHT_TABLE, TILE64, TILE32, LDSSWIZ, MULTI_Q, REGS, WMUL,"
-            " TAIL_KERNELS and L2PERSIST (found '%s')\n", s.substr(pos + 1).c_str());
+            " TAIL_KERNELS, L2PERSIST and L1CUDA (found '%s')\n", s.substr(pos + 1).c_str());
         throw "-tune option value";
       }
       continue;
@@ -204,7 +205,7 @@ static void checkTuneOptions(const string& options) {
       }
       continue;
     }
-    log("-tune option '%s' not understood; valid options are noconfig, regs, regs=<val>, variants, fine, fine=<pct>, inplace, fp64, ntt, fp32=0, fp6431, 1k256, m61, pfa, minexp=<val>, maxexp=<val>, exp=<min>-<max>, quick=<val>, warmup=<secs>, workers=<N>, level=minimal|adequate|robust\n", s.c_str());
+    log("-tune option '%s' not understood; valid options are noconfig, regs, regs=<val>, sharedregs=0|1, full, variants, variants=0|1, variant0=0|1, fine, fine=<pct>, inplace, fp64, ntt, fp32=0, fp6431, 1k256, m61, pfa, minexp=<val>, maxexp=<val>, exp=<min>-<max>, quick=<val>, warmup=<secs>, workers=<N>, level=minimal|adequate|robust\n", s.c_str());
     throw "-tune option";
   }
 }
@@ -290,6 +291,11 @@ bool Args::radix8At256(bool height) const {
   string const key = height ? "256RADIX8_H" : "256RADIX8_W";
   if (auto it = flags.find(key); it != flags.end()) { return atoi(it->second.c_str()) != 0; }
   return false;
+}
+
+void Args::setBpwRadix8() const {
+  FFTShape::bpwRadix8W = radix8At256(false);
+  FFTShape::bpwRadix8H = radix8At256(true);
 }
 
 Args Args::withFftUses(const string& fftSpec, const vector<KeyVal>& uses, bool doLog) const {
@@ -546,8 +552,9 @@ R"(-use <define>      : comma separated list of defines for configuring openCL
                      0 = All trig values are pre-computed and read from memory.
                      1 = Read one trig value and compute the next 3 or 7
                          (chained multiplies, slightly less accurate).
-                     TABMUL_CHAIN31 and TABMUL_CHAIN32 do the same for the M31
-                     and FP32 parts.
+                     TABMUL_CHAIN31 does the same for the M31 part.  An FP32
+                     part always uses 1 in FFT-spec 1; FFT-spec 5 (4 for a
+                     width or height of 256) is its more accurate version.
   -use CMUL61WHERE=n
                      which M61 trig tables also hold, for each value, the terms
                      its complex multiply would otherwise compute.  The sum of:
@@ -638,24 +645,45 @@ R"(-use <define>      : comma separated list of defines for configuring openCL
   regs             : (CUDA, AMD) Only retune the settings of the FFTs already
                      in tune.txt (of the -fft <spec> shapes, if given, and of
                      the entries used for exponents from minexp to maxexp, if
-                     either is given): INPLACE, the weight table and in-place
-                     tile sizes, MULTI_Q (FFTs with more than one number type;
-                     2 for FP32+M31+M61 where 1 beats 0) and (CUDA) L2
-                     persistence, the register limits and WMUL.
-                     -tune does this for the FFTs it adds.  Rerun it after a
+                     either is given): MULTI_Q (FFTs with more than one number
+                     type; 2 for FP32+M31+M61 where 1 beats 0) and (CUDA) L2
+                     persistence and L1CUDA, WMUL, INPLACE, the weight table
+                     and in-place tile sizes, and the register limits.
+                     -tune does this for the FFTs it adds, and for NTTs that
+                     were at most 1%% too slow to be added.  Rerun it after a
                      new CUDA driver/toolkit or PRPLL version.  The settings
                      are added to each tune.txt line, e.g. REGxxxx=<val>.
   regs=long        : Like regs, and also TAIL_KERNELS and LDSSWIZ (where LDS
                      padding does not fit).  Takes longer.  regs=short is the
                      same as regs.
-  variants         : Time all the other variants of FFT shapes already in
-                     tune.txt.  Only FFTs with an FP64 part (FP64 and FP64+M31)
-                     have variants.  More accurate variants extend an entry's
-                     max exponent a bit.  Variants that earn a tune.txt entry
-                     then get their register usage tuned (CUDA, AMD).  Only
-                     variants with a max exponent from minexp to maxexp (if
-                     given) are timed.  Warning: this can take a long time, so
-                     a narrow minexp/maxexp range is recommended.
+  sharedregs=0     : Search the best register limits of every tune.txt entry
+                     from scratch.  By default a limit found for one entry is
+                     tried first for the others with the same kernel (on
+                     nVidia FP64 variants 3 to 5 count as the same), and only
+                     one that is slower there is followed by a full search.
+  full             : Without the shortcuts that -tune and -tune regs take:
+                     only the settings that end up in tune.txt are checked for
+                     errors, INPLACE values and tile sizes that keep losing
+                     are no longer timed, the settings a tune.txt line had are
+                     not tuned again before they are compared with the new
+                     ones, and (AMD) a register limit is only tried where the
+                     kernel is close to it.  Takes about twice as long, for a
+                     tune.txt that is at best about 1%% faster.
+  variants         : Only time the variants of the FFT shapes already in
+                     tune.txt, including those in it, whose times may be from
+                     an older version.  Only for FFTs with an FP64 part (FP64
+                     and FP64+M31); -tune itself times both variants of an FP32
+                     part, 1 and 5.  More accurate variants extend an
+                     entry's max exponent a bit.  A few timings of a shape
+                     predict all its combinations of variants, and those that
+                     may earn a tune.txt entry are timed.  The entries they
+                     earn then get their register usage tuned (CUDA, AMD).
+                     Only variants with a max exponent from minexp to maxexp
+                     (if given) are timed.
+  variants=0       : -tune does the above for the FP64 shapes it adds.  This
+                     skips it.
+  variant0=<0|1>   : Whether to time FP64 variant 0.  Default 1 on AMD, 0 on
+                     nVidia, where it was never the fastest.
   fine             : (CUDA, AMD) Time FFTs as -tune does, but an FFT within 2%%
                      of earning a tune.txt entry gets its register limits
                      tuned, and is added if it then earns the entry.
@@ -671,8 +699,8 @@ R"(-use <define>      : comma separated list of defines for configuring openCL
                      the others (in their own group, marked as not timed),
                      times one FFT family without FP32+M61 (type 2) or the
                      mirrored shapes, and does not tune the register usage.
-                     adequate: -tune without the register tuning.  robust:
-                     -tune, then -tune variants (FP64).
+                     adequate: -tune without the register tuning and the
+                     variants of the FP64 FFTs.  robust: all of -tune.
 -device <N>        : select the GPU at position N in the list of devices
 -device <P>:<D>    : select GPU D of OpenCL platform P (GPUs counted per
                      platform)
@@ -818,8 +846,9 @@ void Args::parse(const string& line) {
       log(" FFT              | BPW   | Max exp (M)\n");
       for (const FFTShape& shape : FFTShape::multiSpec(s)) {
         for (u32 variant = 0; variant <= LAST_VARIANT; variant = next_variant (variant)) {
-          if (variant != LAST_VARIANT && shape.fft_type != FFT64) continue;
           FFTConfig const fft{shape, variant, CARRY_AUTO};
+          // FP32's digits other than 1 and its accurate variant's become one of them, the NTTs ignore the digits
+          if (fft.FFT_FP32 ? fft.variant != variant : variant != DEFAULT_VARIANT && shape.fft_type != FFT64) continue;
           log("%12s | %.2f | %5.1f\n", fft.spec().c_str(), fft.maxBpw(), fft.maxExp() / 1'000'000.0);
         }
       }
@@ -1049,6 +1078,7 @@ void Args::parse(const string& line) {
         }
         flags[key] = val;
         if (!readingConfig) { cmdlineUses.insert(key); }
+        if (isRadixKey(key)) { setBpwRadix8(); }
       }
     } else if (key == "-unsafeMath") {                                  // DEPRECATED, not in -help.  The flag has not reached the compiler since 424a54e,
       safeMath = false;                                                 // and measured on gfx1100 -cl-unsafe-math-optimizations gives no speedup and a lower
