@@ -265,9 +265,15 @@ int main(int argc, char **argv) {
     // (Worktodo.cpp).  Tuning and -prp, -ll, -verify don't read them.  (A setup has locked all the GPUs, and tunes.)
     if (!args.doTune && !args.doZtune && !args.carryTune && !args.singleRun) {
       string const bdf = getBdfFromPos(args.device);
-      string const gpu = bdf.empty() ? to_string(args.device) : bdf;
-      if (!dirlock::tryDevice(hostName() + ' ' + gpu)) {
-        throw "another PRPLL is already running in '" + fs::current_path().string() + "' on this GPU (" + gpu
+      if (!dirlock::tryDevice(hostName() + ' ' + (bdf.empty() ? to_string(args.device) : bdf))) {
+        cl_device_id const dev = getDevice(args.device);
+#ifdef METAL_BACKEND
+        string const address;     // The Metal backend makes the BDF up from the macOS registry id
+#else
+        string const address = bdf.empty() ? "" : ", PCI address " + bdf;
+#endif
+        throw "another PRPLL is already running in '" + fs::current_path().string() + "' on this GPU (device " + to_string(args.device)
+            + ", " + (isAmdGpu(dev) ? getBoardName(dev) : getDeviceName(dev)) + address
             + ").  Stop it first, select another GPU (-device), or use -workers to run several tests on one GPU";
       }
     }
