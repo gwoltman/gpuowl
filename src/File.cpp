@@ -1,6 +1,7 @@
 // Copyright (C) Mihai Preda
 
 #include "File.h"
+#include <cerrno>
 #include <filesystem>
 #include <system_error>
 #include <utility>
@@ -13,8 +14,9 @@ File::File(const std::filesystem::path& path, const string& mode, bool throwOnEr
 
   f = fopen(name.c_str(), mode.c_str());
   if (!f && throwOnError) {
-    log("Can't open '%s' (mode '%s')\n", name.c_str(), mode.c_str());
-    throw(fs::filesystem_error("can't open file"s, path, {}));
+    error_code const ec{errno, generic_category()};     // before log(), which may change errno
+    log("Can't open '%s' (mode '%s'): %s\n", name.c_str(), mode.c_str(), ec.message().c_str());
+    throw(fs::filesystem_error("can't open file"s, path, ec));
   }
 
   if (mode == "ab") {

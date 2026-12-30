@@ -3,6 +3,7 @@
 #include "Worktodo.h"
 
 #include "Task.h"
+#include "Memlock.h"
 #include "File.h"
 #include "common.h"
 #include "Args.h"
@@ -20,7 +21,6 @@
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
-#include <mutex>
 
 namespace {
 
@@ -225,7 +225,8 @@ static bool fftFits(const Args& args, u64 E, bool errorChecked) {
   }
 }
 
-// Among the valid tasks from fileName, return the "best" which means the smallest CERT, or otherwise the exponent PRP/LL
+// Among the valid tasks from fileName, return the "best" which means the smallest CERT, or otherwise the exponent PRP/LL.
+// Not the exponents other processes or workers are on;  the returned task has its exponent locked.
 static std::optional<Task> bestTask(const Args& args, const fs::path& fileName) {
   bool const smallest = args.smallest;
   optional<Task> best;
@@ -254,6 +255,13 @@ static std::optional<Task> bestTask(const Args& args, const fs::path& fileName) 
         log("No FFT can run exponent %" PRIu64 "; skipping worktodo line \"%s\"\n", task->exponent, rstripNewline(task->line).c_str());
         continue;
       }
+      // (Two lines may have the same exponent, e.g. a PRP and a Cert:  the best so far has it locked then)
+      task->claim = best && best->exponent == task->exponent ? best->claim : dirlock::tryExponent(task->exponent);
+      if (!task->claim) {
+        log("%" PRIu64 " is being tested by another PRPLL or worker in this folder; skipping its line in %s\n",
+            task->exponent, fileName.string().c_str());
+        continue;
+      }
       best = task;
     }
   }
@@ -263,6 +271,7 @@ static std::optional<Task> bestTask(const Args& args, const fs::path& fileName) 
 string workName(i32 instance) { return "worktodo-" + to_string(instance) + ".txt"; }
 
 optional<Task> getWork(Args& args, i32 instance) {
+  dirlock::Worktodo const worktodoLock;
   string filename = workName(instance);           // Used for printf statements.  Using fd::path is problematic because it 8-bit char in Linux and 16-bit char in Windows.
   fs::path const localWork = filename;
 
@@ -302,10 +311,8 @@ optional<Task> getWork(Args& args, i32 instance) {
        8. start again (from step 1)
   */
 
-  // The size heuristic below guards against other processes.  Within this process the workers start together and
-  // would all read the same file and pick the same task, so serialize the claim itself.
-  static std::mutex claimMutex;
-  std::lock_guard<std::mutex> const claimLock(claimMutex);
+  // The size heuristic below guards against processes in other folders.  This process's workers, which start together and would all
+  // pick the same task, and the processes in this folder are kept out by worktodoLock.
 
   for (int retry = 0; retry < 2; ++retry) {
     u64 const initialSize = fileSize(worktodo);
@@ -359,5 +366,6 @@ std::optional<Task> Worktodo::getTask(Args &args, i32 instance) {
 bool Worktodo::deleteTask(const Task &task, i32 instance) {
   // Some tasks don't originate in worktodo.txt and thus don't need deleting.
   if (task.line.empty()) { return true; }
+  dirlock::Worktodo const worktodoLock;
   return deleteLine(workName(instance), task.line);
 }
