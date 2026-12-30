@@ -1145,7 +1145,7 @@ GF31 OVERLOAD modM31(GF31q a) { return U2(modM31(a.x), modM31(a.y)); }
 
 #if NTT_GF61
 
-Z61 OVERLOAD make_Z61(i32 a) { return (Z61) (a < 0 ? (i64) a + M61 : (i64) a); }  // Handles all values of a
+Z61 OVERLOAD make_Z61(i32 a) { return (Z61) optional_addM61((i64) a); }           // Handles all values of a
 Z61 OVERLOAD make_Z61(i64 a) { return (Z61) optional_addM61(a); }                 // a must be in range of -M61 .. M61-1
 Z61 OVERLOAD make_Z61(u32 a) { return (Z61) (a); }                                // Handles all values of a
 Z61 OVERLOAD make_Z61(u64 a) { return (Z61) (a); }                                // a must be in range of 0 .. M61-1
