@@ -369,33 +369,7 @@ void OVERLOAD tabMul(Trig trig, T2 *u, u32 f, u32 me) {
   return;
 #endif
 
-// This code uses chained complex multiplies which could be faster on GPUs with great DP throughput or poor memory bandwidth or caching.
-// This ought to be the least accurate version of Tabmul.  In practice, this is just as accurate as reading precomputed values from memory.
-// Apparently, chained Fancy muls at these short n=4 and n=8 lengths are very accurate.
-
-  if (TABMUL_CHAIN) {
-    T2 w = TFLOAD(&trig[p]);
-    chainMul(u, w);
-    return;
-  }
-
-// Theoretically, maximum accuracy.  Use memory accesses (probably cached) to reduce complex muls.  Beneficial when memory bandwidth is not the bottleneck.
-// Radeon VII loves this case, it is faster than the chainmul case.  nVidia Titan V hates this case.
-
-  if (!TABMUL_CHAIN) {
-    T2 w = TFLOAD(&trig[p]);
-
-    if (RADIX >= 8) {
-      u[1] = cmulFancy(u[1], w);
-    } else {
-      u[1] = cmul(u[1], w);
-    }
-
-    for (u32 i = 2; i < RADIX; ++i) {
-      u[i] = cmul(u[i], TFLOAD(&trig[(i-1)*WG + p]));
-    }
-    return;
-  }
+  chainMul(u, TFLOAD(&trig[p]));                    // Chained multiplies.  Variant 5 is more accurate, and faster than reading all the powers was
 }
 
 // Tabmul after doing a radix 16 step when RADIX=8.  See the SIZE=2048 code for example memory and trig layout.
@@ -420,79 +394,48 @@ void OVERLOAD tabMul8_4a(Trig trig, T2 *u, u32 f, u32 me) {
   if (f == 1) {                      // fft8_4 is performed first
     u32 p = me;
 
-// This code uses chained complex multiplies which could be faster on GPUs with great DP throughput or poor memory bandwidth or caching.
-// This ought to be the least accurate version of Tabmul.  In practice, this is just as accurate as reading precomputed values from memory.
-// Perform two length=4 chain muls.
+// Perform two length=4 chain muls
 
-    if (TABMUL_CHAIN) {
-      T2 w  = TFLOAD(&trig[p]);
-      T2 w2 = TFLOAD(&trig[WG + p]);
-      u[2] = cmul(u[2], w);
-      u[3] = cmul(u[3], w2);
-      T2 base  = csqTrig(w);
-      T2 base2 = csqTrig(w2);
-      u[4] = cmul(u[4], base);
-      u[5] = cmul(u[5], base2);
-      base  = ccubeTrig(base, w);
-      base2 = ccubeTrig(base2, w2);
-      u[6] = cmul(u[6], base);
-      u[7] = cmul(u[7], base2);
-    }
-
-// Theoretically, maximum accuracy.  Use memory accesses (probably cached) to reduce complex muls.  Beneficial when memory bandwidth is not the bottleneck.
-// Radeon VII loves this case, it is faster than the chainmul case.  nVidia Titan V hates this case.
-
-    if (!TABMUL_CHAIN) {
-      for (u32 i = 2; i < RADIX; ++i) {
-        u[i] = cmul(u[i], TFLOAD(&trig[(i-2)*WG + p]));
-      }
-    }
+    T2 w  = TFLOAD(&trig[p]);
+    T2 w2 = TFLOAD(&trig[WG + p]);
+    u[2] = cmul(u[2], w);
+    u[3] = cmul(u[3], w2);
+    T2 base  = csqTrig(w);
+    T2 base2 = csqTrig(w2);
+    u[4] = cmul(u[4], base);
+    u[5] = cmul(u[5], base2);
+    base  = ccubeTrig(base, w);
+    base2 = ccubeTrig(base2, w2);
+    u[6] = cmul(u[6], base);
+    u[7] = cmul(u[7], base2);
   }
 
   else {                      // fft8_4 is performed after an initial fft8
 
-// This code uses chained complex multiplies which could be faster on GPUs with great DP throughput or poor memory bandwidth or caching.
-// This ought to be the least accurate version of Tabmul.  In practice, this is just as accurate as reading precomputed values from memory.
-// Perform two length=4 chain muls.
+// Perform two length=4 chain muls
 
     u32 p = me / 8;                 // Generate index into condensed trig table that does not have duplicated trig values
     trig += 7 * WG;                 // Skip over the trig values used in the first tabmul
-    if (TABMUL_CHAIN) {
-      T2 w  = TFLOAD(&trig[p]);
-      T2 w2 = TFLOAD(&trig[WG/8 + p]);
-      u[2] = cmul(u[2], w);
-      u[3] = cmul(u[3], w2);
-      T2 base  = csqTrig(w);
-      T2 base2 = csqTrig(w2);
-      u[4] = cmul(u[4], base);
-      u[5] = cmul(u[5], base2);
-      base  = ccubeTrig(base, w);
-      base2 = ccubeTrig(base2, w2);
-      u[6] = cmul(u[6], base);
-      u[7] = cmul(u[7], base2);
-    }
-
-// Theoretically, maximum accuracy.  Use memory accesses (probably cached) to reduce complex muls.  Beneficial when memory bandwidth is not the bottleneck.
-// Radeon VII loves this case, it is faster than the chainmul case.  nVidia Titan V hates this case.
-
-    if (!TABMUL_CHAIN) {
-      for (u32 i = 2; i < RADIX; ++i) {
-        u[i] = cmul(u[i], TFLOAD(&trig[(i-2)*WG/8 + p]));
-      }
-    }
+    T2 w  = TFLOAD(&trig[p]);
+    T2 w2 = TFLOAD(&trig[WG/8 + p]);
+    u[2] = cmul(u[2], w);
+    u[3] = cmul(u[3], w2);
+    T2 base  = csqTrig(w);
+    T2 base2 = csqTrig(w2);
+    u[4] = cmul(u[4], base);
+    u[5] = cmul(u[5], base2);
+    base  = ccubeTrig(base, w);
+    base2 = ccubeTrig(base2, w2);
+    u[6] = cmul(u[6], base);
+    u[7] = cmul(u[7], base2);
   }
 }
 
 // Later tabmuls after starting with an fft4 when RADIX=8.  See the SIZE=256 code for example memory and trig layout.
 void OVERLOAD tabMul8_4b(Trig trig, T2 *u, u32 f, u32 me) {
 
-// This code uses chained complex multiplies which could be faster on GPUs with great DP throughput or poor memory bandwidth or caching.
-// This ought to be the least accurate version of Tabmul.  In practice, this is just as accurate as reading precomputed values from memory.
-// Apparently, chained Fancy muls at n=8 lengths are very accurate.
-
-  if (TABMUL_CHAIN) {
-    u32 p = me & ~(f - 1);
-    T2 w = TFLOAD(&trig[p]);
+  u32 p = me & ~(f - 1);
+  T2 w = TFLOAD(&trig[p]);
 
 //    u[1] = cmulFancy(u[1], w);                                // GW: - this should use Fancy, but tabmul8_4a does not and it could for half of the data
 //    T2 w2 = csqTrigFancy(w);
@@ -506,29 +449,15 @@ void OVERLOAD tabMul8_4b(Trig trig, T2 *u, u32 f, u32 me) {
 //      base = cmulFancy(base, w);
 //    }
 
-    u[1] = cmul(u[1], w);                               // GW: - this should use Fancy, but tabmul8_4a does not and it could for half of the data
-    T2 w2 = csqTrig(w);
-    u[2] = cmul(u[2], w2);
-    T2 w3 = ccubeTrig(w2, w);
-    u[3] = cmul(u[3], w3);
-    T2 base = cmul(w3, w);
-    for (int i = 4; i < 8; ++i) {
-      u[i] = cmul(u[i], base);
-      base = cmul(base, w);
-    }
-  }
-
-// Theoretically, maximum accuracy.  Use memory accesses (probably cached) to reduce complex muls.  Beneficial when memory bandwidth is not the bottleneck.
-// Radeon VII loves this case, it is faster than the chainmul case.  nVidia Titan V hates this case.
-
-  if (!TABMUL_CHAIN) {
-    u32 p = (me/4) & ~(f/4 - 1);     // Generate index into condensed trig table that does not have duplicated trig values
-    trig += 6 * WG;                  // Skip over the trig values used in tabmul8_4a
-
-//GW:  Can any of these be Fancy? Yes, u[1] and u[2]
-    for (u32 i = 1; i < RADIX; ++i) {
-      u[i] = cmul(u[i], TFLOAD(&trig[(i-1)*(WG/4) + p]));
-    }
+  u[1] = cmul(u[1], w);                               // GW: - this should use Fancy, but tabmul8_4a does not and it could for half of the data
+  T2 w2 = csqTrig(w);
+  u[2] = cmul(u[2], w2);
+  T2 w3 = ccubeTrig(w2, w);
+  u[3] = cmul(u[3], w3);
+  T2 base = cmul(w3, w);
+  for (int i = 4; i < 8; ++i) {
+    u[i] = cmul(u[i], base);
+    base = cmul(base, w);
   }
 }
 

@@ -577,7 +577,7 @@ static u32 groupsUsing(string_view option) {
     {"ZEROHACK_W", W}, {"UNROLL_W", W}, {"LDSPAD_W", W}, {"LDSSWIZ_W", W}, {"HOIST_W", W},
     {"ZEROHACK_H", H}, {"UNROLL_H", H}, {"LDSPAD_H", H}, {"LDSSWIZ_H", H}, {"HOIST_H", H},
     {"TAIL_KERNELS", H}, {"TAIL_TRIGS", H}, {"TAIL_TRIGS31", H}, {"TAIL_TRIGS32", H}, {"TAIL_TRIGS61", H},
-    {"TABMUL_CHAIN", W | H}, {"TABMUL_CHAIN31", W | H}, {"TABMUL_CHAIN61", W | H},
+    {"TABMUL_CHAIN", 0}, {"TABMUL_CHAIN31", W | H}, {"TABMUL_CHAIN61", W | H},
     {"MIDDLE_IN_LDS_TRANSPOSE", M}, {"MIDDLE_OUT_LDS_TRANSPOSE", M}, {"MIDDLE_CHAIN31", M}, {"MIDDLE_CHAIN61", M},
   };
   auto const it = table.find(option);

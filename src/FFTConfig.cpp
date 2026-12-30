@@ -412,10 +412,10 @@ static float widthShare(const FFTShape& shape, bool fp64, u32 v) {
 }
 
 // What radix 8 rather than radix 4 at 256 (see FFTShape::nW) costs one side's variant.  Measured on 256:4:256, 256:9:256, 256:12:256,
-// 512:8:256, 512:11:256 and 1K:12:256 on a TITAN V, rounded up.  Variant 2 runs variant 1's code.  Variant 0 gains 0.06 (not used here).  FP32's
-// variant 1 loses 0.02, variant 5 nothing.
+// 512:8:256, 512:11:256 and 1K:12:256 on a TITAN V, rounded up.  Variant 2 runs variant 1's code there, with its chained twiddles.  Variant 0 gains
+// 0.06 (not used here).  FP32's variant 1 loses 0.02, variant 5 nothing.
 static float radix8Loss(u32 v) {
-  static const float loss[N_VARIANT_W] = {0.0f, 0.02f, 0.01f, 0.115f, 0.055f, 0.01f};
+  static const float loss[N_VARIANT_W] = {0.0f, 0.02f, 0.07f, 0.115f, 0.055f, 0.01f};
   return loss[v];
 }
 

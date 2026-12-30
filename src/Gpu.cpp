@@ -161,7 +161,7 @@ vector<u32> nttWeightTable(FFTConfig fft, u64 E, u32 W, u32 H, u32 nW, bool nvid
 // The gain of an FFT without its weights and scale factor.  Measured from the output of fftW against the exact integers, averaged over all the
 // words, with exponentGain subtracted (repeatable to 0.1 units in FP64, 0.3 in FP32).  The forward transform's gain counts twice (squaring).
 // Changing twiddle tables or the constants of a small FFT changes these values.
-static double shapeGain(const FFTConfig& fft, u32 nW, u32 nH, bool tabmulChain) {
+static double shapeGain(const FFTConfig& fft, u32 nW, u32 nH) {
   // Per side, by size:  256 (radix 4), 256 (radix 8), 512, 1K, 2K, 4K
   using Sizes = array<float, 6>;
   static constexpr Sizes SIDE64[6] = {
@@ -172,7 +172,6 @@ static double shapeGain(const FFTConfig& fft, u32 nW, u32 nH, bool tabmulChain) 
     {-0.1f,  0.7f,  1.4f,  1.3f,  1.5f,  2.0f},        // Variant 4
     {-0.1f, -0.1f,  0.2f,  0.2f,  0.3f,  0.2f},        // Variant 5
   };
-  static constexpr Sizes SIDE64_NOCHAIN = {-0.1f,  1.1f,  1.4f,  1.4f,  1.0f,  2.0f};      // Variant 1 with TABMUL_CHAIN=0
   static constexpr Sizes SIDE32[2] = {
     {-0.3f, -0.2f, -0.8f, -0.2f, -0.5f, -1.1f},                 // Variant 1
     {-0.3f, -0.2f, -0.1f,  0.0f,  0.0f, -0.2f},                 // Variants 4 and 5
@@ -192,7 +191,7 @@ static double shapeGain(const FFTConfig& fft, u32 nW, u32 nH, bool tabmulChain) 
     if (variant == 2 && (i == 1 || i == 4)) { variant = 1; }
     // Variant 0 at 256 (radix 4) computes its twiddle with slowTrig_N, whose coefficients are better for a multiple of 5 (see trigCoefs)
     if (variant == 0 && i == 0 && fft.shape.middle % 5 == 0) { return 0.3f; }
-    return variant == 1 && !tabmulChain ? SIDE64_NOCHAIN[i] : SIDE64[variant][i];
+    return SIDE64[variant][i];
   };
   u32 const m = fft.shape.middle - 1;
   return side(fft.shape.width, nW, variant_W(fft.variant)) + side(fft.shape.height, nH, variant_H(fft.variant)) +
@@ -261,7 +260,7 @@ static double exponentGain(const FFTConfig& fft, u32 N, u64 E, u32 W, u32 H, u32
   return (2 * sum[0] / norm[0] + sum[1] / norm[1] + scaleError) * exp2(std::numeric_limits<F>::digits);
 }
 
-Weights genWeights(FFTConfig fft, u64 E, u32 W, u32 H, u32 nW, u32 nH, bool nvidiaGpu, int nttTable, bool tabmulChain) {
+Weights genWeights(FFTConfig fft, u64 E, u32 W, u32 H, u32 nW, u32 nH, bool nvidiaGpu, int nttTable) {
   u32 const N = 2u * W * H;
   u32 const groupWidth = W / nW;
 
@@ -278,7 +277,7 @@ Weights genWeights(FFTConfig fft, u64 E, u32 W, u32 H, u32 nW, u32 nH, bool nvid
   // Takes the FFT's gain (see shapeGain) out of the per-thread inverse weights, before their rounding.  tab holds the finished tables
   auto correctGain = [&]<typename F>(vector<F>& tab, double unscale) {
     int const digits = std::numeric_limits<F>::digits;
-    double const gain = shapeGain(fft, nW, nH, tabmulChain) + exponentGain(fft, N, E, W, H, nW, tab.data());
+    double const gain = shapeGain(fft, nW, nH) + exponentGain(fft, N, E, W, H, nW, tab.data());
     for (u32 i = 0; i < (pfa ? W : groupWidth); ++i) {
       HiLo const iw = invPow2(extra(N, E, pfa ? 2 * pfaK(i) : kAt(H, 0, i)), N);
       double const corrected = iw.hi + (iw.lo - (iw.hi + iw.lo) * gain * exp2(-digits));       // One rounding
@@ -672,6 +671,9 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
 #endif
     } else if (!isValid) {
       log("Warning: unrecognized -use key '%s'\n", k.c_str());
+    }
+    if (k == "TABMUL_CHAIN" && v != "1") {
+      log("Note: -use TABMUL_CHAIN=%s no longer does anything.  Variant 1 always chains, variant 5 (4 at 256) is the more accurate one\n", v.c_str());
     }
     if (k == "TABMUL_CHAIN32" && v != "1") {
       log("Note: -use TABMUL_CHAIN32=%s no longer does anything.  FP32's variant 1 always chains, variants 4 and 5 are the more accurate ones\n", v.c_str());
@@ -1593,8 +1595,7 @@ Gpu::Gpu(GpuCommon s, FFTConfig fft, u64 E, const vector<KeyVal>& extraConf, boo
   bufTrigM{shared.bufCache->middleTrig(&args, fft, SMALL_H, BIG_H / SMALL_H, WIDTH, msplit)},
   bufTrigW{shared.bufCache->smallTrig(&args, fft, WIDTH, nW, fft.shape.middle, SMALL_H, nH, tail_single_wide)},
 
-  weights{genWeights(fft, E, WIDTH, BIG_H, nW, nH, isNvidiaGpu(shared.context->deviceId()), args.value("NTT_WEIGHT_TABLE", 0),
-                     args.value("TABMUL_CHAIN", 0) != 0)},
+  weights{genWeights(fft, E, WIDTH, BIG_H, nW, nH, isNvidiaGpu(shared.context->deviceId()), args.value("NTT_WEIGHT_TABLE", 0))},
   bufConstWeights{shared.context, std::move(weights.weightsConstIF)},
   bufWeights{shared.context,      std::move(weights.weightsIF)},
 

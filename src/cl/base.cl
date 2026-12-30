@@ -136,15 +136,14 @@ G_H        "group height" == SMALL_HEIGHT / NH
 // FFT variant is in 3 parts.  One digit for WIDTH, one digit for MIDDLE, one digit for HEIGHT.
 // For WIDTH and HEIGHT there are 6 variants:
 // 0   compute one trig, bcast, chainmul
-// 1   if TABMUL_CHAIN, read one trig then chainmul
-//     if !TABMUL_CHAIN, read all trigs, no chainmul
+// 1   read one trig then chainmul
 // 2   read all trigs in sin/cos format for more FMA
 // 3   an fft8 has only 4 different radix-2 butterflies.  Read 1 trig per fft8 and compute the other 3 (likewise 1 of 2 per fft4)
 // 4   as 3, but read 2 trigs per fft8 and compute 2 (fft4: read both)
 // 5   as 3, but read all 4 trigs (in cos and sin/cos format).  The same as 4 for an fft4
 // Note: smaller numbers above do more F64 and are less accurate, larger numbers have more memory accesses and are more accurate.
 // Except that 3 is the least accurate, and 4 is a little less accurate than 2 (see fftbpw.h)
-// FP32 only has 1 (always chained) and the more accurate 5, called 4 for a 256 done in radix-4 steps.  The NTTs ignore these two digits.
+// FP32 only has 1 and the more accurate 5, called 4 for a 256 done in radix-4 steps.  The NTTs ignore these two digits.
 // For MIDDLE there are two variants:
 // 0   full length chainmul
 // 1   lots of computing trigs, very short chainmul for maximum accuracy.  FFT64 with a MIDDLE that is not a power of two:  a Good-Thomas
@@ -207,9 +206,6 @@ G_H        "group height" == SMALL_HEIGHT / NH
 #define LDSMUL_H 1
 #endif
 
-#if !defined(TABMUL_CHAIN)
-#define TABMUL_CHAIN 0
-#endif
 // Hidden, for timing:  1 = FP64 variants 3 and 4 read an fft8's w as (cosine - 1, sine), more accurate.  0 = as (cosine, sine), fewer F64 ops.
 #if !defined(TWIDDLE_FANCY)
 #define TWIDDLE_FANCY 1
