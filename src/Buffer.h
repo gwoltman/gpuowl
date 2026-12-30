@@ -50,6 +50,18 @@ public:
   Buffer(TimeInfo *tInfo, Queue* queue, size_t size)
     : Buffer(queue->context->get(), tInfo, queue, size, CL_MEM_READ_WRITE /*| CL_MEM_HOST_NO_ACCESS*/) {}
 
+  // A view of `size` elements of parent from byte offset `origin` (makeSubBuf_):  the parent's memory, not counted again by AllocTrac.
+  // The parent must outlive it.  OpenCL build only.
+  struct View {};
+  template<typename U>
+  Buffer(View, const Buffer<U>& parent, size_t origin, size_t size, TimeInfo* tInfo, Queue* queue)
+    : ptr{makeSubBuf_(parent.get(), origin, size * sizeof(T))}
+    , size{size}
+    , allocTrac(0, queue->context->get())
+    , queue{queue}
+    , tInfo{tInfo}
+  {}
+
   Buffer(Buffer&& rhs)  noexcept = default;
 
   Buffer& operator=(Buffer&& rhs)  noexcept {

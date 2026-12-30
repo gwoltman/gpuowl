@@ -67,6 +67,8 @@ cl_kernel clCreateKernel(cl_program, const char *, int *);
 int clReleaseKernel(cl_kernel);
 cl_mem clCreateBuffer(cl_context, cl_mem_flags, size_t, void *, int *);
 int clReleaseMemObject(cl_mem);
+// A view of [origin, origin + size) of a buffer (info points to two size_t).  Only the OpenCL build has it (see makeSubBuf_).
+cl_mem clCreateSubBuffer(cl_mem, cl_mem_flags, unsigned, const void *, int *);
 #ifdef __APPLE__
 cl_command_queue clCreateCommandQueueWithPropertiesAPPLE(cl_context, cl_device_id, const cl_queue_properties *, int *);
 #else
@@ -120,6 +122,9 @@ int clSetKernelArgSVMPointer(cl_kernel, unsigned, const void *);
 #define CL_DEVICE_GLOBAL_MEM_CACHE_SIZE  0x101E
 #define CL_DEVICE_GLOBAL_MEM_SIZE        0x101F
 #define CL_DEVICE_LOCAL_MEM_SIZE         0x1023
+#define CL_DEVICE_MAX_MEM_ALLOC_SIZE     0x1010
+#define CL_DEVICE_MEM_BASE_ADDR_ALIGN     0x1019
+#define CL_BUFFER_CREATE_TYPE_REGION     0x1220
 #define CL_DEVICE_ERROR_CORRECTION_SUPPORT 0x1024
 #define CL_DEVICE_NAME          0x102B
 #define CL_DRIVER_VERSION       0x102D

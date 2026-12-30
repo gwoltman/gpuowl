@@ -55,32 +55,66 @@ struct Stage2Choice {
   u32 tableSize{};
   double items{}, kSteps{}, tableSteps{};
   double cost{};
+  // A polynomial stage 2 (Pm1Poly.h) instead:  M = 0, a ring of F and windows of P points; items = the points, kSteps = the windows
+  bool poly{};
+  u32 F{}, P{};
+  double conv{};           // the cost of one window's convolution
 };
+
+// ---- The polynomial stage 2 (Stage2Poly.cpp), as the bounds and the planner see it ----
+// What a polynomial stage 2 would have:  room for `slots` coefficients (the ring of F and the polynomial's phi(D) / 2 + 1), convolutions
+// up to maxF long (the device's local memory), 5 as a factor of F (no GF(M31^2) part), and what one multiplication on its FFT costs
+// against one on stage 1's (the polynomial needs headroom in the words, so its FFT can be larger).  slots = 0:  none.
+struct PolyRoom {
+  u64 slots{};
+  u32 maxF{};
+  bool allow5{};
+  double mulCost{1};
+  double log2N{22};        // log2 of the FFT's words
+};
+// The cost of the polynomial stage 2 (D, F) for (B1, B2], in stage 2 multiplications of stage 1's FFT:  the points, the chirp, the
+// convolutions and the set-up.  D = 0 when (D, F) can't run (F not above phi(D), D with a prime above B1, ...).
+Stage2Choice polyEstimate(u64 B1, u64 B2, u32 D, u32 F, const PolyRoom& room);
+// The cheapest (D, F) that fits the room (onlyD, onlyF:  among those)
+Stage2Choice choosePoly(u64 B1, u64 B2, const PolyRoom& room, u32 onlyD = 0, u32 onlyF = 0);
+
+// The memory stage 2 would have:  maxN table buffers for the paired plan (Stage2::tableCapacity) and the polynomial's room (none unless
+// the polynomial stage 2 is enabled).  A plain number is the paired plan alone.
+struct Stage2Room {
+  u64 maxN{};
+  PolyRoom poly{};
+  Stage2Room(u64 maxN = 0, const PolyRoom& poly = {}) : maxN{maxN}, poly{poly} {}
+};
+// The cheaper of the paired plan and the polynomial
+Stage2Choice chooseStage2Any(u64 B1, u64 B2, const Stage2Room& room);
 // The cost of (D, M) for (B1, B2]:  the items, the k steps, and the table build (Stage2.cpp)
 Stage2Choice stage2Estimate(u64 B1, u64 B2, u32 D, u32 M);
 // The cheapest (D, M) whose table has at most maxN entries, among the D of stage2Ds() that can run with B1 (or onlyD alone)
 Stage2Choice chooseStage2(u64 B1, u64 B2, u64 maxN, u32 onlyD = 0);
 // The cost of the plan stage 2 would make with maxN table buffers, in PRP iterations of the exponent (0 for B2 <= B1)
-double stage2Cost(u64 B1, u64 B2, u64 maxN);
+double stage2Cost(u64 B1, u64 B2, const Stage2Room& room);
 // The smallest table any stage 2 can run with (D = 30)
 u64 stage2MinTable();
 
 struct Bounds {
   u64 B1{}, B2{};     // B2 = B1: stage 1 only
   u32 D{}, M{};       // the stage 2 plan of the model (D = 0:  no stage 2)
+  bool poly{};        // the plan is the polynomial stage 2 (D, F), M = 0
+  u32 F{};
   FactorProb prob{};
   double cost{};      // the expected cost (stage 2 runs only when stage 1 found nothing)
   double savings{};   // prob * (testsSaved * exponent - the iterations a PRP test has done when stage 1 ends) - cost:  P-1 with these bounds pays for itself when > 0
 };
 
-// maxN:  the number of table buffers stage 2 can have (Stage2::tableCapacity); below stage2MinTable() there is no stage 2.
-Bounds evaluateBounds(u64 exponent, double tfBits, double testsSaved, u64 B1, u64 B2, u64 maxN, const Stage1Model& model = {});
+// room:  the number of table buffers stage 2 can have (Stage2::tableCapacity; below stage2MinTable() there is no paired stage 2) and
+// the polynomial's room.
+Bounds evaluateBounds(u64 exponent, double tfBits, double testsSaved, u64 B1, u64 B2, const Stage2Room& room, const Stage1Model& model = {});
 
 // The best bounds (the largest saving, which can be negative).  B1 >= 11, B1 <= B2 <= MAX_B2; rounded to 3 significant digits.
-Bounds chooseBounds(u64 exponent, double tfBits, double testsSaved, u64 maxN, const Stage1Model& model = {});
+Bounds chooseBounds(u64 exponent, double tfBits, double testsSaved, const Stage2Room& room, const Stage1Model& model = {});
 
 // The best B2 for a given B1 (a stage 1 that is already under way)
-Bounds chooseB2(u64 exponent, double tfBits, double testsSaved, u64 B1, u64 maxN, const Stage1Model& model = {});
+Bounds chooseB2(u64 exponent, double tfBits, double testsSaved, u64 B1, const Stage2Room& room, const Stage1Model& model = {});
 
 // The trial factoring depth assumed for an exponent whose PRP line does not give one:  GIMPS's GPU trial factoring target (Prime95's
 // table of CPU limits plus 4, as AutoPrimeNet's factor_limit) less 1 bit, to err low (a lower depth raises the chance of a factor and

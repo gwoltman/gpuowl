@@ -40,6 +40,10 @@ check_gcd: check_gcd.cpp $(PRPLL_OBJS) $(SRC)/Gcd.h
 check_stage2: check_stage2.cpp $(OBJS) $(SRC)/Pm1.h
 	g++ -std=c++20 -O2 -Wall -Wextra -I$(SRC) -o $@ check_stage2.cpp $(OBJS) -lgmp -pthread
 
+# Polynomial stage 2 oracle (see check_poly.cpp and run_poly.sh)
+check_poly: check_poly.cpp $(OBJS) $(SRC)/Pm1Poly.cpp $(SRC)/Pm1Poly.h $(SRC)/Pm1.h
+	g++ -std=c++20 -O2 -Wall -Wextra -I$(SRC) -o $@ check_poly.cpp $(SRC)/Pm1Poly.cpp $(OBJS) -lgmp
+
 # Tune file round trips (no GPU; links prpll's objects).  check_tune_base:  the same against another build's objects (BASE=<its
 # build-release directory>, PRP part only), to compare tune.txt round trips between the two builds.
 check_tune: check_tune.cpp $(PRPLL_OBJS) $(SRC)/TuneEntry.h
@@ -61,12 +65,12 @@ pm1prob-build/pm1prob.o: $(MPRIME_SRC)/pm1prob.c
 	printf '#include <stdint.h>\n#include <math.h>\n#include <assert.h>\n#define ASSERTG assert\n' > pm1prob-build/common.h
 	gcc -O2 -c -o $@ pm1prob-build/pm1prob.c
 
-check_bounds: check_bounds.cpp $(OBJS) $(SRC)/Pm1Bounds.cpp $(SRC)/Pm1Bounds.h $(SRC)/Pm1.h $(PM1PROB)
-	g++ -std=c++20 -O2 -Wall -Wextra -I$(SRC) $(PM1PROB_FLAGS) -o $@ check_bounds.cpp $(SRC)/Pm1Bounds.cpp $(OBJS) $(PM1PROB)
+check_bounds: check_bounds.cpp $(OBJS) $(SRC)/Pm1Bounds.cpp $(SRC)/Pm1Poly.cpp $(SRC)/Pm1Bounds.h $(SRC)/Pm1Poly.h $(SRC)/Pm1.h $(PM1PROB)
+	g++ -std=c++20 -O2 -Wall -Wextra -I$(SRC) $(PM1PROB_FLAGS) -o $@ check_bounds.cpp $(SRC)/Pm1Bounds.cpp $(SRC)/Pm1Poly.cpp $(OBJS) $(PM1PROB)
 
 # AllocTrac's per-device accounting (no GPU)
 check_alloc: check_alloc.cpp $(SRC)/AllocTrac.cpp $(SRC)/AllocTrac.h
 	g++ -std=c++20 -O1 -Wall -Wextra -I$(SRC) -I$(BIN) -o $@ check_alloc.cpp $(SRC)/AllocTrac.cpp $(SRC)/log.cpp $(SRC)/common.cpp $(SRC)/timeutil.cpp $(SRC)/File.cpp $(SRC)/fs.cpp
 
 clean:
-	rm -rf check_bounds pm1prob-build check_pm1 check_gcd check_stage2 check_alloc check_tune check_tune_base stage1_oracle p1flip savefile-test exp-cache-test
+	rm -rf check_bounds pm1prob-build check_pm1 check_gcd check_stage2 check_poly check_alloc check_tune check_tune_base stage1_oracle p1flip savefile-test exp-cache-test

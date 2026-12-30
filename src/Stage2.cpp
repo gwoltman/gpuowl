@@ -18,6 +18,8 @@
 // the Gerbicz checks of stage 1, and a memory fault in the table or in A_k fails its checkpoint check.
 
 #include "Stage2.h"
+#include "Stage2Poly.h"
+#include "Pm1Poly.h"
 #include "Gpu.h"
 #include "Pm1.h"
 #include "Pm1Bounds.h"
@@ -471,6 +473,28 @@ Stage2Result Stage2::run(Gpu& g, u64 B1, u64 B2, const vector<u32>& x, u32 D, u3
     return {.status = Stage2Result::DECLINED, .why = "stage 2 does not support stage 1's FFT " + fft.spec() + " (M31 or FP32 alone)"};
   }
 
+  // The polynomial form (STAGE2_POLY, before the memory lock, which Stage2Poly::run takes itself):  with 1 (the default) when the model
+  // finds it cheaper than the paired form, which D and M, when given, are for (then the paired form); always with 2; never with 0.
+  if (u32 const poly = Stage2Poly::mode(args); poly == 2 || (poly && !D && !M)) {
+    bool usePoly = poly == 2;
+    if (!usePoly && hasSavefile(E, B1, B2, x)) {
+      // This stage 2's savefile decides:  each form starts over on the other's, so a restart with other free memory must not switch
+      usePoly = Saver<P2State>{E, 1000, 4}.load().plan == pm1::PolyPlan::VERSION;
+      log("Stage 2 form: %s, as its savefile\n", usePoly ? "polynomial" : "paired");
+    } else if (!usePoly) {
+      pm1::Stage2Room const room{tableCapacity(g), Stage2Poly::room(g)};
+      pm1::Stage2Choice const c = pm1::chooseStage2Any(B1, B2, room);
+      usePoly = c.poly;
+      log("Stage 2 form: %s (est. cost %.0f; paired %.0f, polynomial %.0f)\n", c.poly ? "polynomial" : "paired", c.cost,
+          room.maxN >= pm1::stage2MinTable() ? pm1::chooseStage2(B1, B2, room.maxN).cost : 0.0, pm1::choosePoly(B1, B2, room.poly).cost);
+    }
+    if (usePoly) {
+      Stage2Result r = Stage2Poly::run(g, B1, B2, x, poly == 2 ? D : 0, poly == 2 ? M : 0);
+      if (poly == 2 || r.status != Stage2Result::DECLINED) { return r; }
+      log("Stage 2: the polynomial form declined (%s):  the paired form instead\n", r.why.c_str());
+    }
+  }
+
   // One stage 2 per device:  the lock is named by the device's unique id where it has one, so that it does not depend on the
   // OpenCL device numbering (ICD files, platforms) and two cards never share it
   Memlock memlock{args.masterDir.empty() ? fs::current_path() : args.masterDir, args.uid.empty() ? to_string(args.device) : args.uid};
@@ -497,6 +521,7 @@ Stage2Result Stage2::run(Gpu& g, u64 B1, u64 B2, const vector<u32>& x, u32 D, u3
     ~Restore() { clear(); g.wantROE = wantROE; }
   } const restore{g, g.wantROE, clearSamples};
   clearSamples();
+
 
   string err;
   try {
@@ -851,7 +876,7 @@ void stage2Test(GpuCommon shared, const char* spec) {
   LogContext const pushContext(std::to_string(E));
   Pm1Fft const fft = pm1Ffts(*shared.args, E).front();      // the FFT stage 1 would run on
   auto const gpu = Gpu::make(E, shared, fft.fft, {}, true, fft.uses);
-  Stage2Result const r = Stage2::run(*gpu, B1, B2, x, D, M);
+  Stage2Result const r = getenv("PRPLL_STAGE2_POLY") ? Stage2Poly::run(*gpu, B1, B2, x, D, M) : Stage2::run(*gpu, B1, B2, x, D, M);
   log("stage2Test: %s, %" PRIu64 " multiplications\n", r.status == Stage2Result::DONE ? "done" : r.status == Stage2Result::STOPPED ? "stopped" : r.why.c_str(), r.nMul);
   if (r.status == Stage2Result::DONE) {
     File fo = File::openWrite(f[4]);

@@ -2,6 +2,7 @@
 
 #include "Pm1Bounds.h"
 #include "Pm1.h"
+#include "Pm1Poly.h"
 
 #include <algorithm>
 #include <cassert>
@@ -450,8 +451,83 @@ Stage2Choice chooseStage2(u64 B1, u64 B2, u64 maxN, u32 onlyD) {
   return best;
 }
 
-double stage2Cost(u64 B1, u64 B2, u64 maxN) {
-  Stage2Choice const c = chooseStage2(B1, B2, maxN);
+// ---- The polynomial stage 2 (Stage2Poly.cpp) ----
+// Calibrated 2026-12 on an RTX 3090, 4090, 5090 and A100 (OpenCL) against the paired stage 2 at 60M and 135M, -maxAlloc 1.5 to 20 GB
+// (docs/pm1-poly.md, "Performance"):  4.7% rms over 50 runs.  The RX 7900 XTX's GF61 convolution is slower (see the doc).  In stage 2
+// multiplications of the FFT the polynomial runs on (PolyRoom::mulCost converts to stage 1's):
+// - a point:  its value from the convolution's sum to the fftMidIn state (a tail multiplication by 1, a carry) and the accumulator's
+//   multiplication by it, each about one multiplication;
+// - a chirp value:  the two products of a k step (K_STEP);
+// - a window:  the accumulator's chain starts and ends in words (about one multiplication more), and the convolution.  The
+//   convolution is three transforms of length F at every element, 1.5 F log2 F butterflies against the about log2 N + 4 that one
+//   multiplication does per element, times POLY_ARITH because a transform in local memory with a barrier per pass is taken to be less
+//   efficient than the transforms in registers; and one read or write of every slot it touches (F + m + 1 read, P written), each
+//   POLY_TOUCH of a multiplication (which itself reads or writes a buffer about 8 times);
+// - the set-up:  the powers x^u (a multiplication per u < D, a transform per root), the m leaves, the product tree (a normalisation per
+//   coefficient per level and its convolutions), the scaling (an exponentiation per coefficient), the first ring, and two of the
+//   spot checks (a direct evaluation of the polynomial:  about 2.5 multiplications per u < D).
+constexpr double POLY_POINT = 2.2;
+constexpr double POLY_CHIRP = 2.2;
+constexpr double POLY_WINDOW = 1.4;
+constexpr double POLY_ARITH = 1.1;
+constexpr double POLY_ARITH35 = 3.0;      // a radix 3 or 5 pass of polymult.cl against a radix 2 pass of the same log2 length
+constexpr double POLY_TOUCH = 0.055;
+
+namespace {
+
+double polyConvCost(u32 L, u32 inSlots, u32 outSlots, double log2N) {
+  double passes = 0;          // log2(L), the radix 3 and 5 passes weighted by POLY_ARITH35
+  for (u32 x = L; x > 1; ) {
+    if (x % 2 == 0) { passes += 1; x /= 2; }
+    else if (x % 3 == 0) { passes += POLY_ARITH35 * log2(3.0); x /= 3; }
+    else { passes += POLY_ARITH35 * log2(5.0); x /= 5; }
+  }
+  return POLY_ARITH * 1.5 * L * passes / (log2N + 4) + POLY_TOUCH * (inSlots + outSlots);
+}
+
+}
+
+Stage2Choice polyEstimate(u64 B1, u64 B2, u32 D, u32 F, const PolyRoom& room) {
+  if (B2 <= B1 || !D || D % 2 || !stage2DFits(D, B1)) { return {}; }
+  u32 const m = polyM(D);
+  if (F < 2 * m + 1 || F + m + 1 > room.slots || F > room.maxF || !polySizeOK(F, room.allow5)) { return {}; }
+  Stage2Choice c{.D = D, .poly = true, .F = F, .P = F - 2 * m};
+  c.tableSize = F + m + 1;
+  c.items = double(B2 - B1) / D + 2;
+  c.kSteps = ceil(c.items / c.P);
+  c.conv = polyConvCost(F, F + m + 1, c.P, room.log2N);
+  double const levels = ceil(log2(double(m))) + 1;
+  double const setup = 1.5 * D + 3.5 * m + levels * m * (1.0 + polyConvCost(F, 4, 2, room.log2N) / 4)
+                     + (m + 1) * (1.5 * log2(double(D) * m * m) + 2) + POLY_CHIRP * F + 2 * (2.5 * D + 150) + SETUP;
+  c.tableSteps = setup;
+  c.cost = (c.items * POLY_POINT + (c.items + 2.0 * m) * POLY_CHIRP + c.kSteps * (POLY_WINDOW + c.conv) + setup) * room.mulCost;
+  return c;
+}
+
+Stage2Choice choosePoly(u64 B1, u64 B2, const PolyRoom& room, u32 onlyD, u32 onlyF) {
+  Stage2Choice best{};
+  if (B2 <= B1 || !room.slots) { return best; }
+  for (u32 D : onlyD ? vector<u32>{onlyD} : polyDs()) {
+    if (D % 2 || !stage2DFits(D, B1)) { continue; }
+    u32 const m = polyM(D);
+    if (3 * u64(m) + 2 > room.slots) { continue; }
+    u32 const top = u32(std::min<u64>(room.slots - m - 1, room.maxF));
+    for (u32 F : onlyF ? vector<u32>{onlyF} : polySizes(2 * m + 1, top, room.allow5)) {
+      Stage2Choice const c = polyEstimate(B1, B2, D, F, room);
+      if (c.D && (!best.D || c.cost < best.cost)) { best = c; }
+    }
+  }
+  return best;
+}
+
+Stage2Choice chooseStage2Any(u64 B1, u64 B2, const Stage2Room& room) {
+  Stage2Choice const pair = room.maxN >= stage2MinTable() ? chooseStage2(B1, B2, room.maxN) : Stage2Choice{};
+  Stage2Choice const poly = choosePoly(B1, B2, room.poly);
+  return poly.D && (!pair.D || poly.cost < pair.cost) ? poly : pair;
+}
+
+double stage2Cost(u64 B1, u64 B2, const Stage2Room& room) {
+  Stage2Choice const c = chooseStage2Any(B1, B2, room);
   return c.D ? c.cost * STAGE2_PER_MUL : 0;
 }
 
@@ -474,10 +550,10 @@ double assumedTfBits(u64 exponent) {
   return bits + 4 - 1;
 }
 
-Bounds evaluateBounds(u64 exponent, double tfBits, double testsSaved, u64 B1, u64 B2, u64 maxN, const Stage1Model& model) {
+Bounds evaluateBounds(u64 exponent, double tfBits, double testsSaved, u64 B1, u64 B2, const Stage2Room& room, const Stage1Model& model) {
   assert(B1 >= 2);
   B2 = std::max(B1, B2);
-  Stage2Choice const s2 = B2 > B1 ? chooseStage2(B1, B2, maxN) : Stage2Choice{};
+  Stage2Choice const s2 = B2 > B1 ? chooseStage2Any(B1, B2, room) : Stage2Choice{};
   if (!s2.D) { B2 = B1; }
   FactorProb const prob = factorProbability(double(exponent), tfBits, double(B1), double(B2));
   double cost = stage1Cost(double(B1), model) + gcdCost(double(exponent));
@@ -486,7 +562,7 @@ Bounds evaluateBounds(u64 exponent, double tfBits, double testsSaved, u64 B1, u6
   // Inside a PRP test a factor stops the PRP only after its first 1.44 * B1 iterations
   double const done = model.maxBufs ? double(B1) / std::numbers::ln2 : 0;
   double const savings = prob.total() * (testsSaved * double(exponent) - done) - cost;
-  return {.B1 = B1, .B2 = B2, .D = s2.D, .M = s2.M, .prob = prob, .cost = cost, .savings = savings};
+  return {.B1 = B1, .B2 = B2, .D = s2.D, .M = s2.M, .poly = s2.poly, .F = s2.F, .prob = prob, .cost = cost, .savings = savings};
 }
 
 namespace {
@@ -517,9 +593,9 @@ double goldenMax(double lo, double hi, F&& f, int steps) {
 }
 
 // The best B2 for B1:  B2 = B1 (no stage 2), or B2 = B1 * ratio on a grid in log(ratio) up to MAX_B2, refined around the best grid point
-Bounds bestB2(u64 exponent, double tfBits, double testsSaved, u64 B1, u64 maxN, const Stage1Model& model) {
+Bounds bestB2(u64 exponent, double tfBits, double testsSaved, u64 B1, const Stage2Room& maxN, const Stage1Model& model) {
   Bounds best = evaluateBounds(exponent, tfBits, testsSaved, B1, B1, maxN, model);
-  if (maxN < stage2MinTable() || B1 >= MAX_B2) { return best; }
+  if ((maxN.maxN < stage2MinTable() && !maxN.poly.slots) || B1 >= MAX_B2) { return best; }
   constexpr double STEP = 1.2, MAX_RATIO = 10000;
   double const top = std::min(double(B1) * MAX_RATIO, double(MAX_B2));
   double bestX = 0;
@@ -536,12 +612,12 @@ Bounds bestB2(u64 exponent, double tfBits, double testsSaved, u64 B1, u64 maxN, 
 
 } // namespace
 
-Bounds chooseB2(u64 exponent, double tfBits, double testsSaved, u64 B1, u64 maxN, const Stage1Model& model) {
+Bounds chooseB2(u64 exponent, double tfBits, double testsSaved, u64 B1, const Stage2Room& maxN, const Stage1Model& model) {
   Bounds const b = bestB2(exponent, tfBits, testsSaved, std::max(B1, MIN_B1), maxN, model);
   return evaluateBounds(exponent, tfBits, testsSaved, b.B1, b.B2 > b.B1 ? std::max(b.B1, round3(double(b.B2))) : b.B1, maxN, model);
 }
 
-Bounds chooseBounds(u64 exponent, double tfBits, double testsSaved, u64 maxN, const Stage1Model& model) {
+Bounds chooseBounds(u64 exponent, double tfBits, double testsSaved, const Stage2Room& maxN, const Stage1Model& model) {
   // B1 on a grid in log(B1) from p / 100000 to p / 10 (as mprime's search, which starts at p / 3300 and goes up), each with its best B2
   constexpr double STEP = 1.25;
   double const lo = std::max(double(MIN_B1), exponent / 1e5), hi = std::max(lo * 2, exponent / 10.0);

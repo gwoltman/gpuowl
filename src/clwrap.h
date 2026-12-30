@@ -76,6 +76,10 @@ bool isRusticl(cl_device_id id);
 u32 getNvidiaComputeCapability(cl_device_id id);
 u32 getMaxWorkGroupSize(cl_device_id id);
 u64 getLocalMemSize(cl_device_id id);
+// The largest single buffer in bytes, and the alignment in bytes that a sub-buffer's origin needs; 0 when the backend has no sub-buffers
+// (CUDA, Metal)
+u64 getMaxAllocSize(cl_device_id id);
+u64 getSubBufferAlign(cl_device_id id);
 // The global memory cache (the L2) in bytes; 0 if the device does not say, or reports less than 1MB (an L1, as ROCm does).
 u64 getL2CacheSize(cl_device_id id);
 // AMD only (cl_amd_device_attribute_query); 0 when not available (e.g. not AMD, or an older driver).
@@ -116,6 +120,9 @@ void setArg<int>(cl_kernel k, int pos, const int &value, const string& name);
 */
 
 cl_mem makeBuf_(cl_context context, unsigned kind, size_t size, const void *ptr = nullptr);
+// A read-write view of `size` bytes of parent from `origin` (a multiple of getSubBufferAlign):  the same memory, released on its own.
+// OpenCL only:  throws in the CUDA and Metal builds.
+cl_mem makeSubBuf_(cl_mem parent, size_t origin, size_t size);
 // Map, for reading and writing, a CL_MEM_ALLOC_HOST_PTR buffer's host memory, waiting for the map to complete; and unmap it
 void* mapBuf(cl_queue q, cl_mem buf, size_t size);
 void unmapBuf(cl_queue q, cl_mem buf, void* ptr);

@@ -39,6 +39,7 @@ struct _cl_mem {
   CUdeviceptr ptr;
   size_t size;
   void* host{};      // CL_MEM_ALLOC_HOST_PTR: page-locked host memory (cuMemHostAlloc), ptr its device address
+  bool view{};       // a sub-buffer (clCreateSubBuffer):  ptr points into its parent's memory, which it does not free
 };
 using cl_mem = _cl_mem*;
 
@@ -308,6 +309,9 @@ int clGetCommandQueueInfo(cl_command_queue, cl_command_queue_info, size_t, void*
 cl_kernel clCreateKernel(cl_program, const char*, int*);
 int clReleaseKernel(cl_kernel);
 cl_mem clCreateBuffer(cl_context, cl_mem_flags, size_t, void*, int*);
+// A view of [origin, origin + size) of a device buffer (info points to two size_t):  parent's memory, released on its own
+#define CL_BUFFER_CREATE_TYPE_REGION 0x1220
+cl_mem clCreateSubBuffer(cl_mem, cl_mem_flags, unsigned, const void*, int*);
 int clReleaseMemObject(cl_mem);
 cl_command_queue clCreateCommandQueueWithProperties(cl_context, cl_device_id,
                                                      const cl_queue_properties*, int*);
