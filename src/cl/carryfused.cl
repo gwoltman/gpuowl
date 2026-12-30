@@ -1322,11 +1322,20 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, P(i64) carryShut
 
   dependentLaunchWait();   // Previous kernel was fftMiddleOutGF31
 
-  readCarryFusedLines(in, u, gr, me, line, lowMe);
-  fft_WIDTH1(lds + zerohack, u, smallTrig + zerohack, WMUL, lowMe);
-
+  // Read the FP component last.  Every component's values stay live from here until the writes, so the only
+  // transform that runs with just its own array live is the first one.  Give that slot to the NTT component,
+  // whose butterflies need far more registers than the FP ones.  Measured on an RTX 5080 (carryFused register
+  // counts from -verbose 11, static stall cycles from the SASS control field): reading the FP component last
+  // costs ptxas 4 to 42 fewer registers in carryFused, worth up to 2.9% where that buys another threadgroup per
+  // SM.  It does not tighten the schedule -- the stall count is flat to 3% worse -- the whole gain is occupancy.
+  // The writes keep the opposite order, FP first, for the same reason read backwards:  a write frees its array,
+  // so there it is the LAST transform that runs with only its own live.  Reversing the writes measured 10-19%
+  // more stall cycles in that half of the kernel on every shape tried, and 0.6% to 14% slower.
   readCarryFusedLines(in31, u31, gr, me, line, lowMe);
   fft_WIDTH1(lds31 + zerohack, u31, smallTrig31 + zerohack, WMUL, lowMe);
+
+  readCarryFusedLines(in, u, gr, me, line, lowMe);
+  fft_WIDTH1(lds + zerohack, u, smallTrig + zerohack, WMUL, lowMe);
 
   Word2 wu[NW];
 #if !NVIDIAGPU || CUDA_BACKEND
@@ -1583,7 +1592,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, P(i64) carryShut
   if (gr == H / WMUL) { waitLinesRead(ready); }
   writeCarryFusedLines(u, out, gr, me, line, lowMe);
 
-  dependentLaunch();   // Next kernel will be fftMiddleInFP32
+  dependentLaunch();   // Next kernel will be fftMiddleInFP64
 
   fft_WIDTH2(lds31, u31, smallTrig31, WMUL, lowMe);
   writeCarryFusedLines(u31, out31, gr, me, line, lowMe);
@@ -1636,11 +1645,12 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, P(i64) carryShut
 
   dependentLaunchWait();   // Previous kernel was fftMiddleOutGF31
 
-  readCarryFusedLines(inF2, uF2, gr, me, line, lowMe);
-  fft_WIDTH1(ldsF2 + zerohack, uF2, smallTrigF2 + zerohack, WMUL, lowMe);
-
+  // Read the FP component last, see the FFT6431 carryFused above.
   readCarryFusedLines(in31, u31, gr, me, line, lowMe);
   fft_WIDTH1(lds31 + zerohack, u31, smallTrig31 + zerohack, WMUL, lowMe);
+
+  readCarryFusedLines(inF2, uF2, gr, me, line, lowMe);
+  fft_WIDTH1(ldsF2 + zerohack, uF2, smallTrigF2 + zerohack, WMUL, lowMe);
 
   Word2 wu[NW];
   u32 me_frac_bits = fracBits(lowMe * H * 2);
@@ -1962,11 +1972,12 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, P(i64) carryShut
 
   dependentLaunchWait();   // Previous kernel was fftMiddleOutGF61
 
-  readCarryFusedLines(inF2, uF2, gr, me, line, lowMe);
-  fft_WIDTH1(ldsF2 + zerohack, uF2, smallTrigF2 + zerohack, WMUL, lowMe);
-
+  // Read the FP component last, see the FFT6431 carryFused above.
   readCarryFusedLines(in61, u61, gr, me, line, lowMe);
   fft_WIDTH1(lds61 + zerohack, u61, smallTrig61 + zerohack, WMUL, lowMe);
+
+  readCarryFusedLines(inF2, uF2, gr, me, line, lowMe);
+  fft_WIDTH1(ldsF2 + zerohack, uF2, smallTrigF2 + zerohack, WMUL, lowMe);
 
   Word2 wu[NW];
   u32 me_frac_bits = fracBits(lowMe * H * 2);
@@ -2589,14 +2600,15 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, P(i64) carryShut
 
   dependentLaunchWait();   // Previous kernel was fftMiddleOutGF61
 
-  readCarryFusedLines(inF2, uF2, gr, me, line, lowMe);
-  fft_WIDTH1(ldsF2 + zerohack, uF2, smallTrigF2 + zerohack, WMUL, lowMe);
+  // Read the FP component last, see the FFT6431 carryFused above.
+  readCarryFusedLines(in61, u61, gr, me, line, lowMe);
+  fft_WIDTH1(lds61 + zerohack, u61, smallTrig61 + zerohack, WMUL, lowMe);
 
   readCarryFusedLines(in31, u31, gr, me, line, lowMe);
   fft_WIDTH1(lds31 + zerohack, u31, smallTrig31 + zerohack, WMUL, lowMe);
 
-  readCarryFusedLines(in61, u61, gr, me, line, lowMe);
-  fft_WIDTH1(lds61 + zerohack, u61, smallTrig61 + zerohack, WMUL, lowMe);
+  readCarryFusedLines(inF2, uF2, gr, me, line, lowMe);
+  fft_WIDTH1(ldsF2 + zerohack, uF2, smallTrigF2 + zerohack, WMUL, lowMe);
 
   Word2 wu[NW];
   u32 me_frac_bits = fracBits(lowMe * H * 2);
