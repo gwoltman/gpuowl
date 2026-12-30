@@ -1001,7 +1001,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(GF31) out, CPA_CF(GF31) in, P(i64) carry
       biglit0 = ntwE & NTW_BIG0;
     }
     wu[i] = carryFinal(wu[i], carry[i], biglit0);
-    u[i] = U2(shl(make_Z31(wu[i].x), weight_shift0), shl(make_Z31(wu[i].y), weight_shift1));
+    u[i] = make_weightedZ31(wu[i], weight_shift0, weight_shift1);
     // Generate weight shifts and frac_bits for next pair
     combo_counter += combo_bigstep;
     if (weight_shift > 31) weight_shift -= 31;
@@ -1265,7 +1265,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(GF61) out, CPA_CF(GF61) in, P(i64) carry
       biglit0 = ntwE & NTW_BIG0;
     }
     wu[i] = carryFinal(wu[i], carry[i], biglit0);
-    u[i] = U2(shl(make_Z61(wu[i].x), weight_shift0), shl(make_Z61(wu[i].y), weight_shift1));
+    u[i] = make_weightedZ61(wu[i], weight_shift0, weight_shift1);
     // Generate weight shifts and frac_bits for next pair
     combo_counter += combo_bigstep;
     if (weight_shift > 61) weight_shift -= 61;
@@ -1572,7 +1572,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, P(i64) carryShut
     }
     wu[i] = carryFinal(wu[i], carry[i], biglit0);
     if (!FUSE_WEIGHT_BUTTERFLY || i < NW/2) u[i] = U2(u[i].x * wu[i].x, u[i].y * wu[i].y);    // else applied in the first butterfly below
-    u31[i] = U2(shl(make_Z31(wu[i].x), weight_shift0), shl(make_Z31(wu[i].y), weight_shift1));
+    u31[i] = make_weightedZ31(wu[i], weight_shift0, weight_shift1);
 
     // Generate weight shifts and frac_bits for next pair
     combo_counter += combo_bigstep;
@@ -1899,7 +1899,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, P(i64) carryShut
     wu[i] = carryFinal(wu[i], carry[i], biglit0);
     // With FUSE_WEIGHT_BUTTERFLY the "high" half's weights are parked here and applied by FMA in the first butterfly below
     if (!FUSE_WEIGHT_BUTTERFLY || i < NW/2) uF2[i] = U2(weight1 * wu[i].x, weight2 * wu[i].y); else uF2[i] = U2(weight1, weight2);
-    u31[i] = U2(shl(make_Z31(wu[i].x), weight_shift0), shl(make_Z31(wu[i].y), weight_shift1));
+    u31[i] = make_weightedZ31(wu[i], weight_shift0, weight_shift1);
 
     // Generate weight shifts and frac_bits for next pair
     combo_counter += combo_bigstep;
@@ -2229,7 +2229,7 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, P(i64) carryShut
     wu[i] = carryFinal(wu[i], carry[i], biglit0);
     // With FUSE_WEIGHT_BUTTERFLY the "high" half's weights are parked here and applied by FMA in the first butterfly below
     if (!FUSE_WEIGHT_BUTTERFLY || i < NW/2) uF2[i] = U2(weight1 * wu[i].x, weight2 * wu[i].y); else uF2[i] = U2(weight1, weight2);
-    u61[i] = U2(shl(make_Z61(wu[i].x), weight_shift0), shl(make_Z61(wu[i].y), weight_shift1));
+    u61[i] = make_weightedZ61(wu[i], weight_shift0, weight_shift1);
 
     // Generate weight shifts and frac_bits for next pair
     combo_counter += combo_bigstep;
@@ -2531,8 +2531,8 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, P(i64) carryShut
       biglit0 = e & NTW_BIG0;
     }
     wu[i] = carryFinal(wu[i], carry[i], biglit0);
-    u31[i] = U2(shl(make_Z31(wu[i].x), m31_weight_shift0), shl(make_Z31(wu[i].y), m31_weight_shift1));
-    u61[i] = U2(shl(make_Z61(wu[i].x), m61_weight_shift0), shl(make_Z61(wu[i].y), m61_weight_shift1));
+    u31[i] = make_weightedZ31(wu[i], m31_weight_shift0, m31_weight_shift1);
+    u61[i] = make_weightedZ61(wu[i], m61_weight_shift0, m61_weight_shift1);
 
     // Generate weight shifts and frac_bits for next pair
     CF_HI32_STEP(m31_combo_bigstep, m61_combo_bigstep);
@@ -2872,8 +2872,8 @@ KERNEL_CAP(G_W * WMUL) carryFused(PA_CF(T2) out, CPA_CF(T2) in, P(i64) carryShut
     wu[i] = carryFinal(wu[i], carry[i], biglit0);
     // With FUSE_WEIGHT_BUTTERFLY the "high" half's weights are parked here and applied by FMA in the first butterfly below
     if (!FUSE_WEIGHT_BUTTERFLY || i < NW/2) uF2[i] = U2(weight1 * wu[i].x, weight2 * wu[i].y); else uF2[i] = U2(weight1, weight2);
-    u31[i] = U2(shl(make_Z31(wu[i].x), m31_weight_shift0), shl(make_Z31(wu[i].y), m31_weight_shift1));
-    u61[i] = U2(shl(make_Z61(wu[i].x), m61_weight_shift0), shl(make_Z61(wu[i].y), m61_weight_shift1));
+    u31[i] = make_weightedZ31(wu[i], m31_weight_shift0, m31_weight_shift1);
+    u61[i] = make_weightedZ61(wu[i], m61_weight_shift0, m61_weight_shift1);
 
     // Generate weight shifts and frac_bits for next pair
     CF_HI32_STEP(m31_combo_bigstep, m61_combo_bigstep);

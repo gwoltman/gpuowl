@@ -130,7 +130,7 @@ KERNEL(G_W) fftP(P(GF31) out, CP(Word2) in, TrigGF31 smallTrig) {
     if (weight_shift > 31) weight_shift -= 31;
     u32 weight_shift1 = weight_shift;
     // Convert and weight inputs
-    u[i] = U2(shl(make_Z31(in[p].x), weight_shift0), shl(make_Z31(in[p].y), weight_shift1));      // Form a GF31 from each pair of input words
+    u[i] = make_weightedZ31(in[p], weight_shift0, weight_shift1);      // Form a GF31 from each pair of input words
     // Generate weight shifts and frac_bits for next pair
     combo_counter += combo_bigstep;
     if (weight_shift > 31) weight_shift -= 31;
@@ -192,7 +192,7 @@ KERNEL(G_W) fftP(P(GF61) out, CP(Word2) in, TrigGF61 smallTrig) {
     if (weight_shift > 61) weight_shift -= 61;
     u32 weight_shift1 = weight_shift;
     // Convert and weight input
-    u[i] = U2(shl(make_Z61(in[p].x), weight_shift0), shl(make_Z61(in[p].y), weight_shift1));      // Form a GF61 from each pair of input words
+    u[i] = make_weightedZ61(in[p], weight_shift0, weight_shift1);      // Form a GF61 from each pair of input words
     // Generate weight shifts and frac_bits for next pair
     combo_counter += combo_bigstep;
     if (weight_shift > 61) weight_shift -= 61;
@@ -266,7 +266,7 @@ KERNEL(G_W) fftP(P(T2) out, CP(Word2) in, Trig smallTrig, BigTab THREAD_WEIGHTS)
     u32 weight_shift1 = weight_shift;
     // Convert and weight input
     u[i] = U2(in[p].x * w1, in[p].y * w2);
-    u31[i] = U2(shl(make_Z31(in[p].x), weight_shift0), shl(make_Z31(in[p].y), weight_shift1));      // Form a GF31 from each pair of input words
+    u31[i] = make_weightedZ31(in[p], weight_shift0, weight_shift1);      // Form a GF31 from each pair of input words
     // Generate weight shifts and frac_bits for next pair
     combo_counter += combo_bigstep;
     if (weight_shift > 31) weight_shift -= 31;
@@ -347,7 +347,7 @@ KERNEL(G_W) fftP(P(T2) out, CP(Word2) in, Trig smallTrig, BigTabFP32 THREAD_WEIG
     u32 weight_shift1 = weight_shift;
     // Convert and weight input
     uF2[i] = U2(in[p].x * w1, in[p].y * w2);
-    u31[i] = U2(shl(make_Z31(in[p].x), weight_shift0), shl(make_Z31(in[p].y), weight_shift1));      // Form a GF31 from each pair of input words
+    u31[i] = make_weightedZ31(in[p], weight_shift0, weight_shift1);      // Form a GF31 from each pair of input words
 
     // Generate weight shifts and frac_bits for next pair
     combo_counter += combo_bigstep;
@@ -429,7 +429,7 @@ KERNEL(G_W) fftP(P(T2) out, CP(Word2) in, Trig smallTrig, BigTabFP32 THREAD_WEIG
     u32 weight_shift1 = weight_shift;
     // Convert and weight input
     uF2[i] = U2(in[p].x * w1, in[p].y * w2);
-    u61[i] = U2(shl(make_Z61(in[p].x), weight_shift0), shl(make_Z61(in[p].y), weight_shift1));      // Form a GF61 from each pair of input words
+    u61[i] = make_weightedZ61(in[p], weight_shift0, weight_shift1);      // Form a GF61 from each pair of input words
     // Generate weight shifts and frac_bits for next pair
     combo_counter += combo_bigstep;
     if (weight_shift > 61) weight_shift -= 61;
@@ -514,8 +514,8 @@ KERNEL(G_W) fftP(P(T2) out, CP(Word2) in, Trig smallTrig) {
     m61_weight_shift = adjust_m61_weight_shift(m61_weight_shift);
     u32 m61_weight_shift1 = m61_weight_shift;
     // Convert and weight input
-    u31[i] = U2(shl(make_Z31(in[p].x), m31_weight_shift0), shl(make_Z31(in[p].y), m31_weight_shift1));      // Form a GF31 from each pair of input words
-    u61[i] = U2(shl(make_Z61(in[p].x), m61_weight_shift0), shl(make_Z61(in[p].y), m61_weight_shift1));      // Form a GF61 from each pair of input words
+    u31[i] = make_weightedZ31(in[p], m31_weight_shift0, m31_weight_shift1);      // Form a GF31 from each pair of input words
+    u61[i] = make_weightedZ61(in[p], m61_weight_shift0, m61_weight_shift1);      // Form a GF61 from each pair of input words
 
 // Generate weight shifts and frac_bits for next pair
     m31_combo_counter += m31_combo_bigstep;
@@ -618,8 +618,8 @@ KERNEL(G_W) fftP(P(T2) out, CP(Word2) in, Trig smallTrig, BigTabFP32 THREAD_WEIG
     u32 m61_weight_shift1 = m61_weight_shift;
     // Convert and weight input
     uF2[i] = U2(in[p].x * w1, in[p].y * w2);
-    u31[i] = U2(shl(make_Z31(in[p].x), m31_weight_shift0), shl(make_Z31(in[p].y), m31_weight_shift1));      // Form a GF31 from each pair of input words
-    u61[i] = U2(shl(make_Z61(in[p].x), m61_weight_shift0), shl(make_Z61(in[p].y), m61_weight_shift1));      // Form a GF61 from each pair of input words
+    u31[i] = make_weightedZ31(in[p], m31_weight_shift0, m31_weight_shift1);      // Form a GF31 from each pair of input words
+    u61[i] = make_weightedZ61(in[p], m61_weight_shift0, m61_weight_shift1);      // Form a GF61 from each pair of input words
 
 // Generate weight shifts and frac_bits for next pair
     m31_combo_counter += m31_combo_bigstep;

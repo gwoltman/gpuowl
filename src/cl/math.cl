@@ -874,6 +874,37 @@ GF31 OVERLOAD shr(GF31 a, u32 k) { return U2(shr(a.x, k), shr(a.y, k)); }
 Z31 OVERLOAD shl(Z31 a, u32 k) { return shr(a, 31 - k); }
 GF31 OVERLOAD shl(GF31 a, u32 k) { return U2(shl(a.x, k), shl(a.y, k)); }
 
+// Exact versions of shr/shl:  the true 31-bit rotate, result 0..M31, no epsilon.  The input MUST be fully reduced
+// (0..M31) -- unlike shr/shl these do not tolerate a redundant input.  (a >> k) covers bits 0..30-k and
+// ((a << (31-k)) & M31) covers bits 31-k..30, so the two are disjoint and can be OR'd instead of added.  There is
+// no 64-bit carry to save as there is for Z61, but the compiler can fold the M31 mask into an OR as one
+// three-input logic op (LOP3, v_and_or_b32) where it cannot fold a mask into an add:  3 SASS instructions
+// instead of 4, on every nVidia architecture from sm_70 through sm_120.
+Z31 OVERLOAD shrExact(Z31 a, u32 k) { return (a >> k) | ((a << (31 - k)) & M31); }
+GF31 OVERLOAD shrExact(GF31 a, u32 k) { return U2(shrExact(a.x, k), shrExact(a.y, k)); }
+Z31 OVERLOAD shlExact(Z31 a, u32 k) { return shrExact(a, 31 - k); }
+GF31 OVERLOAD shlExact(GF31 a, u32 k) { return U2(shlExact(a.x, k), shlExact(a.y, k)); }
+
+// make_weightedZ31(w, k) == shlExact(make_Z31(w), k):  apply an NTT weight of 2^k to a balanced integer word.
+// For a 32-bit word the fusion drops make_Z31's compare and select:  w + M31 is (u32) w - 1 with bit 31 cleared,
+// so make_Z31(i32) is a sign broadcast, an add and an AND.  (The AND is needed only by shrExact's >> half; the
+// << half cannot see the input's bit 31, which can only reach bits >= 31 of (w << k).)
+// For a 64-bit word there is nothing to fuse:  make_Z31(i64) is already a three-limb fold mod M31 and the weight
+// must be applied to the reduced value, so the only saving there is shlExact's, one instruction per word.
+// Measured in carryFused's own SASS for FFT6431 at 512:8:512, which applies no weight but this one:  3136 -> 3120
+// instructions on sm_70, and the whole difference is a single opcode delta, IMAD.IADD -16 (W=512 puts 16 words in
+// a thread).  See make_weightedZ61 below for why sm_120 is sent back to the unfused code.
+Z31 OVERLOAD make_weightedZ31(i32 w, u32 k) {
+  if (HAS_PTX >= 1200) { return shl(make_Z31(w), k); }
+  return shlExact(((u32) w + (u32) (w >> 31)) & M31, k);
+}
+Z31 OVERLOAD make_weightedZ31(i64 w, u32 k) {                                    // w in range -2^61 .. 2^61
+  if (HAS_PTX >= 1200) { return shl(make_Z31(w), k); }
+  return shlExact(make_Z31(w), k);
+}
+GF31 OVERLOAD make_weightedZ31(int2 w, u32 k0, u32 k1) { return U2(make_weightedZ31(w.x, k0), make_weightedZ31(w.y, k1)); }
+GF31 OVERLOAD make_weightedZ31(long2 w, u32 k0, u32 k1) { return U2(make_weightedZ31(w.x, k0), make_weightedZ31(w.y, k1)); }
+
 Z31 OVERLOAD mul(Z31 a, Z31 b) { u64 t = a * (u64) b; return modM31(t, 62); }
 GF31 OVERLOAD mul(GF31 a, Z31 b) { return U2(mul(a.x, b), mul(a.y, b)); }    // Both components times a scalar
 
@@ -1207,6 +1238,50 @@ Z61 OVERLOAD shl(Z61 a, u32 k) { return shr(a, 61 - k); }                       
 //Z61 OVERLOAD shl(Z61 a, u32 k) { return modM61(a << k) + ((a >> (64 - k)) << 3); }     // Return range 0..M61+2^k, can handle 64-bit inputs but large k is big epsilon
 //Z61 OVERLOAD shl(Z61 a, u32 k) { return modM61((a << k) + ((a >> (64 - k)) << 3)); }   // Return range 0..M61+epsilon, input must be M61+epsilon a full 62-bit value can overflow
 GF61 OVERLOAD shl(GF61 a, u32 k) { return U2(shl(a.x, k), shl(a.y, k)); }
+
+// Exact versions of shr/shl:  the true 61-bit rotate, result 0..M61, no epsilon.  The input MUST be fully reduced
+// (0..M61) -- unlike shr/shl these do not tolerate a redundant input, and are wrong by the excess when given one.
+// (a >> k) covers bits 0..60-k and ((a << (61-k)) & M61) covers bits 61-k..60, so the two are disjoint and can be
+// OR'd instead of added.  That drops the 64-bit carry propagation (IADD3.cc + IMAD.X on nVidia before Blackwell,
+// v_add_co + v_addc on AMD) and lets the compiler fold the high word's M61 mask into the combine as one
+// three-input logic op (LOP3 / v_and_or_b32).  Counted in SASS: 7 instructions vs shr/shl's 8 on sm_70 through
+// sm_90, and 7 vs 7 on sm_120, where the add is a single IADD.64 -- and there the OR form trades that dual-pipe
+// IADD for an ALU-pipe-only LOP3, which measured slower, so make_weightedZ31/61 do not use these on Blackwell.
+Z61 OVERLOAD shrExact(Z61 a, u32 k) { return (a >> k) | ((a << (61 - k)) & M61); }
+GF61 OVERLOAD shrExact(GF61 a, u32 k) { return U2(shrExact(a.x, k), shrExact(a.y, k)); }
+Z61 OVERLOAD shlExact(Z61 a, u32 k) { return shrExact(a, 61 - k); }
+GF61 OVERLOAD shlExact(GF61 a, u32 k) { return U2(shlExact(a.x, k), shlExact(a.y, k)); }
+
+// make_weightedZ61(w, k) == shlExact(make_Z61(w), k):  apply an NTT weight of 2^k to a balanced integer word.
+// Fusing the two allows some optimizations.  For w < 0, w + M61 is exactly (u32) w - 1 in the low word and
+// 0x1fffffff in the high word, so make_Z61(i32) collapses to a sign broadcast, an add and an AND -- no compare
+// and no selects.  For a 64-bit word the same identity is w - (w < 0) = w + (w >> 63), then one AND; the AND is
+// needed only by the >> half, since ((w + sign) << k) & M61 does not depend on the input's bits 61..63.
+// Counted in carryFused's own SASS, not estimated:  the PTX -v 10 dumps, reassembled with ptxas, with W=512 so
+// that a thread holds 16 words and every opcode delta comes out a multiple of 16.  Per word the i64 form drops
+// make_Z61's ISETP and optional_addM61's two SELs, and the shift's IADD3.X + IMAD.X carry pair, for two LOP3 and
+// a LEA.HI.SX32 sign-broadcast pair:  3 instructions per word.  FFT3161 at 512:7:512 applies both a Z31 and a
+// Z61 weight to every word and goes 4904 -> 4840 on sm_70, with registers unchanged and no spilling.  sm_75 saves
+// the same 64, sm_80/86/89 save 56, and sm_90 24 -- that last figure from the sm_70 PTX reassembled for sm_90, so
+// indicative only, as carryfused.cl has a HAS_PTX >= 900 gate a native build would take.  The i32 form (FFT61
+// only) saves 4 per word, as it also loses the i32->Z61 widening.
+//
+// The optimization does not pay on Blackwell, hence the HAS_PTX >= 1200 branches, which is the old code.  Non-nVidia
+// GPUs also use the old code as noisy Radeon Pro VII timings showed no gains.  Besides, Radeon Pro VII only uses
+// FP64 FFTs.
+Z61 OVERLOAD make_weightedZ61(i32 w, u32 k) {
+  if (HAS_PTX >= 1200) { return shl(make_Z61(w), k); }                           // Blackwell
+  if (!HAS_PTX) { return shl(make_Z61(w), k); }                                  // Not an nVidia GPU
+  u32 sign = (u32) (w >> 31);                                                    // 0 or 0xffffffff
+  return shlExact(make_u64(sign & 0x1fffffff, (u32) w + sign), k);               // == make_Z61(w), three 32-bit ops
+}
+Z61 OVERLOAD make_weightedZ61(i64 w, u32 k) {                                    // w must be in range -M61 .. M61-1
+  if (HAS_PTX >= 1200) { return shl(make_Z61(w), k); }                           // Blackwell
+  if (!HAS_PTX) { return shl(make_Z61(w), k); }                                  // Not an nVidia GPU
+  return shlExact(((Z61) w + (Z61) (w >> 63)) & M61, k);
+}
+GF61 OVERLOAD make_weightedZ61(int2 w, u32 k0, u32 k1) { return U2(make_weightedZ61(w.x, k0), make_weightedZ61(w.y, k1)); }
+GF61 OVERLOAD make_weightedZ61(long2 w, u32 k0, u32 k1) { return U2(make_weightedZ61(w.x, k0), make_weightedZ61(w.y, k1)); }
 
 // Maybe we can make shl faster
 Z61 OVERLOAD shl30(Z61 a) {
