@@ -921,80 +921,43 @@ GF31 OVERLOAD mul2(GF31 a) { return U2(mul2(a.x), mul2(a.y)); }
 // Return conjugate of a
 GF31 OVERLOAD conjugate(GF31 a) { return U2(a.x, neg(a.y)); }
 
-// Complex square.  input, output 31 bits. Uses (a + i*b)^2 == ((a+b)*(a-b) + i*2*a*b).
-#if 0
-GF31 OVERLOAD csq(GF31 a) {
-  u64 r = (a.x + a.y) * (u64) (a.x + neg(a.y));      // 64-bit value, max = FFFF FFFE 8000 0003 (actually cannot exceed 9000 0000 0000 0000)
-  u64 i = (a.x + a.x) * (u64) a.y;                   // 63-bit value, max = 7FFF FFFE 8000 0001
-  return U2(modM31(r), modM31(i, 63));
+// a^2 plus an addend:  csq itself passes 0, and the four rotations csq_add, csq_sub, csq_addi and csq_subi below pass the
+// components of c.  addReal and addImag are each in [0, M31].
+//
+// Both components are formed from centered factors, which halves the reduction work (ported from the R2 fork's TAIL_MIXED31).
+// Real:  x^2 - y^2 = (x+y)(x-y), and with both factors centered, |x+y-M31| + |x-y| <= M31 bounds the signed product by
+// M31^2/4.  Biasing by a multiple of M31 just above M31^2/4 makes it non-negative in 62 bits, which modM31 folds with one
+// reduction instead of the 63-bit form's two -- and the addend rides along inside the bias for free.
+// Imag:  doubling both centered factors gives (2x-M31)(2y-M31) = 4xy (mod M31), and halving twice over is a shift of the low
+// limb, exact because both factors are odd and so is the bias, leaving the low limb even.
+GF31 OVERLOAD csqAddends(GF31 a, u32 addReal, u32 addImag) {
+  i32 sum = as_int(a.x + a.y - M31);                                      // Centered, abs value at most M31
+  i32 difference = as_int(a.x - a.y);                                     // Centered, and abs(sum) + abs(difference) <= M31
+  i64 bias = make_i64(0x10000000, 0x5fffffffu + addReal);                 // 2^60 + 3 * 2^29 - 1 is a multiple of M31
+  u32 real = modM31((u64) (bias + (i64) sum * difference), 62);
+
+  i32 x = as_int(a.x + a.x - M31);                                        // Centered and odd
+  i32 y = as_int(a.y + a.y - M31);
+  u64 doubled = (u64) (make_i64(0x3fffffff, addImag + addImag + 1u) + (i64) x * y);
+  u32 imag = modM31((lo32(doubled) >> 1) + hi32(doubled));                // The low limb is even:  halving it is exact
+
+  return U2(real, imag);
 }
-#else
-GF31 OVERLOAD csq(GF31 a) {
-  u64 r = mad32(a.x, a.x, neg(a.y) * (u64) a.y);     // Max value is 2*M31^2 = 7FFF FFFE 0000 0002
-  u64 i = (a.x + a.x) * (u64) a.y;                   // Max value is 2*M31^2 = 7FFF FFFE 0000 0002
-  return U2(modM31(r, 63), modM31(i, 63));
-}
-#endif
+
+// Complex square.  input, output 31 bits.  The centered form above beats both a.x^2 - a.y^2 and an uncentered (a.x+a.y)(a.x-a.y).
+GF31 OVERLOAD csq(GF31 a) { return csqAddends(a, 0, 0); }
 
 // a^2 + c
-#if 0
-GF31 OVERLOAD csq_add(GF31 a, GF31 c) {
-  u64 r = mad32(a.x + a.y, a.x + neg(a.y), c.x);      // 64-bit value, mul max = FFFF FFFE 8000 0003 (actually cannot exceed 9000 0000 0000 0000)
-  u64 i = mad32(a.x + a.x, a.y, c.y);                 // 63-bit value, mul max = 7FFF FFFE 8000 0001
-  return U2(modM31(r), modM31(i, 63));
-}
-#else
-GF31 OVERLOAD csq_add(GF31 a, GF31 c) {
-  u64 r = mad32(a.x, a.x, mad32(neg(a.y), a.y, c.x));       // Max value is 2*M31^2+M31 = 7FFF FFFE 8000 0001
-  u64 i = mad32(a.x + a.x, a.y, c.y);                       // Max value is 2*M31^2+M31 = 7FFF FFFE 8000 0001
-  return U2(modM31(r, 63), modM31(i, 63));
-}
-#endif
+GF31 OVERLOAD csq_add(GF31 a, GF31 c) { return csqAddends(a, c.x, c.y); }
 
 // a^2 - c
-#if 0
-GF31 OVERLOAD csq_sub(GF31 a, GF31 c) {
-  u64 r = mad32(a.x + a.y, a.x + neg(a.y), neg(c.x));       // 64-bit value, mul max = FFFF FFFE 8000 0003 (actually cannot exceed 9000 0000 0000 0000)
-  u64 i = mad32(a.x + a.x, a.y, neg(c.y));                  // 63-bit value, mul max = 7FFF FFFE 8000 0001
-  return U2(modM31(r), modM31(i, 63));
-}
-#else
-GF31 OVERLOAD csq_sub(GF31 a, GF31 c) {
-  u64 r = mad32(a.x, a.x, mad32(neg(a.y), a.y, neg(c.x)));  // Max value is 2*M31^2+M31 = 7FFF FFFE 8000 0001
-  u64 i = mad32(a.x + a.x, a.y, neg(c.y));                  // Max value is 2*M31^2+M31 = 7FFF FFFE 8000 0001
-  return U2(modM31(r, 63), modM31(i, 63));
-}
-#endif
+GF31 OVERLOAD csq_sub(GF31 a, GF31 c) { return csqAddends(a, neg(c.x), neg(c.y)); }
 
 // a^2 + i*c
-#if 0
-GF31 OVERLOAD csq_addi(GF31 a, GF31 c) {
-  u64 r = mad32(a.x + a.y, a.x + neg(a.y), neg(c.y));       // 64-bit value, mul max = FFFF FFFE 8000 0003 (actually cannot exceed 9000 0000 0000 0000)
-  u64 i = mad32(a.x + a.x, a.y, c.x);                       // 63-bit value, mul max = 7FFF FFFE 8000 0001
-  return U2(modM31(r), modM31(i, 63));
-}
-#else
-GF31 OVERLOAD csq_addi(GF31 a, GF31 c) {
-  u64 r = mad32(a.x, a.x, mad32(neg(a.y), a.y, neg(c.y)));  // Max value is 2*M31^2+M31 = 7FFF FFFE 8000 0001
-  u64 i = mad32(a.x + a.x, a.y, c.x);                       // Max value is 2*M31^2+M31 = 7FFF FFFE 8000 0001
-  return U2(modM31(r, 63), modM31(i, 63));
-}
-#endif
+GF31 OVERLOAD csq_addi(GF31 a, GF31 c) { return csqAddends(a, neg(c.y), c.x); }
 
 // a^2 - i*c
-#if 0
-GF31 OVERLOAD csq_subi(GF31 a, GF31 c) {
-  u64 r = mad32(a.x + a.y, a.x + neg(a.y), c.y);            // 64-bit value, mul max = FFFF FFFE 8000 0003 (actually cannot exceed 9000 0000 0000 0000)
-  u64 i = mad32(a.x + a.x, a.y, neg(c.x));                  // 63-bit value, max = 7FFF FFFE 8000 0001
-  return U2(modM31(r), modM31(i, 63));
-}
-#else
-GF31 OVERLOAD csq_subi(GF31 a, GF31 c) {
-  u64 r = mad32(a.x, a.x, mad32(neg(a.y), a.y, c.y));       // Max value is 2*M31^2+M31 = 7FFF FFFE 8000 0001
-  u64 i = mad32(a.x + a.x, a.y, neg(c.x));                  // Max value is 2*M31^2+M31 = 7FFF FFFE 8000 0001
-  return U2(modM31(r, 63), modM31(i, 63));
-}
-#endif
+GF31 OVERLOAD csq_subi(GF31 a, GF31 c) { return csqAddends(a, c.y, neg(c.x)); }
 
 // Complex mul
 #if 0                                           // One less negation, requires signed shifts.  Seems microscopically faster on TitanV.
@@ -1040,10 +1003,17 @@ GF31 OVERLOAD cmulScaled(GF31 a, GF31 b2) {
 GF31 OVERLOAD cmul_const(GF31 a, GF31 b) { return cmulScaled(a, U2(b.x + b.x, b.y + b.y)); }
 
 // Square a root of unity complex number
-GF31 OVERLOAD csqTrig(GF31 a) { u32 two_ay = a.y + a.y; return U2(modM31(mad32(two_ay, neg(a.y), (u32)1)), modM31(a.x * (u64)two_ay)); }
+GF31 OVERLOAD csqTrig(GF31 a) { return csq(a); }   // The centered square costs less than exploiting the norm (real = 1 - 2 y^2)
 
 // Cube w, a root of unity complex number, given w^2 and w
-GF31 OVERLOAD ccubeTrig(GF31 sq, GF31 w) { u32 tmp = sq.y + sq.y; return U2(modM31(mad32(tmp, neg(w.y), w.x)), modM31(mad32(tmp, w.x, neg(w.y)))); }
+GF31 OVERLOAD ccubeTrig(GF31 sq, GF31 w) {                  // Centered as in csqAddends:  2 sq.y times 2 w gives 4 times the
+  i32 s = as_int(sq.y + sq.y - M31);                         // result, and the added w component rides in the bias's low limb
+  i64 bias_r = make_i64(0x3fffffff, w.x + w.x + 1u);         // (every factor is odd, so halving the low limb is exact)
+  i64 bias_i = make_i64(0x3fffffff, neg(w.y) + neg(w.y) + 1u);
+  u64 dr = (u64) (bias_r + (i64) s * as_int(neg(w.y) + neg(w.y) - M31));
+  u64 di = (u64) (bias_i + (i64) s * as_int(w.x + w.x - M31));
+  return U2(modM31((lo32(dr) >> 1) + hi32(dr)), modM31((lo32(di) >> 1) + hi32(di)));
+}
 
 // res1 = a * b and res2 = a * conjugate(b) from the same four products.  For b a root of unity, conjugate(b) is 1/b, so a = w^k gives w^(k+1)
 // and w^(k-1).  M31^2 (a multiple of M31) keeps the differences positive; each product is at most M31^2, so every sum is below 2^63.
