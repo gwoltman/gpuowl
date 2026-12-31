@@ -221,6 +221,23 @@ fault_tests() {
       fail "stage 2 fault $kind (see $d)"
     fi
   done
+  # memslow:  the copies into table buffers 10 and above are slow, and stay slow when copied again (paging):  the table is cut to 10
+  # buffers.  memblip:  the first copies into buffers 10..12 are slow, copying into them again is fast (a pause):  the table is kept.
+  for kind in memslow memblip; do
+    d=$WORK/fault-$kind
+    setup "$d" "$p" "$B1" "$B2"
+    PRPLL_STAGE2_FAULT=$kind,10 run "$d" "$FAULT_PRPLL"
+    if [[ $kind = memslow ]]; then
+      grep -q "EE stage 2: the copies into table buffers 10..12 are slow" "$d/out" && ! grep -q "a pause, not paging" "$d/out"
+    else
+      grep -q "the copies into table buffers 10..12 were slow .* a pause, not paging" "$d/out" && ! grep -q "EE stage 2" "$d/out"
+    fi && stage2Oracle "$d" "$p" "$B1" "$B2" && result "$d" "$p" "$B1" "$B2" "$(cat "$d/gcd2")"
+    if [[ $? = 0 ]]; then
+      pass "stage 2 fault $kind: $(grep -o 'Stage 2: the copies.*\|EE stage 2: the copies.*' "$d/out" | head -1 | cut -c1-110), acc = GMP"
+    else
+      fail "stage 2 fault $kind (see $d)"
+    fi
+  done
 }
 
 # FFT choice:  stage 2 runs on stage 1's FFT, with its settings.  A stage 2 that can't run on it (its kernels can't be built, M31 or
