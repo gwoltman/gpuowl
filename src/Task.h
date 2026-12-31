@@ -35,6 +35,8 @@ public:
   bool pfactor{};
   bool pm1Fields{};
 
+  std::shared_ptr<void> claim{};  // Keeps the exponent from other processes and workers in this folder (dirlock::tryExponent)
+
   void execute(GpuCommon shared, u32 instance);
   void executeWith(GpuCommon shared, u32 instance, FFTConfig fft, const vector<KeyVal>& fftUses, u64 backAfterK = 0,
                    u32 nErrorsBefore = 0);   // execute's work on one FFT

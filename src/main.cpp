@@ -5,6 +5,8 @@
 #include "Queue.h"
 #include "Signal.h"
 #include "Task.h"
+#include "Memlock.h"
+#include "gpuid.h"
 #include "Worktodo.h"
 #include "version.h"
 #include "AllocTrac.h"
@@ -39,6 +41,17 @@
 static std::atomic<bool> workerFailed{false};
 
 static bool isCleanExit(const char* reason);
+
+// Tells apart the GPUs of machines that share a folder
+static string hostName() {
+#ifdef _WIN32
+  const char* const name = getenv("COMPUTERNAME");
+  return name ? name : "";
+#else
+  char name[256]{};
+  return gethostname(name, sizeof(name) - 1) == 0 ? name : "";
+#endif
+}
 
 static void gpuWorker(GpuCommon shared, i32 instance) {
   // LogContext context{(instance ? shared.args->tailDir() : ""s) + to_string(instance) + ' '};
@@ -202,13 +215,20 @@ int main(int argc, char **argv) {
 
     // -setup, or a first run (no arguments but a GPU selection, no config.txt and no tune.txt):  ask what to tune for, then rename the files the tune
     // replaces, before config.txt is read for this run.  (After the -v 10 re-exec above, so that only one process asks.)
+    // Not while another PRPLL works in this folder:  it uses the files a setup replaces, and on the same GPU the timings would be wrong.
+    // Then -setup stops, and a run without config.txt and tune.txt is not a first run and goes on without the questions.
     optional<string> setupTune;
     vector<string> setupDone;
     {
       Args args{true};
       args.readConfig("config.txt");      // its GPU selection
       args.parse(mainLine);
-      if (setup::wanted(args.doSetup, mainLine)) {
+      bool const wanted = setup::wanted(args.doSetup, mainLine);
+      bool const idle = wanted && dirlock::tryAllDevices();
+      if (args.doSetup && !idle) {
+        throw "another PRPLL is running in '" + fs::current_path().string() + "'.  Stop it before -setup";
+      }
+      if (idle) {
         auto const choice = setup::ask(args.doSetup, mainLine, args.device);
         if (!choice) {
           printf("Nothing was changed.\n");
@@ -233,11 +253,29 @@ int main(int argc, char **argv) {
     if (!poolDir.empty()) { args.readConfig(poolDir / "config.txt"); }
     args.readConfig("config.txt");
     args.parse(mainLine);
+
     args.setDefaults();
     if (setupTune) {
       args.doTune = true;
       args.tune = *setupTune;
       log("Setup:  -tune %s\n", setupTune->c_str());
+    }
+
+    // One process per GPU works on this folder's worktodo-<N>.txt.  Processes on different GPUs share them, each on its own exponents
+    // (Worktodo.cpp).  Tuning and -prp, -ll, -verify don't read them.  (A setup has locked all the GPUs, and tunes.)
+    if (!args.doTune && !args.doZtune && !args.carryTune && !args.singleRun) {
+      string const bdf = getBdfFromPos(args.device);
+      if (!dirlock::tryDevice(hostName() + ' ' + (bdf.empty() ? to_string(args.device) : bdf))) {
+        cl_device_id const dev = getDevice(args.device);
+#ifdef METAL_BACKEND
+        string const address;     // The Metal backend makes the BDF up from the macOS registry id
+#else
+        string const address = bdf.empty() ? "" : ", PCI address " + bdf;
+#endif
+        throw "another PRPLL is already running in '" + fs::current_path().string() + "' on this GPU (device " + to_string(args.device)
+            + ", " + (isAmdGpu(dev) ? getBoardName(dev) : getDeviceName(dev)) + address
+            + ").  Stop it first, select another GPU (-device), or use -workers to run several tests on one GPU";
+      }
     }
 
     if (args.maxAlloc) { AllocTrac::setMaxAlloc(args.maxAlloc); }

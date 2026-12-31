@@ -6,6 +6,7 @@ good*
 build-*
 src/version.inc
 *.log
+.dirlock
 t?
 results.txt
 kernel-cache

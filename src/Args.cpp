@@ -374,7 +374,9 @@ for one run are command line only:  -h, -info, -version, -dir, -prp, -ll,
 -h                 : print general help, list of FFTs, list of devices
 -info <fft>        : print detailed information about the given FFT; e.g. -info 1K:13:256
 -dir <folder>      : specify local work directory (containing worktodo-<N>.txt, results-<N>.txt, config.txt,
-                     gpuowl-<N>.log, progress-<N>.txt with -progress)
+                     gpuowl-<N>.log, progress-<N>.txt with -progress).  One PRPLL per GPU can work in a folder: they
+                     share its worktodo-<N>.txt, each on its own exponents, and also its logs, results, config.txt and
+                     tune.txt.  For separate files give each its own folder, with -pool to share the assignments.
 -pool <dir>        : specify a directory with the shared (pooled) worktodo.txt and config.txt
                      Multiple PRPLL instances, each in its own directory, can share a pool of assignments.
                      Results are still written locally, to results-<N>.txt in each instance's own directory.

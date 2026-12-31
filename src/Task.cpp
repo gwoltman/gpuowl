@@ -1,6 +1,7 @@
 // Copyright (C) Mihai Preda.
 
 #include "Task.h"
+#include "Memlock.h"
 
 #include "Gpu.h"
 #include "Args.h"
@@ -559,6 +560,10 @@ void Task::execute(GpuCommon shared, u32 instance) {
       exponent = new_exponent;
     }
   }
+
+  // A worktodo task has it already (Worktodo.cpp);  this is for -prp, -ll and -verify
+  if (!claim) { claim = dirlock::tryExponent(exponent); }
+  if (!claim) { throw "another PRPLL is working on " + to_string(exponent) + " in this folder"; }
 
   LogContext const pushContext(std::to_string(exponent));
 
