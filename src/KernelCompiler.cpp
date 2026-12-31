@@ -1,10 +1,10 @@
 #include "KernelCompiler.h"
+#include "KernelOptions.h"
 #include "Context.h"
 #include "Sha3Hash.h"
 #include "log.h"
 #include "timeutil.h"
 #include "Args.h"
-#include "FFTConfig.h"
 
 #include <cassert>
 #include <cctype>
@@ -549,65 +549,9 @@ static std::map<u64, string> memCache;
 static size_t memCacheBytes = 0;
 static constexpr size_t MEM_CACHE_LIMIT = size_t(1) << 30;
 
-// Which kernels use an option, by group.  Only the options and kernels listed here share binaries:  every kernel depends on an option that
-// is not in the table, and a kernel in no group (transposeIn, isEqual ...) on all the options.  So a new option costs compiles until it is
-// added, but an option listed with too few groups lets -tune time the wrong kernel:  when the .cl code starts to use one in another
-// kernel, add that group.
-enum KernelGroup : u32 { CARRY_FUSED = 1, WIDTH_FFT = 2, MIDDLE_FFT = 4, HEIGHT_FFT = 8, CARRIES = 16 };
-
-static u32 kernelGroup(string_view kernelName) {
-  auto const startsWith = [&](std::initializer_list<const char*> names) { return std::ranges::any_of(names, [&](const char* n) { return kernelName.starts_with(n); }); };
-  if (kernelName == "carryFused") { return CARRY_FUSED; }
-  if (kernelName == "carry" || kernelName == "carryB" || kernelName == "carryNorm") { return CARRIES; }
-  if (kernelName == "fftP" || startsWith({"fftW"})) { return WIDTH_FFT; }
-  if (startsWith({"fftMiddleIn", "fftMiddleOut"})) { return MIDDLE_FFT; }
-  if (startsWith({"fftHin", "tailSquare", "tailMul"})) { return HEIGHT_FFT; }
-  return 0;
-}
-
-static u32 groupsUsing(string_view option) {
-  constexpr u32 W = CARRY_FUSED | WIDTH_FFT, M = MIDDLE_FFT, H = HEIGHT_FFT, C = CARRY_FUSED | CARRIES, ALL = ~0u;
-  static const std::map<string_view, u32> table = {
-    {"MULTI_Q", 0},                 // only the host reads it
-    {"MAXBPW", 0},                  // carryFused does, but the variants of a shape differ by too little to change its code (see carryStepSignedSloppy)
-    {"WMUL", CARRY_FUSED},
-    {"NTT_WEIGHT_TABLE", W | C},
-    {"CARRY64", C}, {"MUL3_CARRY64", C}, {"CARRY96", C}, {"MUL3_CARRY96", C}, {"CARRY_SUB_X", C},
-    {"INPLACE", W | M | H}, {"TILE64", W | M | H}, {"TILE32", W | M | H},
-    {"ZEROHACK_W", W}, {"UNROLL_W", W}, {"LDSPAD_W", W}, {"LDSSWIZ_W", W}, {"HOIST_W", W},
-    {"ZEROHACK_H", H}, {"UNROLL_H", H}, {"LDSPAD_H", H}, {"LDSSWIZ_H", H}, {"HOIST_H", H},
-    {"TAIL_KERNELS", H}, {"TAIL_TRIGS", H}, {"TAIL_TRIGS31", H}, {"TAIL_TRIGS32", H}, {"TAIL_TRIGS61", H},
-    {"TABMUL_CHAIN", 0}, {"TABMUL_CHAIN31", 0}, {"TABMUL_CHAIN61", 0},     // no longer do anything
-    {"MIDDLE_IN_LDS_TRANSPOSE", M}, {"MIDDLE_OUT_LDS_TRANSPOSE", M}, {"MIDDLE_CHAIN31", 0}, {"MIDDLE_CHAIN61", 0},
-  };
-  auto const it = table.find(option);
-  return it == table.end() ? ALL : it->second;
-}
-
 // The key a kernel's binary has in memCache:  the kernel and the options it uses.  (The sources and the device are the same all through a tune.)
 u64 KernelCompiler::sharedKey(const string& fileName, const string& kernelName, const string& args) const {
-  string const all = baseArgs + ' ' + args + ' ';
-  u32 const group = kernelGroup(kernelName);
-  if (!group) { return SHA3::hash(fileName, kernelName, all)[0]; }
-  // The types of the kernel's data (Gpu::kernelDefines):  each size has a tile of its own
-  auto const has = [&](const char* type) { return all.find("-D"s + type + "=1 ") != string::npos; };
-  bool const data64 = has("FFT_FP64") || has("NTT_GF61"), data32 = has("FFT_FP32") || has("NTT_GF31");
-  string used;
-  istringstream in(all);
-  for (string word; in >> word;) {
-    if (word.starts_with("-D")) {
-      string const option = word.substr(2, word.find('=') - 2);
-      if (!(groupsUsing(option) & group) || (option == "TILE64" && !data64) || (option == "TILE32" && !data32)) { continue; }
-      if (option == "FFT_VARIANT") {
-        // Each digit is for one of the three FFTs.  A middle variant that makes the FFT Good-Thomas comes with the PFA options.
-        u32 const v = u32(atoi(word.c_str() + word.find('=') + 1));
-        word = "-DFFT_VARIANT=" + (group & (CARRY_FUSED | WIDTH_FFT) ? 'W' + to_string(variant_W(v)) : group & MIDDLE_FFT ? 'M' + to_string(variant_M(v)) :
-                                   group & HEIGHT_FFT ? 'H' + to_string(variant_H(v)) : "");
-      }
-    }
-    used += word + ' ';
-  }
-  return SHA3::hash(fileName, kernelName, used)[0];
+  return SHA3::hash(fileName, kernelName, kernelOptions::used(kernelName, baseArgs + ' ' + args))[0];
 }
 
 KernelHolder KernelCompiler::loadAux(const string& fileName, const string& kernelName, const string& args) const {
