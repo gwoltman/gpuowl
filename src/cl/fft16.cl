@@ -62,6 +62,17 @@ void OVERLOAD fft16(GF31 *u) {
   for (u32 k = 0; k < 16; ++k) { u[k] = t[k]; }
 }
 
+// As fft16, but outputs 1 to 15 are quick signed (see addqs in math.cl) for a cmulqs.  Output 0 is normalized.
+void OVERLOAD fft16qs(GF31 *u) {
+  for (u32 i = 0; i < 8; ++i) X2(u[i], u[i + 8]);
+  fft8_16aqs(u);
+  fft8_16bqs(u + 8);
+  // Interleave: output 2k is fft8_16a's k, output 2k+1 is fft8_16b's k
+  GF31 t[16];
+  for (u32 k = 0; k < 8; ++k) { t[2 * k] = u[k]; t[2 * k + 1] = u[k + 8]; }
+  for (u32 k = 0; k < 16; ++k) { u[k] = t[k]; }
+}
+
 #endif
 
 

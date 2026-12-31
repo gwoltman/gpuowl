@@ -917,49 +917,32 @@ void OVERLOAD fft_MIDDLE(GF31 *u) {
 #endif
 }
 
-// GF31 twiddles in the middle trig table are stored times 2 unless MIDDLE_CHAIN31 is set, see cmulScaled and genMiddleTrigGF31
-#define WADDS(i, w2) u[i] = cmulScaled(u[i], w2)
+// The step before a middleMul or middleMul2:  outputs 1 to MIDDLE-1 are left quick signed (see addqs in math.cl), output 0 is normalized.
+void OVERLOAD fft_MIDDLEqs(GF31 *u) {
+#if MIDDLE == 1 || PFA
+  fft_MIDDLE(u);
+#elif MIDDLE == 2
+  X2bqs(u[0], u[1]);
+#elif MIDDLE == 4
+  fft4qs(u);
+#elif MIDDLE == 8
+  fft8qs(u);
+#elif MIDDLE == 16
+  fft16qs(u);
+#endif
+}
+
+// Twiddles in the middle trig table are stored doubled and balanced, see cmulqs and genMiddleTrigGF31
+#define WADDQS(i, w2) u[i] = cmulqs(u[i], w2)
 
 void OVERLOAD middleMul(GF31 *u, u32 s, TrigGF31 trig) {
   assert(s < SMALL_HEIGHT);
   if (MIDDLE == 1) return;
 
-#if !MIDDLE_CHAIN31           // Read all trig values from memory
-
   for (u32 k = 1; k < MIDDLE; ++k) {
-    WADDS(k, TFLOAD(&trig[s]));
+    WADDQS(k, TFLOAD(&trig[s]));
     s += SMALL_HEIGHT;
   }
-
-#else
-
-  // The powers of w (MIDDLE is 2, 4, 8 or 16): w^2 (and w^4, w^6 for MIDDLE 8) squared, w^3 cubed, w^5, w^7 as the pair w^6 * w, w^6 / w
-  GF31 w = TFLOAD(&trig[s]);         // s / BIG_HEIGHT
-  WADD(1, w);
-  if (MIDDLE == 2) return;
-  GF31 w2 = csqTrig(w), w3 = ccubeTrig(w2, w);
-  WADD(2, w2);
-  WADD(3, w3);
-  if (MIDDLE == 4) return;
-  if (MIDDLE == 8) {
-    GF31 w4 = csqTrig(w2), w6 = csqTrig(w3), w5, w7;
-    cmul_a_by_b_and_conjb(&w7, &w5, w6, w);
-    WADD(4, w4);
-    WADD(5, w5);
-    WADD(6, w6);
-    WADD(7, w7);
-    return;
-  }
-  // MIDDLE == 16: a serial chain.  With u[16] live, computing the powers by squaring and pairing holds several at once and costs dozens of
-  // registers (fftMiddleIn 100 -> 136 on sm_120).
-  GF31 base = w3;
-  for (u32 k = 4; k < MIDDLE; ++k) {
-    base = cmul(base, w);
-    WADD(k, base);
-  }
-
-#endif
-
 }
 
 #if PFA
@@ -999,18 +982,20 @@ void OVERLOAD pfaRotate(GF31 *a, u32 t, bool right) {
 //   at PFA_BH:                       the middleMul twiddles of a row, w^(WIDTH*y*k) at (k - 1) * SMALL_HEIGHT + y for k < PFA_M2
 //   at SMALL_HEIGHT * (2*PFA_M2 - 1): trig2[k] / PFA for k < PFA_BH (GF31, GF61:  fftMiddleOut's normalization, see pfaTwiddleInv)
 //   at SMALL_HEIGHT * (MIDDLE - 1):  trig1[k] = w^(PFA_BH*k) for k < WIDTH
+// The GF31 middleMul twiddles and trig1 are stored doubled and balanced for cmulqs, trig2 and trig2 / PFA are not.  The product of two entries is
+// normalized, so pfaMiddleIn / pfaMiddleOut convert it with twiddleqs.
 // The twiddle w^(x*b) between the width step and the middle step of a row:
 GF31 OVERLOAD pfaTwiddle(u32 x, u32 b, TrigGF31 trig) {
   TrigGF31 trig1 = trig + SMALL_HEIGHT * (MIDDLE - 1);
   u32 desired_root = x * b;
-  return cmul(TFLOAD(&trig[desired_root % PFA_BH]), TFLOAD(&trig1[desired_root / PFA_BH]));
+  return cmulqs(TFLOAD(&trig[desired_root % PFA_BH]), TFLOAD(&trig1[desired_root / PFA_BH]));
 }
 // pfaTwiddle times 1/PFA (fftMiddleOut's normalization) from the copy of trig2 times 1/PFA at SMALL_HEIGHT * (2 * PFA_M2 - 1)
 GF31 OVERLOAD pfaTwiddleInv(u32 x, u32 b, TrigGF31 trig) {
   TrigGF31 trig1 = trig + SMALL_HEIGHT * (MIDDLE - 1);
   TrigGF31 trig2inv = trig + SMALL_HEIGHT * (2 * PFA_M2 - 1);
   u32 desired_root = x * b;
-  return cmul(TFLOAD(&trig2inv[desired_root % PFA_BH]), TFLOAD(&trig1[desired_root / PFA_BH]));
+  return cmulqs(TFLOAD(&trig2inv[desired_root % PFA_BH]), TFLOAD(&trig1[desired_root / PFA_BH]));
 }
 
 // The middle step of a row: radix-PFA_M2 on u[0..PFA_M2-1], then the twiddles w^(WIDTH*y*k), as fft_MIDDLE + middleMul of a
@@ -1018,13 +1003,13 @@ GF31 OVERLOAD pfaTwiddleInv(u32 x, u32 b, TrigGF31 trig) {
 void OVERLOAD pfaRowMiddle(GF31 *u, u32 y, TrigGF31 trig, bool inverse) {
 #if PFA_M2 > 1
   TrigGF31 mm = trig + PFA_BH;
-  if (inverse) { for (u32 k = 1; k < PFA_M2; ++k) { u[k] = cmul(u[k], TFLOAD(&mm[(k - 1) * SMALL_HEIGHT + y])); } }
+  if (inverse) { for (u32 k = 1; k < PFA_M2; ++k) { u[k] = cmulqs(u[k], TFLOAD(&mm[(k - 1) * SMALL_HEIGHT + y])); } }
 #if PFA_M2 == 2
-  X2(u[0], u[1]);
+  if (inverse) { X2(u[0], u[1]); } else { X2bqs(u[0], u[1]); }     // Forward: u[0] is normalized, the others go to cmulqs quick signed
 #else
-  fft4(u);
+  if (inverse) { fft4(u); } else { fft4qs(u); }
 #endif
-  if (!inverse) { for (u32 k = 1; k < PFA_M2; ++k) { u[k] = cmul(u[k], TFLOAD(&mm[(k - 1) * SMALL_HEIGHT + y])); } }
+  if (!inverse) { for (u32 k = 1; k < PFA_M2; ++k) { u[k] = cmulqs(u[k], TFLOAD(&mm[(k - 1) * SMALL_HEIGHT + y])); } }
 #endif
 }
 
@@ -1032,8 +1017,8 @@ void OVERLOAD pfaRowMiddle(GF31 *u, u32 y, TrigGF31 trig, bool inverse) {
 // (binary middle index m % PFA_M2), see pfaInIndex.  On output u[km + PFA_M2*k3] is row frequency k3, middle frequency km.
 void OVERLOAD pfaMiddleIn(GF31 *u, u32 x, u32 y, TrigGF31 trig) {
   for (u32 m2 = 0; m2 < PFA_M2; ++m2) {
-    GF31 w = pfaTwiddle(x, y + SMALL_HEIGHT * m2, trig);                 // The same for all rows
-    for (u32 j = 0; j < PFA; ++j) { u[m2 + PFA_M2 * j] = cmul(u[m2 + PFA_M2 * j], w); }
+    GF31 w = twiddleqs(pfaTwiddle(x, y + SMALL_HEIGHT * m2, trig));      // The same for all rows
+    for (u32 j = 0; j < PFA; ++j) { u[m2 + PFA_M2 * j] = cmulqs(u[m2 + PFA_M2 * j], w); }
   }
   for (u32 m2 = 0; m2 < PFA_M2; ++m2) {
     // Put the rows in order: a fixed permutation (readMiddleInLine did the rotation by t = (m2*SMALL_HEIGHT + y) % PFA, see pfaInIndex)
@@ -1060,8 +1045,8 @@ void OVERLOAD pfaMiddleOut(GF31 *u, u32 x, u32 y, TrigGF31 trig, bool rotate) {
     for (u32 j = 0; j < PFA; ++j) { u[m2 + PFA_M2 * j] = a[j * (PFA_BH % PFA) % PFA]; }
   }
   for (u32 m2 = 0; m2 < PFA_M2; ++m2) {
-    GF31 w = pfaTwiddleInv(x, y + SMALL_HEIGHT * m2, trig);
-    for (u32 j = 0; j < PFA; ++j) { u[m2 + PFA_M2 * j] = cmul(u[m2 + PFA_M2 * j], w); }
+    GF31 w = twiddleqs(pfaTwiddleInv(x, y + SMALL_HEIGHT * m2, trig));
+    for (u32 j = 0; j < PFA; ++j) { u[m2 + PFA_M2 * j] = cmulqs(u[m2 + PFA_M2 * j], w); }
   }
 }
 
@@ -1077,15 +1062,15 @@ void OVERLOAD middleMul2(GF31 *u, u32 x, u32 y, TrigGF31 trig) {
   // The first trig table can be shared with MiddleMul trig table if WIDTH = HEIGHT.
   if (WIDTH == SMALL_HEIGHT) trig1 = trig;
 
-  GF31 w = TFLOAD(&trig1[x]);         // x / (MIDDLE * WIDTH), times 2 unless MIDDLE_CHAIN31.  trig2 is not scaled
+  GF31 w = TFLOAD(&trig1[x]);         // x / (MIDDLE * WIDTH), doubled and balanced.  trig2 is not
   u32 desired_root = x * y;
-  GF31 base = MIDDLE_CHAIN31 ? cmul(TFLOAD(&trig2[desired_root % SMALL_HEIGHT]), TFLOAD(&trig1[desired_root / SMALL_HEIGHT])) :
-                               cmulScaled(TFLOAD(&trig2[desired_root % SMALL_HEIGHT]), TFLOAD(&trig1[desired_root / SMALL_HEIGHT]));
+  GF31 t2 = TFLOAD(&trig2[desired_root % SMALL_HEIGHT]), t1 = TFLOAD(&trig1[desired_root / SMALL_HEIGHT]);
 
-  WADD(0, base);
+  GF31 base = cmulqs(t2, t1);
+  WADDQS(0, twiddleqs(base));
   for (u32 k = 1; k < MIDDLE; ++k) {
-    base = MIDDLE_CHAIN31 ? cmul(base, w) : cmulScaled(base, w);
-    WADD(k, base);
+    base = cmulqs(base, w);
+    WADDQS(k, twiddleqs(base));
   }
 }
 
@@ -1168,44 +1153,12 @@ void OVERLOAD middleMul(GF61 *u, u32 s, TrigGF61 trig) {
   assert(s < SMALL_HEIGHT);
   if (MIDDLE == 1) return;
 
-#if !MIDDLE_CHAIN61           // Read all trig values from memory
-
   // Left to itself ROCm keeps this loop and the one in middleMul2 rolled at MIDDLE=16, which puts u[] in scratch
   #pragma unroll
   for (u32 k = 1; k < MIDDLE; ++k) {
     u[k] = cmulTwid(u[k], trig, s, MIDDLE_PRE61, CMUL61_MID);
     s += SMALL_HEIGHT;
   }
-
-#else
-
-  // The powers of w (MIDDLE is 2, 4, 8 or 16): w^2 (and w^4, w^6 for MIDDLE 8) squared, w^3 cubed, w^5, w^7 as the pair w^6 * w, w^6 / w
-  GF61 w = TFLOAD(&trig[s]);         // s / BIG_HEIGHT
-  WADD(1, w);
-  if (MIDDLE == 2) return;
-  GF61 w2 = csqTrig(w), w3 = ccubeTrig(w2, w);
-  WADD(2, w2);
-  WADD(3, w3);
-  if (MIDDLE == 4) return;
-  if (MIDDLE == 8) {
-    GF61 w4 = csqTrig(w2), w6 = csqTrig(w3), w5, w7;
-    cmul_a_by_b_and_conjb(&w7, &w5, w6, w);
-    WADD(4, w4);
-    WADD(5, w5);
-    WADD(6, w6);
-    WADD(7, w7);
-    return;
-  }
-  // MIDDLE == 16: a serial chain.  With u[16] live, computing the powers by squaring and pairing holds several at once and costs dozens of
-  // registers (fftMiddleIn 100 -> 136 on sm_120).
-  GF61 base = w3;
-  for (u32 k = 4; k < MIDDLE; ++k) {
-    base = cmul(base, w);
-    WADD(k, base);
-  }
-
-#endif
-
 }
 
 #if PFA
@@ -1346,7 +1299,7 @@ void OVERLOAD middleMul2(GF61 *u, u32 x, u32 y, TrigGF61 trig) {
   TrigGF61 trig1 = trig + SMALL_HEIGHT * (MIDDLE - 1);
   TrigGF61 trig2 = trig1 + WIDTH;
   // The first trig table can be shared with MiddleMul trig table if WIDTH = HEIGHT and both are stored alike (see genMiddleTrigGF61).
-  if (WIDTH == SMALL_HEIGHT && !MIDDLE_CHAIN61 && CMUL61_MID == CMUL61_MID2) trig1 = trig;
+  if (WIDTH == SMALL_HEIGHT && CMUL61_MID == CMUL61_MID2) trig1 = trig;
 
   GF61 w = TFLOAD(&trig1[x]);                      // x / (MIDDLE * WIDTH)
   GF61 wpre = CMUL61_MID2 ? TFLOAD(&trig1[MIDDLE_PRE61 + x]) : U2((Z61) 0, (Z61) 0);

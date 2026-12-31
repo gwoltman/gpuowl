@@ -8,7 +8,7 @@
 // needs by about MS and multiplies the threads by MS.
 //
 // MSPLIT=1 splits the FFT's 64-bit type, FP64 (MIDDLE 9 or 16) or GF61 (16:  its odd middles are always PFA).  Splitting the 32-bit
-// types never paid (RTX 5080, TITAN V), so they don't.  The host (clDefines) turns it off for PFA, L2_STRIPING and MIDDLE_CHAIN61,
+// types never paid (RTX 5080, TITAN V), so they don't.  The host (clDefines) turns it off for PFA and L2_STRIPING,
 // and in place it lowers TILE64 to 8.  middleMul2's twiddles are as middleMul2's:  a base per thread and a chain of the step w^MS, read
 // from a table of the split's own (see msplitTrig).  MSPLIT_TRIG=1 (FP64 only, default 0) instead has one slowTrig per element.
 // MSPLIT_FFT=1 (the default):  the radix-MS steps and the twiddles between them per thread group
@@ -35,9 +35,6 @@
 #endif
 #if MSPLIT_GF61 && MIDDLE != 16
 #error MSPLIT of GF61 needs MIDDLE 16
-#endif
-#if MSPLIT_GF61 && MIDDLE_CHAIN61
-#error MSPLIT needs the GF61 middleMul table (MIDDLE_CHAIN61 off)
 #endif
 #if !defined(MSPLIT_TRIG)
 #define MSPLIT_TRIG 0

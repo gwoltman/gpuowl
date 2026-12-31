@@ -610,9 +610,7 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
 			      "L2_STRIPING",
                               "MSPLIT",                 // Experimental, 1:  the 64-bit type's fftMiddleIn/Out split over MS threads per point (MIDDLE = MS^2, see msplit.cl)
                               "MSPLIT_TRIG","MSPLIT_FFT", // Experimental, MSPLIT:  one slowTrig per element (FP64) / the per-thread-group radix-MS routines (default 1), see msplit.cl
-			      "MIDDLE_CHAIN31",
-                              "MIDDLE_CHAIN61",
-                              "TABMUL_CHAIN61",         // 1: tabMul's GF61 twiddles chained (see base.cl)
+                              "MIDDLE_CHAIN31","MIDDLE_CHAIN61","TABMUL_CHAIN61",  // No longer do anything, see below
                               "CMUL61",                 // How the GF61 twiddle tables are stored (see base.cl), to be tuned
                               "TWIDDLE_FANCY",          // Experimental, 0: variants 3 and 4 read w as (cosine, sine), not (cosine - 1, sine) (see fftbase.cl)
                               "CS_FENCE",               // Device-scope fences in carryFused's hand-offs (see carryfused.cl).  Required for Intel Arc GPUs.
@@ -678,8 +676,8 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
     if (k == "TABMUL_CHAIN32" && v != "1") {
       log("Note: -use TABMUL_CHAIN32=%s no longer does anything.  FP32's variant 1 always chains, variants 4 and 5 are the more accurate ones\n", v.c_str());
     }
-    if (k == "TABMUL_CHAIN61" && v != "0" && v != "1") {
-      log("Warning: -use TABMUL_CHAIN61=%s:  only 0 and 1 now.  The Karatsuba terms (2) and the scaled tables are CMUL61WHERE and CMUL61\n", v.c_str());
+    if ((k == "TABMUL_CHAIN31" || k == "TABMUL_CHAIN61" || k == "MIDDLE_CHAIN31" || k == "MIDDLE_CHAIN61") && v != "0") {
+      log("Note: -use %s=%s no longer does anything.  The twiddles are always read from the tables\n", k.c_str(), v.c_str());
     }
 #if defined(METAL_BACKEND)
     if (isCudaOnly) { log("Note: -use %s has no effect in this Metal build (CUDA only)\n", k.c_str()); }
@@ -871,8 +869,7 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
   }
 
   // MSPLIT=1:  the 64-bit type's (FP64's or GF61's) MIDDLE = MS * MS runs split over MS threads per point (see msplit.cl):  FP64 at 9 or
-  // 16, GF61 at 16 (its odd middles are always PFA).  Not with PFA or L2_STRIPING, nor GF61's chained middle table (MIDDLE_CHAIN61:
-  // the split reads each thread's twiddles from the table).  In place a split workgroup is MS tiles, so TILE64 is lowered to 8.
+  // 16, GF61 at 16 (its odd middles are always PFA).  Not with PFA or L2_STRIPING.  In place a split workgroup is MS tiles, so TILE64 is lowered to 8.
   msplit = configValue("MSPLIT", 0);
   if (msplit > 1) {
     log("Invalid MSPLIT=%u, must be 0 or 1\n", msplit);
@@ -881,7 +878,7 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
   if (msplit) {
     u32 const m = fft.shape.middle;
     bool const ok = !fft.isPfa() && !l2_striping
-                    && ((fft.FFT_FP64 && (m == 9 || m == 16)) || (fft.NTT_GF61 && m == 16 && !configValue("MIDDLE_CHAIN61", 0)));
+                    && ((fft.FFT_FP64 && (m == 9 || m == 16)) || (fft.NTT_GF61 && m == 16));
     if (!ok) {
       if (doLog) { log("MSPLIT does not apply to this FFT.  Changing to MSPLIT=0.\n"); }
       msplit = 0;

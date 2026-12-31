@@ -1493,27 +1493,6 @@ void Tune::tune() {
       args->flags["TAIL_TRIGS61"] = to_string(best_tail_trigs);
     }
 
-    // Find best TABMUL_CHAIN31 setting
-    if (time_NTTs && !minimal) {
-      FFTConfig fft{defaultNTTShape, 202, CARRY_AUTO};
-      if (!fft.NTT_GF31) fft = FFTConfig(FFTShape(FFT3161, 512, 7, 512), 202, CARRY_AUTO);
-      u64 const exponent = primes.prevPrime(fft.maxExp());
-      u32 best_tabmul_chain = 0;
-      u32 const current_tabmul_chain = args->value("TABMUL_CHAIN31", 0);
-      double best_cost = -1.0;
-      double current_cost = -1.0;
-      for (u32 const tabmul_chain : {0, 1}) {
-        args->flags["TABMUL_CHAIN31"] = to_string(tabmul_chain);
-        double const cost = timeOption(exponent, fft, quick);
-        log("Time for %12s using TABMUL_CHAIN31=%u is %6.1f\n", fft.spec().c_str(), tabmul_chain, cost);
-        if (tabmul_chain == current_tabmul_chain) current_cost = cost;
-        if (best_cost < 0.0 || cost < best_cost) { best_cost = cost; best_tabmul_chain = tabmul_chain; }
-      }
-      log("Best TABMUL_CHAIN31 is %u.  Default TABMUL_CHAIN31 is 0.\n", best_tabmul_chain);
-      configsUpdate(current_cost, best_cost, 0.003, "TABMUL_CHAIN31", best_tabmul_chain, newConfigKeyVals, suggestedConfigKeyVals);
-      args->flags["TABMUL_CHAIN31"] = to_string(best_tabmul_chain);
-    }
-
     // Find best CMUL61WHERE setting:  time 0 and each table's digit alone (1, 10, 100).  Taking the digits as independent, the best setting
     // is the sum of those that beat 0, and a setting's cost is 0's cost plus each of its digits' gains.
     if (time_NTTs) {

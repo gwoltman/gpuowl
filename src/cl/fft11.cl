@@ -198,12 +198,12 @@ void OVERLOAD fft11(F2 *u) {
 #endif
 
 // Radix-11 DFT, y_j = sum_k u_k w^(jk) with w = 7^((p-1)/11) (pfaRootOfUnity), for the radix-PFA of a PFA middle.  The method of
-// the FP version above: pair inputs k and 11-k (X2qs makes the sums and differences), then output pair j, 11-j is
+// the FP version above: pair inputs k and 11-k (X2bqs makes the sums and differences), then output pair j, 11-j is
 // (u0 + sum_k c_jk sum_k) +- sum_k s_jk dif_k, with c_m = (w^m + w^-m)/2 and s_m = (w^m - w^-m)/2 in Z/pZ.  base = u0 + c4 * (the sum of
 // the sums) zeroes one term per cos row (no roundoff in GF, so the base is chosen for the bounds).  Each row is a GF31q (64-bit) dot product
 // reduced once.
 //
-// The differences are signed (X2qs:  u_k - u_(11-k) as an i32, -M31..M31, one instruction, no fold), multiplied by the balanced sine constants
+// The differences are signed (X2bqs:  u_k - u_(11-k) as an i32, -M31..M31, one instruction, no fold), multiplied by the balanced sine constants
 // (|s| <= M31/2, the sign of each row's term folded into the constant) with a signed multiply (mulqs / madqs).  Each row's sine sum b is then
 // a signed value of magnitude at most sum_m |s_m| * M31.  K, a multiple of M31 at least that plus the cos terms' negative part, is added once
 // to the base, so y_j = a + b and y_(11-j) = a - b need no per-row offset.  K = M31 * 2^32 has a zero low word, so adding it costs nothing;
@@ -226,11 +226,11 @@ void OVERLOAD fft11(GF31 *u) {
   const i32 S5 = -260747018;        // s5                                   -0.122 M31
   const u64 K = (u64) M31 << 32;    // 2.0 M31^2, low word 0 (u0 + K needs no add):  more than every row's |b| plus 0.464 (1.605)
 
-  X2qs(&u[1], &u[10]);                                 // u[1] = 0..M31, u[10] = -M31..M31
-  X2qs(&u[2], &u[9]);                                  // u[2] = 0..M31, u[9] = -M31..M31
-  X2qs(&u[3], &u[8]);                                  // u[3] = 0..M31, u[8] = -M31..M31
-  X2qs(&u[4], &u[7]);                                  // u[4] = 0..M31, u[7] = -M31..M31
-  X2qs(&u[5], &u[6]);                                  // u[5] = 0..M31, u[6] = -M31..M31
+  X2bqs(u[1], u[10]);                                  // u[1] = 0..M31, u[10] = -M31..M31
+  X2bqs(u[2], u[9]);                                   // u[2] = 0..M31, u[9] = -M31..M31
+  X2bqs(u[3], u[8]);                                   // u[3] = 0..M31, u[8] = -M31..M31
+  X2bqs(u[4], u[7]);                                   // u[4] = 0..M31, u[7] = -M31..M31
+  X2bqs(u[5], u[6]);                                   // u[5] = 0..M31, u[6] = -M31..M31
 
   GF31 sum = add(add(add(add(u[1], u[2]), u[3]), u[4]), u[5]);    // 0..M31
   GF31q u0K = makeGF31q(u[0].x + K, u[0].y + K);

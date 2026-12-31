@@ -546,12 +546,6 @@ R"(-use <define>      : comma separated list of defines for configuring openCL
   -use MIDDLE_OUT_LDS_TRANSPOSE=0|1
                      Transpose values in local memory before writing to global
                      memory
-  -use TABMUL_CHAIN31=<val>
-                     Controls how the M31 part's trig values are obtained in
-                     WIDTH and HEIGHT:
-                     0 = All trig values are pre-computed and read from memory.
-                     1 = Read one trig value and compute the next 3 or 7
-                         (chained multiplies).
   -use CMUL61WHERE=n
                      which M61 trig tables also hold, for each value, the terms
                      its complex multiply would otherwise compute.  The sum of:

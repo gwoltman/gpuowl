@@ -1902,55 +1902,22 @@ void OVERLOAD fft_RADIX(GF31 *u) {
 #endif
 }
 
-void OVERLOAD chainMul4(GF31 *u, GF31 w) {
-  u[1] = cmul(u[1], w);
-
-  GF31 base = csqTrig(w);
-  u[2] = cmul(u[2], base);
-
-  base = ccubeTrig(base, w);
-  u[3] = cmul(u[3], base);
-}
-
-// The powers of w: w^2, w^4, w^6 squared, w^3 cubed, and w^5, w^7 as the pair w^6 * w, w^6 / w (as in the FP64 version)
-void OVERLOAD chainMul8(GF31 *u, GF31 w) {
-  GF31 w2 = csqTrig(w), w3 = ccubeTrig(w2, w), w4 = csqTrig(w2), w6 = csqTrig(w3), w5, w7;
-  cmul_a_by_b_and_conjb(&w7, &w5, w6, w);
-  u[1] = cmul(u[1], w);
-  u[2] = cmul(u[2], w2);
-  u[3] = cmul(u[3], w3);
-  u[4] = cmul(u[4], w4);
-  u[5] = cmul(u[5], w5);
-  u[6] = cmul(u[6], w6);
-  u[7] = cmul(u[7], w7);
-}
-
-void OVERLOAD chainMul(GF31 *u, GF31 w) {
-  // Do a length 4 chain mul
-  if (RADIX == 4) chainMul4(u, w);
-  // Do a length 8 chain mul
-  if (RADIX == 8) chainMul8(u, w);
+// The step before a tabMul:  the outputs that tabMul multiplies are left quick signed (see addqs in math.cl)
+void OVERLOAD fft_RADIXqs(GF31 *u) {
+#if RADIX == 4
+  fft4qs(u);
+#else
+  fft8qs(u);
+#endif
 }
 
 void OVERLOAD tabMul(TrigGF31 trig, GF31 *u, u32 f, u32 me) {
   if (HOIST == 2) OPAQUE(me);       // Twiddle loads not issued before the butterflies preceding this call (see HOIST_W/H)
   u32 p = me & ~(f - 1);
 
-// This code uses chained complex multiplies which could be faster on GPUs with great mul throughput or poor memory bandwidth or caching.
-
-  if (TABMUL_CHAIN31) {
-    chainMul(u, TFLOAD(&trig[p]));
-    return;
-  }
-
-// Use memory accesses (probably cached) to reduce complex muls.  Beneficial when memory bandwidth is not the bottleneck.
-
-  if (!TABMUL_CHAIN31) {
-    #pragma unroll
-    for (u32 i = 1; i < RADIX; ++i) {
-      u[i] = cmulScaled(u[i], TFLOAD(&trig[(i-1)*WG + p]));
-    }
-    return;
+  #pragma unroll
+  for (u32 i = 1; i < RADIX; ++i) {
+    u[i] = cmulqs(u[i], TFLOAD(&trig[(i-1)*WG + p]));
   }
 }
 
@@ -1964,7 +1931,7 @@ void OVERLOAD tabMul16(TrigGF31 trig, GF31 *u, u32 me) {
   u32 h = me / (WG / 2);
   for (u32 i = 0; i < 8; ++i) {
     if (i == 0 && h == 0) continue;
-    u[i] = TABMUL_CHAIN31 ? cmul(u[i], TFLOAD(&trig[(2 * i + h - 1) * 16 + q])) : cmulScaled(u[i], TFLOAD(&trig[(2 * i + h - 1) * 16 + q]));
+    u[i] = cmulqs(u[i], TFLOAD(&trig[(2 * i + h - 1) * 16 + q]));
   }
 }
 
@@ -1973,97 +1940,30 @@ void OVERLOAD tabMul8_4a(TrigGF31 trig, GF31 *u, u32 f, u32 me) {
 
   if (f == 1) {                      // fft8_4 is performed first
     u32 p = me;
-
-// This code uses chained complex multiplies which could be faster on GPUs with great throughput or poor memory bandwidth or caching.
-// Perform two length=4 chain muls.
-
-    if (TABMUL_CHAIN31) {
-      GF31 w  = TFLOAD(&trig[p]);
-      GF31 w2 = TFLOAD(&trig[WG + p]);
-      u[2] = cmul(u[2], w);
-      u[3] = cmul(u[3], w2);
-      GF31 base  = csqTrig(w);
-      GF31 base2 = csqTrig(w2);
-      u[4] = cmul(u[4], base);
-      u[5] = cmul(u[5], base2);
-      base  = ccubeTrig(base, w);
-      base2 = ccubeTrig(base2, w2);
-      u[6] = cmul(u[6], base);
-      u[7] = cmul(u[7], base2);
-    }
-
-// Use memory accesses (probably cached) to reduce complex muls.  Beneficial when memory bandwidth is not the bottleneck.
-
-    if (!TABMUL_CHAIN31) {
-      for (u32 i = 2; i < RADIX; ++i) {
-        u[i] = cmulScaled(u[i], TFLOAD(&trig[(i-2)*WG + p]));
-      }
+    for (u32 i = 2; i < RADIX; ++i) {
+      u[i] = cmulqs(u[i], TFLOAD(&trig[(i-2)*WG + p]));
     }
   }
 
   else {                      // fft8_4 is performed after an initial fft8
 
-// This code uses chained complex multiplies which could be faster on GPUs with great throughput or poor memory bandwidth or caching.
-// Perform two length=4 chain muls.
-
     u32 p = me / 8;                 // Generate index into condensed trig table that does not have duplicated trig values
     trig += 7 * WG;                 // Skip over the trig values used in the first tabmul
-    if (TABMUL_CHAIN31) {
-      GF31 w  = TFLOAD(&trig[p]);
-      GF31 w2 = TFLOAD(&trig[WG/8 + p]);
-      u[2] = cmul(u[2], w);
-      u[3] = cmul(u[3], w2);
-      GF31 base  = csqTrig(w);
-      GF31 base2 = csqTrig(w2);
-      u[4] = cmul(u[4], base);
-      u[5] = cmul(u[5], base2);
-      base  = ccubeTrig(base, w);
-      base2 = ccubeTrig(base2, w2);
-      u[6] = cmul(u[6], base);
-      u[7] = cmul(u[7], base2);
-    }
 
-// Use memory accesses (probably cached) to reduce complex muls.  Beneficial when memory bandwidth is not the bottleneck.
-
-    if (!TABMUL_CHAIN31) {
-      for (u32 i = 2; i < RADIX; ++i) {
-        u[i] = cmulScaled(u[i], TFLOAD(&trig[(i-2)*WG/8 + p]));
-      }
+    for (u32 i = 2; i < RADIX; ++i) {
+      u[i] = cmulqs(u[i], TFLOAD(&trig[(i-2)*WG/8 + p]));
     }
   }
 }
 
 // Later tabmuls after starting with an fft4 when RADIX=8.  See the SIZE=256 code for example memory and trig layout.
 void OVERLOAD tabMul8_4b(TrigGF31 trig, GF31 *u, u32 f, u32 me) {
+  u32 p = (me/4) & ~(f/4 - 1);     // Generate index into condensed trig table that does not have duplicated trig values
+  trig += 6 * WG;                  // Skip over the trig values used in tabmul8_4a
 
-// This code uses chained complex multiplies which could be faster on GPUs with great throughput or poor memory bandwidth or caching.
-
-  if (TABMUL_CHAIN31) {
-    u32 p = me & ~(f - 1);
-    GF31 w = TFLOAD(&trig[p]);
-
-    u[1] = cmul(u[1], w);
-    GF31 w2 = csqTrig(w);
-    u[2] = cmul(u[2], w2);
-    GF31 w3 = ccubeTrig(w2, w);
-    u[3] = cmul(u[3], w3);
-    GF31 base = cmul(w3, w);
-    for (int i = 4; i < 8; ++i) {
-      u[i] = cmul(u[i], base);
-      base = cmul(base, w);
-    }
-  }
-
-// Use memory accesses (probably cached) to reduce complex muls.  Beneficial when memory bandwidth is not the bottleneck.
-
-  if (!TABMUL_CHAIN31) {
-    u32 p = (me/4) & ~(f/4 - 1);     // Generate index into condensed trig table that does not have duplicated trig values
-    trig += 6 * WG;                  // Skip over the trig values used in tabmul8_4a
-
-    #pragma unroll
-    for (u32 i = 1; i < RADIX; ++i) {
-      u[i] = cmulScaled(u[i], TFLOAD(&trig[(i-1)*(WG/4) + p]));
-    }
+  #pragma unroll
+  for (u32 i = 1; i < RADIX; ++i) {
+    u[i] = cmulqs(u[i], TFLOAD(&trig[(i-1)*(WG/4) + p]));
   }
 }
 
@@ -2072,11 +1972,11 @@ void OVERLOAD fft_common(local GF31 *lds, GF31 *u, TrigGF31 trig, u32 numWG, u32
 // Code for SIZE=256, RADIX=8
 #if WG == 32 && RADIX == 8
 
-  fft8_4(u);
+  fft8_4qs(u);
   tabMul8_4a(trig, u, 1, lowMe);
   shufl(lds, u, 1, 4, numWG, lowMe);
 
-  fft8(u);
+  fft_RADIXqs(u);
   tabMul8_4b(trig, u, 4, lowMe);
   shufl(lds, u, 4, numWG, lowMe);
 
@@ -2087,13 +1987,13 @@ void OVERLOAD fft_common(local GF31 *lds, GF31 *u, TrigGF31 trig, u32 numWG, u32
 
   u32 me = lowMe;
   if (HOIST >= 1) OPAQUE(me);       // This step's LDS addresses and twiddle loads are not computed before the step starts (see HOIST_W/H)
-  fft8(u);
+  fft_RADIXqs(u);
   tabMul(trig, u, 1, me);
   shufl(lds, u, 1, numWG, me);
 
   me = lowMe;
   if (HOIST >= 1) OPAQUE(me);
-  fft8(u);
+  fft_RADIXqs(u);
   tabMul(trig, u, 8, me);
   shufl_and_fft2(lds, u, 8, numWG, me);
 
@@ -2105,13 +2005,13 @@ void OVERLOAD fft_common(local GF31 *lds, GF31 *u, TrigGF31 trig, u32 numWG, u32
 
   u32 me = lowMe;
   if (HOIST >= 1) OPAQUE(me);       // This step's LDS addresses and twiddle loads are not computed before the step starts (see HOIST_W/H)
-  fft8(u);
+  fft_RADIXqs(u);
   tabMul(trig, u, 1, me);
   shufl_and_fft2(lds, u, 1, numWG, me);
 
   me = lowMe;
   if (HOIST >= 1) OPAQUE(me);
-  if (lowMe < WG / 2) fft8_16a(u); else fft8_16b(u);
+  if (lowMe < WG / 2) fft8_16aqs(u); else fft8_16bqs(u);
   tabMul16(trig, u, me);
   shufl_and_fft2(lds, u, 16, numWG, me);
 
@@ -2129,7 +2029,7 @@ void OVERLOAD fft_common(local GF31 *lds, GF31 *u, TrigGF31 trig, u32 numWG, u32
   for (u32 s = 1; s < WG; s *= RADIX) {
     u32 me = lowMe;
     if (HOIST >= 1) OPAQUE(me);     // This step's LDS addresses and twiddle loads are not computed before the step starts (see HOIST_W/H)
-    fft_RADIX(u);
+    fft_RADIXqs(u);
     tabMul(trig, u, s, me);
     shufl(lds, u, s, numWG, me);
   }
@@ -2158,34 +2058,6 @@ void OVERLOAD fft_RADIX(GF61 *u) {
 #endif
 }
 
-// csqTrig and ccubeTrig need w on the unit circle (norm 1), which holds for every twiddle: its order divides 2^61 = M61 + 1
-void OVERLOAD chainMul4(GF61 *u, GF61 w) {
-  GF61 w2 = csqTrig(w), w3 = ccubeTrig(w2, w);
-  u[1] = cmul(u[1], w);
-  u[2] = cmul(u[2], w2);
-  u[3] = cmul(u[3], w3);
-}
-
-// The powers of w: w^2, w^4, w^6 squared, w^3 cubed, and w^5, w^7 as the pair w^6 * w, w^6 / w (as in the FP64 version)
-void OVERLOAD chainMul8(GF61 *u, GF61 w) {
-  GF61 w2 = csqTrig(w), w3 = ccubeTrig(w2, w), w4 = csqTrig(w2), w6 = csqTrig(w3), w5, w7;
-  cmul_a_by_b_and_conjb(&w7, &w5, w6, w);
-  u[1] = cmul(u[1], w);
-  u[2] = cmul(u[2], w2);
-  u[3] = cmul(u[3], w3);
-  u[4] = cmul(u[4], w4);
-  u[5] = cmul(u[5], w5);
-  u[6] = cmul(u[6], w6);
-  u[7] = cmul(u[7], w7);
-}
-
-void OVERLOAD chainMul(GF61 *u, GF61 w) {
-  // Do a length 4 chain mul
-  if (RADIX == 4) chainMul4(u, w);
-  // Do a length 8 chain mul
-  if (RADIX == 8) chainMul8(u, w);
-}
-
 // u times the twiddle trig[i] of a width or height table, its Karatsuba terms at trig[WG*RADIX + i] (see genSmallTrigGF61)
 GF61 OVERLOAD tabCmul(TrigGF61 trig, GF61 u, u32 i) { return cmulTwid(u, trig, i, WG*RADIX, CMUL61_TAB); }
 
@@ -2193,18 +2065,11 @@ void OVERLOAD tabMul(TrigGF61 trig, GF61 *u, u32 f, u32 me) {
   if (HOIST == 2) OPAQUE(me);       // Twiddle loads not issued before the butterflies preceding this call (see HOIST_W/H)
   u32 p = me & ~(f - 1);
 
-// 0: read every twiddle (and its Karatsuba terms if CMUL61WHERE says so)
-  if (TABMUL_CHAIN61 != 1) {
-    for (u32 i = 1; i < RADIX; ++i) {
-      u[i] = tabCmul(trig, u[i], (i-1)*WG + p);
-    }
+  // Read every twiddle (and its Karatsuba terms if CMUL61WHERE says so)
+  for (u32 i = 1; i < RADIX; ++i) {
+    u[i] = tabCmul(trig, u[i], (i-1)*WG + p);
   }
 
-// 1: read one twiddle and compute its powers with chained complex multiplies.  Could be faster on GPUs with great mul throughput or poor
-// memory bandwidth or caching.
-  if (TABMUL_CHAIN61 == 1) {
-    chainMul(u, TFLOAD(&trig[p]));
-  }
 }
 
 // Twiddles for the middle radix-16 step of SIZE=2K, RADIX=8 (performed as 8 * 16 * 16, see fft_common).  Lane me = h * WG/2 + 8q + k
@@ -2226,96 +2091,29 @@ void OVERLOAD tabMul8_4a(TrigGF61 trig, GF61 *u, u32 f, u32 me) {
 
   if (f == 1) {                      // fft8_4 is performed first
     u32 p = me;
-
-// This code uses chained complex multiplies which could be faster on GPUs with great throughput or poor memory bandwidth or caching.
-// Perform two length=4 chain muls.
-
-    if (TABMUL_CHAIN61 == 1) {
-      GF61 w  = TFLOAD(&trig[p]);
-      GF61 w2 = TFLOAD(&trig[WG + p]);
-      u[2] = cmul(u[2], w);
-      u[3] = cmul(u[3], w2);
-      GF61 base  = csqTrig(w);
-      GF61 base2 = csqTrig(w2);
-      u[4] = cmul(u[4], base);
-      u[5] = cmul(u[5], base2);
-      base  = ccubeTrig(base, w);
-      base2 = ccubeTrig(base2, w2);
-      u[6] = cmul(u[6], base);
-      u[7] = cmul(u[7], base2);
-    }
-
-// Use memory accesses (probably cached) to reduce complex muls.  Beneficial when memory bandwidth is not the bottleneck.
-
-    if (TABMUL_CHAIN61 != 1) {
-      for (u32 i = 2; i < RADIX; ++i) {
-        u[i] = tabCmul(trig, u[i], (i-2)*WG + p);
-      }
+    for (u32 i = 2; i < RADIX; ++i) {
+      u[i] = tabCmul(trig, u[i], (i-2)*WG + p);
     }
   }
 
   else {                      // fft8_4 is performed after an initial fft8
 
-// This code uses chained complex multiplies which could be faster on GPUs with great throughput or poor memory bandwidth or caching.
-// Perform two length=4 chain muls.
-
     u32 p = me / 8;                 // Generate index into condensed trig table that does not have duplicated trig values
     trig += 7 * WG;                 // Skip over the trig values used in the first tabmul
-    if (TABMUL_CHAIN61 == 1) {
-      GF61 w  = TFLOAD(&trig[p]);
-      GF61 w2 = TFLOAD(&trig[WG/8 + p]);
-      u[2] = cmul(u[2], w);
-      u[3] = cmul(u[3], w2);
-      GF61 base  = csqTrig(w);
-      GF61 base2 = csqTrig(w2);
-      u[4] = cmul(u[4], base);
-      u[5] = cmul(u[5], base2);
-      base  = ccubeTrig(base, w);
-      base2 = ccubeTrig(base2, w2);
-      u[6] = cmul(u[6], base);
-      u[7] = cmul(u[7], base2);
-    }
 
-// Use memory accesses (probably cached) to reduce complex muls.  Beneficial when memory bandwidth is not the bottleneck.
-
-    if (TABMUL_CHAIN61 != 1) {
-      for (u32 i = 2; i < RADIX; ++i) {
-        u[i] = tabCmul(trig, u[i], (i-2)*WG/8 + p);
-      }
+    for (u32 i = 2; i < RADIX; ++i) {
+      u[i] = tabCmul(trig, u[i], (i-2)*WG/8 + p);
     }
   }
 }
 
 // Later tabmuls after starting with an fft4 when RADIX=8.  See the SIZE=256 code for example memory and trig layout.
 void OVERLOAD tabMul8_4b(TrigGF61 trig, GF61 *u, u32 f, u32 me) {
+  u32 p = (me/4) & ~(f/4 - 1);     // Generate index into condensed trig table that does not have duplicated trig values
+  trig += 6 * WG;                  // Skip over the trig values used in tabmul8_4a
 
-// This code uses chained complex multiplies which could be faster on GPUs with great throughput or poor memory bandwidth or caching.
-
-  if (TABMUL_CHAIN61 == 1) {
-    u32 p = me & ~(f - 1);
-    GF61 w = TFLOAD(&trig[p]);
-
-    u[1] = cmul(u[1], w);
-    GF61 w2 = csqTrig(w);
-    u[2] = cmul(u[2], w2);
-    GF61 w3 = ccubeTrig(w2, w);
-    u[3] = cmul(u[3], w3);
-    GF61 base = cmul(w3, w);
-    for (int i = 4; i < 8; ++i) {
-      u[i] = cmul(u[i], base);
-      base = cmul(base, w);
-    }
-  }
-
-// Use memory accesses (probably cached) to reduce complex muls.  Beneficial when memory bandwidth is not the bottleneck.
-
-  if (TABMUL_CHAIN61 != 1) {
-    u32 p = (me/4) & ~(f/4 - 1);     // Generate index into condensed trig table that does not have duplicated trig values
-    trig += 6 * WG;                  // Skip over the trig values used in tabmul8_4a
-
-    for (u32 i = 1; i < RADIX; ++i) {
-      u[i] = tabCmul(trig, u[i], (i-1)*(WG/4) + p);
-    }
+  for (u32 i = 1; i < RADIX; ++i) {
+    u[i] = tabCmul(trig, u[i], (i-1)*(WG/4) + p);
   }
 }
 

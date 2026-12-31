@@ -210,12 +210,6 @@ G_H        "group height" == SMALL_HEIGHT / NH
 #if !defined(TWIDDLE_FANCY)
 #define TWIDDLE_FANCY 1
 #endif
-#if !defined(TABMUL_CHAIN31)
-#define TABMUL_CHAIN31 0
-#endif
-#if !defined(TABMUL_CHAIN61)
-#define TABMUL_CHAIN61 0        // 1:  tabMul reads one twiddle and chains the others (raw tables, CMUL61WHERE's ones digit is ignored)
-#endif
 // GF61 complex multiplies by a twiddle read from a table (cmulTwid in math.cl).  CMUL61 is how the tables store the twiddles:
 //   ones digit, a twiddle read alone:                 0 as is (cmul), 1 times 4 (cmul4)
 //   tens digit, a twiddle read with its Karatsuba terms:  0 as is (cmulPre), 1 b.x and the terms times 8 (cmulPre8),
@@ -239,8 +233,8 @@ G_H        "group height" == SMALL_HEIGHT / NH
 #endif
 #define CMUL61_ONE (CMUL61 % 10)
 #define CMUL61_K (CMUL61 / 10 % 10)
-#define CMUL61_TAB (TABMUL_CHAIN61 != 1 && CMUL61WHERE % 10 != 0)
-#define CMUL61_MID (!MIDDLE_CHAIN61 && CMUL61WHERE / 10 % 10 != 0)
+#define CMUL61_TAB (CMUL61WHERE % 10 != 0)
+#define CMUL61_MID (CMUL61WHERE / 10 % 10 != 0)
 #define CMUL61_MID2 (CMUL61WHERE / 100 % 10 != 0)
 #if !defined(MODM31)
 #if AMDGPU && WAVEFRONT == 32
@@ -249,13 +243,6 @@ G_H        "group height" == SMALL_HEIGHT / NH
 #else
 #define MODM31 0
 #endif
-#endif
-
-#if !defined(MIDDLE_CHAIN31)
-#define MIDDLE_CHAIN31 0
-#endif
-#if !defined(MIDDLE_CHAIN61)
-#define MIDDLE_CHAIN61 0
 #endif
 
 #if !defined(UNROLL_W)

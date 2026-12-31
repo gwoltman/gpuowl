@@ -150,7 +150,7 @@ void OVERLOAD fft9(F2 *u) {
 // (c1 + c2 + c4 = 0) leaves the smallest cos constants, c1 - c4 and c2 - c4.  c3 = -1/2 and c4 are used as negative constants (balanced),
 // with a signed multiply (madqs) of the reduced sums, so the base ranges from K - 0.712 to K:  that keeps a + |b| below 4.0 with K = 2.0.
 //
-// The differences are signed (X2qs:  u_k - u_(9-k) as an i32, -M31..M31, one instruction, no fold), multiplied by the balanced sine constants
+// The differences are signed (X2bqs:  u_k - u_(9-k) as an i32, -M31..M31, one instruction, no fold), multiplied by the balanced sine constants
 // (|s| <= M31/2, the sign of each row's term folded into the constant) with a signed multiply (mulqs / madqs).  Each row's sine sum b is then
 // a signed value of magnitude at most sum_m |s_m| * M31.  K, a multiple of M31 at least that plus the base's negative part, is added once to
 // the base (and to row 3's t), so y_j = a + b and y_(9-j) = a - b need no per-row offset.  Each row's first partial sums go through opaque(),
@@ -171,10 +171,10 @@ void OVERLOAD fft9(GF31 *u) {
   const i32 S4 = -927699006;        // s4                                   -0.432 M31
   const u64 K = (u64) M31 << 32;    // 2.0 M31^2, low word 0 (u0 + K needs no add):  more than every row's |b| plus 0.712 (1.917)
 
-  X2qs(&u[1], &u[8]);                                  // u[1] = 0..M31, u[8] = -M31..M31
-  X2qs(&u[2], &u[7]);                                  // u[2] = 0..M31, u[7] = -M31..M31
-  X2qs(&u[3], &u[6]);                                  // u[3] = 0..M31, u[6] = -M31..M31
-  X2qs(&u[4], &u[5]);                                  // u[4] = 0..M31, u[5] = -M31..M31
+  X2bqs(u[1], u[8]);                                   // u[1] = 0..M31, u[8] = -M31..M31
+  X2bqs(u[2], u[7]);                                   // u[2] = 0..M31, u[7] = -M31..M31
+  X2bqs(u[3], u[6]);                                   // u[3] = 0..M31, u[6] = -M31..M31
+  X2bqs(u[4], u[5]);                                   // u[4] = 0..M31, u[5] = -M31..M31
 
   GF31 s124 = add(add(u[1], u[2]), u[4]);              // 0..M31
   GF31 t = add(u[0], u[3]);                            // 0..M31
