@@ -5,13 +5,18 @@
 #include "CycleFile.h"
 #include "log.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <span>
+#include <thread>
 
 namespace pm1 {
 
@@ -24,81 +29,137 @@ void trim(Nat& a) {
   while (!a.empty() && a.back() == 0) { a.pop_back(); }
 }
 
-Nat mulSchool(const Nat& a, const Nat& b) {
-  if (a.empty() || b.empty()) { return {}; }
-  Nat r(a.size() + b.size(), 0);
-  for (size_t i = 0; i < a.size(); ++i) {
-    u64 carry = 0;
-    u64 const ai = a[i];
-    for (size_t j = 0; j < b.size(); ++j) {
-      u64 const t = ai * b[j] + r[i + j] + carry;
-      r[i + j] = u32(t);
-      carry = t >> 32;
-    }
-    r[i + b.size()] = u32(carry);
-  }
-  trim(r);
-  return r;
+// The products work on 64-bit limbs, on views (std::span) of the operands and of the result, so that Karatsuba copies nothing.
+using Limbs = vector<u64>;
+using LimbsIn = std::span<const u64>;
+using LimbsOut = std::span<u64>;
+
+void trim(Limbs& a) {
+  while (!a.empty() && a.back() == 0) { a.pop_back(); }
 }
 
-// r += x << (32 * shift)
-void addShifted(Nat& r, const Nat& x, size_t shift) {
-  if (r.size() < x.size() + shift + 1) { r.resize(x.size() + shift + 1, 0); }
+LimbsIn trimmed(LimbsIn a) {
+  while (!a.empty() && a.back() == 0) { a = a.first(a.size() - 1); }
+  return a;
+}
+
+// r += x, which must fit in r
+void addTo(LimbsOut r, LimbsIn x) {
   u64 carry = 0;
   size_t i = 0;
   for (; i < x.size(); ++i) {
-    u64 const t = u64(r[i + shift]) + x[i] + carry;
-    r[i + shift] = u32(t);
-    carry = t >> 32;
+    u64 const t = r[i] + x[i];
+    u64 const sum = t + carry;
+    carry = u64(t < x[i]) + u64(sum < t);
+    r[i] = sum;
   }
-  for (; carry; ++i) {
-    u64 const t = u64(r[i + shift]) + carry;
-    r[i + shift] = u32(t);
-    carry = t >> 32;
-  }
+  for (; carry; ++i) { carry = ++r[i] == 0; }
 }
 
 // r -= x; requires r >= x
-void subtract(Nat& r, const Nat& x) {
-  i64 borrow = 0;
+void subtractFrom(LimbsOut r, LimbsIn x) {
+  u64 borrow = 0;
   size_t i = 0;
   for (; i < x.size(); ++i) {
-    i64 const t = i64(r[i]) - i64(x[i]) - borrow;
-    borrow = t < 0;
-    r[i] = u32(t < 0 ? t + (i64(1) << 32) : t);
+    u64 const t = r[i] - x[i];
+    u64 const nextBorrow = u64(r[i] < x[i]) + u64(t < borrow);
+    r[i] = t - borrow;
+    borrow = nextBorrow;
   }
-  for (; borrow; ++i) {
-    i64 const t = i64(r[i]) - borrow;
-    borrow = t < 0;
-    r[i] = u32(t < 0 ? t + (i64(1) << 32) : t);
-  }
-  trim(r);
+  for (; borrow; ++i) { borrow = r[i]-- == 0; }
 }
 
-Nat mul(const Nat& a, const Nat& b) {
-  constexpr size_t KARATSUBA = 40;
-  if (a.size() < KARATSUBA || b.size() < KARATSUBA) { return mulSchool(a, b); }
+// r = |x - y| for r.size() >= the sizes of x and y; returns whether x < y
+bool absDiff(LimbsOut r, LimbsIn x, LimbsIn y) {
+  x = trimmed(x);
+  y = trimmed(y);
+  bool const less = x.size() != y.size() ? x.size() < y.size()
+                                         : std::lexicographical_compare(x.rbegin(), x.rend(), y.rbegin(), y.rend());
+  if (less) { std::swap(x, y); }
+  std::ranges::fill(std::ranges::copy(x, r.begin()).out, r.end(), u64(0));
+  subtractFrom(r, y);
+  return less;
+}
 
-  size_t const m = std::max(a.size(), b.size()) / 2;
-  auto const low  = [m](const Nat& x) { Nat r(x.begin(), x.begin() + long(std::min(m, x.size()))); trim(r); return r; };
-  auto const high = [m](const Nat& x) { return x.size() > m ? Nat(x.begin() + long(m), x.end()) : Nat{}; };
+constexpr size_t KARATSUBA = 32;
 
-  Nat const a0 = low(a), a1 = high(a), b0 = low(b), b1 = high(b);
-  Nat const z0 = mul(a0, b0);
-  Nat const z2 = mul(a1, b1);
+// The scratch that mulTo needs for operands of up to n limbs:  2 m for this level, m = (n + 1) / 2, then the larger of 2 m + 1 and
+// the next level's
+constexpr size_t scratchSize(size_t n) { return 4 * n + 256; }
 
-  Nat sa = a0;  addShifted(sa, a1, 0);  trim(sa);
-  Nat sb = b0;  addShifted(sb, b1, 0);  trim(sb);
-  Nat z1 = mul(sa, sb);
-  subtract(z1, z0);
-  subtract(z1, z2);
+// r = a b, all a.size() + b.size() limbs of it.  r and scratch must not overlap the operands.
+void mulTo(LimbsOut r, LimbsIn a, LimbsIn b, LimbsOut scratch) {
+  assert(r.size() == a.size() + b.size());
+  if (a.size() < b.size()) { std::swap(a, b); }
 
-  Nat r;
-  addShifted(r, z0, 0);
-  addShifted(r, z1, m);
-  addShifted(r, z2, 2 * m);
+  if (b.size() < KARATSUBA) {
+    std::ranges::fill(r, u64(0));
+    for (size_t i = 0; i < b.size(); ++i) {
+      u64 carry = 0;
+      for (size_t j = 0; j < a.size(); ++j) {
+        u128 const t = u128(b[i]) * a[j] + r[i + j] + carry;
+        r[i + j] = u64(t);
+        carry = u64(t >> 64);
+      }
+      r[i + a.size()] = carry;
+    }
+    return;
+  }
+
+  size_t const m = (a.size() + 1) / 2;
+  LimbsIn const a0 = a.first(m), a1 = a.subspan(m);
+
+  if (b.size() <= m) {      // a0 b + (a1 b << m)
+    mulTo(r.first(m + b.size()), a0, b, scratch);
+    LimbsOut const high = scratch.first(a1.size() + b.size());
+    mulTo(high, a1, b, scratch.subspan(high.size()));
+    std::ranges::fill(r.subspan(m + b.size()), u64(0));
+    addTo(r.subspan(m), high);
+    return;
+  }
+
+  // z0 = a0 b0, z2 = a1 b1;  the middle a0 b1 + a1 b0 is z0 + z2 - (a0 - a1) (b0 - b1)
+  LimbsIn const b0 = b.first(m), b1 = b.subspan(m);
+  LimbsOut const diffs = scratch.first(2 * m), rest = scratch.subspan(2 * m);
+  bool const negative = absDiff(r.first(m), a0, a1) != absDiff(r.subspan(m, m), b0, b1);
+  mulTo(diffs, r.first(m), r.subspan(m, m), rest);
+
+  LimbsOut const z0 = r.first(2 * m), z2 = r.subspan(2 * m);
+  mulTo(z0, a0, b0, rest);
+  mulTo(z2, a1, b1, rest);
+
+  LimbsOut const middle = rest.first(2 * m + 1);
+  std::ranges::copy(z0, middle.begin());
+  middle.back() = 0;
+  addTo(middle, z2);
+  if (negative) { addTo(middle, diffs); } else { subtractFrom(middle, diffs); }
+  addTo(r.subspan(m), trimmed(middle));
+}
+
+Limbs mul(LimbsIn a, LimbsIn b) {
+  Limbs r(a.size() + b.size());
+  Limbs scratch(scratchSize(std::max(a.size(), b.size())));
+  mulTo(r, a, b, scratch);
   trim(r);
   return r;
+}
+
+Limbs toLimbs(const Nat& a) {
+  Limbs r((a.size() + 1) / 2);
+  for (size_t i = 0; i < a.size(); ++i) { r[i / 2] |= u64(a[i]) << (32 * (i % 2)); }
+  return r;
+}
+
+Nat toNat(LimbsIn a) {
+  Nat r(2 * a.size());
+  for (size_t i = 0; i < a.size(); ++i) { r[2 * i] = u32(a[i]); r[2 * i + 1] = u32(a[i] >> 32); }
+  trim(r);
+  return r;
+}
+
+Nat square(const Nat& a) {
+  Limbs const x = toLimbs(a);
+  return toNat(mul(x, x));
 }
 
 // a mod m for m != 0: Knuth's algorithm D on 32-bit limbs
@@ -170,10 +231,8 @@ Nat doubled(const Nat& a) {
 vector<u32> stage1Exponent(u64 p, u64 B1) {
   // Leaves: 2p, then the prime powers packed into 64 bits each.  Merging the leaves pairwise (a balanced tree) keeps the operands
   // of every multiplication about equal in size.
-  vector<Nat> level;
-  auto const leaf = [](u64 v) { Nat r{u32(v), u32(v >> 32)}; trim(r); return r; };
-
-  level.push_back(leaf(2 * p));
+  vector<Limbs> level;
+  level.push_back({2 * p});
 
   u64 pack = 1;
   forEachPrime(2, B1, [&](u64 q) {
@@ -181,22 +240,22 @@ vector<u32> stage1Exponent(u64 p, u64 B1) {
     u64 const max = B1 / q;
     while (power <= max) { power *= q; }                // the largest power of q that is <= B1
     if (pack > UINT64_MAX / power) {
-      level.push_back(leaf(pack));
+      level.push_back({pack});
       pack = power;
     } else {
       pack *= power;
     }
   });
-  if (pack != 1) { level.push_back(leaf(pack)); }
+  if (pack != 1) { level.push_back({pack}); }
 
   while (level.size() > 1) {
-    vector<Nat> next;
+    vector<Limbs> next;
     next.reserve((level.size() + 1) / 2);
     for (size_t i = 0; i + 1 < level.size(); i += 2) { next.push_back(mul(level[i], level[i + 1])); }
     if (level.size() % 2) { next.push_back(std::move(level.back())); }
     level = std::move(next);
   }
-  return level.front();
+  return toNat(level.front());
 }
 
 vector<u32> stage1ExponentCached(const fs::path& dir, u64 p, u64 B1) {
@@ -386,7 +445,7 @@ int dividesMersenne(const vector<u32>& words, u64 p) {
   while (top >= 0 && !((p >> top) & 1)) { --top; }
   Nat r{1};                                       // 2^p mod g by left-to-right binary exponentiation: log2(p) squarings
   for (int b = top; b >= 0; --b) {
-    r = modNat(mul(r, r), g);
+    r = modNat(square(r), g);
     if ((p >> b) & 1) { r = modNat(doubled(r), g); }
   }
   return r.size() == 1 && r[0] == 1 ? 1 : 0;
@@ -659,8 +718,12 @@ bool stage2DFits(u32 D, u64 B1) {
   return true;
 }
 
-// The residues in [1, D) coprime to D, increasing (kept:  the bounds model asks for the same few D many times)
+// The residues in [1, D) coprime to D, increasing (kept:  the bounds model asks for the same few D many times, on several threads).  Each
+// thread keeps the last D it asked for, which it then reads without the lock (the cache's entries are never moved or removed).
 static const vector<u32>& coprimeResidues(u32 D) {
+  thread_local u32 lastD = 0;
+  thread_local const vector<u32>* last = nullptr;
+  if (last && D == lastD) { return *last; }
   static std::mutex mutex;
   static std::map<u32, vector<u32>> cache;
   std::lock_guard lock{mutex};
@@ -670,7 +733,9 @@ static const vector<u32>& coprimeResidues(u32 D) {
     for (u32 r = 1; r < D; ++r) { if (gcd32(r, D) == 1) { rs.push_back(r); } }
     it = cache.emplace(D, std::move(rs)).first;
   }
-  return it->second;
+  lastD = D;
+  last = &it->second;
+  return *last;
 }
 
 u32 stage2TableSize(u32 D, u32 M) {
@@ -689,20 +754,23 @@ u32 stage2MaxM(u32 D, u64 n) {
 
 namespace {
 
-// Pending primes of one class pair:  all of one class (the invariant of the sweep), oldest first
+// Pending primes of one class pair:  all of one class c (the invariant of the sweep), oldest first, each prime q as its quotient
+// a = q / 2D (q = 2D a + c)
 struct Pending {
-  vector<u32> q;
+  vector<u32> a;
   u32 head = 0;
-  bool empty() const { return head == q.size(); }
-  u32 front() const { return q[head]; }
-  void pop() { if (++head == q.size()) { q.clear(); head = 0; } }
-  void push(u32 x) { q.push_back(x); }
+  u32 c = 0;                // the class of the pending primes, when there are any
+  bool empty() const { return head == a.size(); }
+  u32 front() const { return a[head]; }
+  void pop() { if (++head == a.size()) { a.clear(); head = 0; } }
+  void push(u32 x) { a.push_back(x); }
 };
 
 }
 
 void planWindow(const Stage2Plan& plan, u64 w, Stage2Window& out) {
   u64 const D = plan.D, M = plan.M, twoD = 2 * D;
+  u32 const D32 = plan.D, twoD32 = 2 * plan.D;
   out.w = w;
   out.kLo = plan.kBegin + w * plan.kWindow;
   out.kHi = std::min(plan.kEnd, out.kLo + plan.kWindow);
@@ -716,36 +784,53 @@ void planWindow(const Stage2Plan& plan, u64 w, Stage2Window& out) {
 
   vector<u64> items;      // (k - kLo) << 32 | table index
   vector<Pending> pending(D);
-  auto const single = [&](u64 q) {
-    u64 const k = (q + D / 2) / D;
-    u64 const n = q > k * D ? q - k * D : k * D - q;
-    assert(n < D / 2 && n < M && plan.indexOf[(n - 1) / 2] != u32(-1) && k >= out.kLo && k < out.kHi);
+  // A single q = 2D a + c:  k = round(q / D) = 2a + round(c / D) with c < 2D, and n = |q - kD| = |c - (k - 2a) D|
+  auto const single = [&](u64 a, u32 c) {
+    u32 const t = c + D32 / 2;
+    u32 const j = u32(t >= D32) + u32(t >= twoD32);
+    u64 const k = 2 * a + j;
+    u32 const n = c > j * D32 ? c - j * D32 : j * D32 - c;
+    assert(k == (twoD * a + c + D / 2) / D && n < D / 2 && n < M && plan.indexOf[(n - 1) / 2] != u32(-1) && k >= out.kLo && k < out.kHi);
     out.nZero += k == 0;
     items.push_back(((k - out.kLo) << 32) | plan.indexOf[(n - 1) / 2]);
   };
+  // The primes come in increasing order:  q = 2D a + c is kept up to date from the previous prime, without a division
+  u64 a = 0, prev = 0;
+  u32 c = 0;
   forEachPrime(lo, hi, [&](u64 q) {
     ++out.nPrimes;
-    u32 const c = u32(q % twoD);
-    Pending& p = pending[std::min(c, u32(twoD - c))];
-    while (!p.empty() && p.front() + 2 * M <= q) {      // out of reach of q and of every later prime:  a single
-      single(p.front());
+    if (!prev) {
+      a = q / twoD;
+      c = u32(q % twoD);
+    } else {
+      c += u32(q - prev);
+      while (c >= twoD32) { c -= twoD32; ++a; }
+    }
+    prev = q;
+    assert(q == twoD * a + c);
+    Pending& p = pending[std::min(c, twoD32 - c)];
+    while (!p.empty() && twoD * p.front() + p.c + 2 * M <= q) {      // out of reach of q and of every later prime:  a single
+      single(p.front(), p.c);
       p.pop();
     }
-    if (!p.empty() && p.front() % twoD != c) {
-      u64 const q2 = p.front();
+    if (!p.empty() && p.c != c) {
+      // q2 = 2D a2 + (2D - c), the other class of the pair:  q + q2 = 2D (a + a2 + 1)
+      u64 const a2 = p.front();
       p.pop();
-      u64 const k = (q + q2) / twoD;
+      u64 const q2 = twoD * a2 + (twoD32 - c);
+      u64 const k = a + a2 + 1;
       u64 const n = (q - q2) / 2;
-      assert((q + q2) % twoD == 0 && n < M && plan.indexOf[(n - 1) / 2] != u32(-1) && k >= out.kLo && k < out.kHi);
+      assert(k == (q + q2) / twoD && (q + q2) % twoD == 0 && n < M && plan.indexOf[(n - 1) / 2] != u32(-1) && k >= out.kLo && k < out.kHi);
       ++out.nPairs;
       out.nCross += n > D / 2;
       items.push_back(((k - out.kLo) << 32) | plan.indexOf[(n - 1) / 2]);
     } else {
-      p.push(u32(q));
+      if (p.empty()) { p.c = c; }
+      p.push(u32(a));
     }
   });
   for (Pending& p : pending) {
-    for (; !p.empty(); p.pop()) { single(p.front()); }
+    for (; !p.empty(); p.pop()) { single(p.front(), p.c); }
   }
 
   // By k (counting sort; within a k, in the order found)
@@ -778,15 +863,44 @@ Stage2Plan planStage2(u64 B1, u64 B2, u32 D, u32 M, u64 kWindow) {
   plan.kEnd = (B2 + D / 2) / D + 1;
   plan.kWindow = kWindow ? kWindow : std::max<u64>(((u64(1) << 22) + D - 1) / D, 512 * ((2 * u64(M) + D - 1) / D));
   u64 const nWindows = (plan.kEnd - plan.kBegin + plan.kWindow - 1) / plan.kWindow;
-  Stage2Window win;
-  for (u64 w = 0; w < nWindows; ++w) {
-    planWindow(plan, w, win);
-    plan.windowNeeded.push_back(u32(win.idx.size()));
-    plan.nPrimes += win.nPrimes;
-    plan.nPairs += win.nPairs;
-    plan.nNeeded += win.idx.size();
-    plan.nCross += win.nCross;
-    plan.nZero += win.nZero;
+
+  // The windows are independent of each other:  counted on up to PLAN_THREADS threads (this one too), each taking the next window not
+  // yet taken, then summed in window order.  The plan is only read meanwhile.
+  struct Counts { u64 needed, primes, pairs, cross, zero; };
+  vector<Counts> counts(nWindows);
+  std::atomic<u64> nextW{0};
+  std::exception_ptr error;
+  std::mutex errorMutex;
+  auto const work = [&] {
+    try {
+      Stage2Window win;
+      for (u64 w; (w = nextW++) < nWindows; ) {
+        planWindow(plan, w, win);
+        counts[w] = {win.idx.size(), win.nPrimes, win.nPairs, win.nCross, win.nZero};
+      }
+    } catch (...) {
+      std::scoped_lock const lock{errorMutex};
+      if (!error) { error = std::current_exception(); }
+      nextW = nWindows;
+    }
+  };
+  constexpr u32 PLAN_THREADS = 8;
+  u32 const nThreads = u32(std::min<u64>({nWindows, std::max(1u, std::thread::hardware_concurrency()), PLAN_THREADS}));
+  {
+    vector<std::jthread> helpers;
+    for (u32 i = 1; i < nThreads; ++i) { helpers.emplace_back(work); }
+    work();
+  }   // the helpers join here
+  if (error) { std::rethrow_exception(error); }
+
+  plan.windowNeeded.reserve(nWindows);
+  for (const Counts& n : counts) {
+    plan.windowNeeded.push_back(u32(n.needed));
+    plan.nPrimes += n.primes;
+    plan.nPairs += n.pairs;
+    plan.nNeeded += n.needed;
+    plan.nCross += n.cross;
+    plan.nZero += n.zero;
   }
   assert(plan.nNeeded + plan.nPairs == plan.nPrimes);
   return plan;

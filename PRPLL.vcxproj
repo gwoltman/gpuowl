@@ -42,6 +42,7 @@
     <ClCompile Include=".\src\gpuid.cpp" />
     <ClCompile Include=".\src\Kernel.cpp" />
     <ClCompile Include=".\src\KernelCompiler.cpp" />
+    <ClCompile Include=".\src\KernelKey.cpp" />
     <ClCompile Include=".\src\log.cpp" />
     <ClCompile Include=".\src\main.cpp" />
     <ClCompile Include=".\src\md5.cpp" />

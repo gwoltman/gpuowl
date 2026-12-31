@@ -7,9 +7,13 @@
 #include <cassert>
 #include <cmath>
 #include <array>
+#include <atomic>
+#include <exception>
 #include <utility>
 #include <limits>
+#include <mutex>
 #include <numbers>
+#include <thread>
 
 namespace pm1 {
 
@@ -276,6 +280,129 @@ constexpr double PAIR_F[][21] = {
 
 double phiRatio(u32 D) { return double(D) / (2.0 * stage2TableSize(D, D / 2)); }    // D / phi(D)
 
+// pairedFractionAt in two halves, so that a sweep computes each once:  the rho row and the L column, each a cell of the table and the
+// fraction of the way across it (bilinear in rho and ln L, clamped to the table)
+struct PairCell { int i; double f; };
+
+PairCell cellOf(const double* xs, int n, double x) {
+  if (x <= xs[0]) { return {0, 0.0}; }
+  if (x >= xs[n - 1]) { return {n - 2, 1.0}; }
+  int const j = int(std::upper_bound(xs, xs + n, x) - xs) - 1;
+  return {j, (x - xs[j]) / (xs[j + 1] - xs[j])};
+}
+
+PairCell pairRow(double rho) { return cellOf(PAIR_RHO, int(std::size(PAIR_RHO)), rho); }
+
+PairCell pairColumn(double L) {
+  constexpr int NL = int(std::size(PAIR_L));
+  static const auto lnL = [] {
+    std::array<double, NL> a{};
+    for (int k = 0; k < NL; ++k) { a[k] = log(PAIR_L[k]); }
+    return a;
+  }();
+  return cellOf(lnL.data(), NL, log(std::max(1.0, L)));
+}
+
+double pairedFractionCell(double rho, PairCell row, PairCell col) {
+  int const i = row.i, j = col.i;
+  double const fr = row.f, fl = col.f;
+  double const f0 = PAIR_F[i][j] * (1 - fl) + PAIR_F[i][j + 1] * fl;
+  double const f1 = PAIR_F[i + 1][j] * (1 - fl) + PAIR_F[i + 1][j + 1] * fl;
+  double f = f0 * (1 - fr) + f1 * fr;
+  // Below the table's rho (q beyond ~2^32 for D = 30) the fraction falls with rho:  at L = 1 it is rho itself
+  if (rho < PAIR_RHO[0]) { f *= rho / PAIR_RHO[0]; }
+  return std::clamp(f, 0.0, 1.0);
+}
+
+// stage2Items in three parts, so that chooseStage2's sweep over D and M computes each once:  the Simpson nodes in u = ln q (they depend
+// on (B1, B2] alone), their pairing rows (on D too), and the sum for one M (one column and an interpolation per node)
+constexpr int ITEM_NODES = 16;
+
+struct ItemNodes {
+  double h{};
+  std::array<double, ITEM_NODES + 1> u{}, g{};     // g:  the Simpson weight times e^u / u
+};
+
+ItemNodes itemNodes(double B1, double B2) {
+  ItemNodes n;
+  double const u0 = log(B1), u1 = log(B2);
+  n.h = (u1 - u0) / ITEM_NODES;
+  for (int i = 0; i <= ITEM_NODES; ++i) {
+    double const u = u0 + i * n.h;
+    n.u[i] = u;
+    n.g[i] = (i == 0 || i == ITEM_NODES ? 1 : (i % 2 ? 4 : 2)) * exp(u) / u;
+  }
+  return n;
+}
+
+struct ItemRows {
+  std::array<double, ITEM_NODES + 1> rho{};
+  std::array<PairCell, ITEM_NODES + 1> row{};
+};
+
+ItemRows itemRows(const ItemNodes& n, u32 D) {
+  ItemRows r;
+  double const c = phiRatio(D);
+  for (int i = 0; i <= ITEM_NODES; ++i) {
+    r.rho[i] = c / n.u[i];
+    r.row[i] = pairRow(r.rho[i]);
+  }
+  return r;
+}
+
+// A prime pairs with the fraction pairedFractionAt(rho(q), L) of the time; a pair is one item for two primes
+double itemsAt(const ItemNodes& n, const ItemRows& r, u32 D, u32 M) {
+  double const L = 2.0 * M / D;
+  PairCell const col = pairColumn(L);
+  double sum = 0;
+  for (int i = 0; i <= ITEM_NODES; ++i) { sum += n.g[i] * (1 - pairedFractionCell(r.rho[i], r.row[i], col) / 2); }
+  return sum * n.h / 3;
+}
+
+Stage2Choice estimateWith(u64 B1, u64 B2, u32 D, u32 M, double items) {
+  Stage2Choice c{.D = D, .M = M, .tableSize = stage2TableSize(D, M)};
+  c.items = items;
+  c.kSteps = double(B2 - B1) / D + 1;
+  c.tableSteps = double((M + 1) / 2);
+  c.cost = c.items + K_STEP * c.kSteps + TABLE_ODD * c.tableSteps + TABLE_ENTRY * c.tableSize + SETUP;
+  return c;
+}
+
+// Calls f(i) for every i in [0, n), on up to BOUNDS_THREADS threads (this one too), each taking the next i not yet taken.  Called from
+// inside an f, it runs serially there:  the outer loop has the threads.  The callers keep the results by i and go over them in order
+// afterwards, so the result does not depend on the threads.
+constexpr u32 BOUNDS_THREADS = 8;
+thread_local bool inParallelFor = false;
+
+template<typename F>
+void parallelFor(size_t n, F&& f) {
+  size_t const nThreads = std::min<size_t>({n, std::max(1u, std::thread::hardware_concurrency()), BOUNDS_THREADS});
+  if (inParallelFor || nThreads <= 1) {
+    for (size_t i = 0; i < n; ++i) { f(i); }
+    return;
+  }
+  std::atomic<size_t> next{0};
+  std::exception_ptr error;
+  std::mutex errorMutex;
+  auto const work = [&] {
+    inParallelFor = true;
+    try {
+      for (size_t i; (i = next++) < n; ) { f(i); }
+    } catch (...) {
+      std::scoped_lock const lock{errorMutex};
+      if (!error) { error = std::current_exception(); }
+      next = n;
+    }
+    inParallelFor = false;
+  };
+  {
+    vector<std::jthread> helpers;
+    for (size_t i = 1; i < nThreads; ++i) { helpers.emplace_back(work); }
+    work();
+  }   // the helpers join here
+  if (error) { std::rethrow_exception(error); }
+}
+
 } // namespace
 
 FactorProb factorProbability(double exponent, double tfBits, double B1, double B2) {
@@ -363,44 +490,12 @@ double stage1Cost(double B1, const Stage1Model& model) {
 
 double gcdCost(double exponent) { return GCD_FIXED + exponent * GCD_PER_BIT; }
 
-double pairedFractionAt(double rho, double L) {
-  constexpr int NR = sizeof(PAIR_RHO) / sizeof(PAIR_RHO[0]), NL = sizeof(PAIR_L) / sizeof(PAIR_L[0]);
-  static const auto lnL = [] {
-    std::array<double, NL> a{};
-    for (int k = 0; k < NL; ++k) { a[k] = log(PAIR_L[k]); }
-    return a;
-  }();
-  // Bilinear in (rho, ln L), clamped to the table
-  auto const at = [](const double* xs, int n, double x, int* i) {
-    if (x <= xs[0]) { *i = 0; return 0.0; }
-    if (x >= xs[n - 1]) { *i = n - 2; return 1.0; }
-    int const j = int(std::upper_bound(xs, xs + n, x) - xs) - 1;
-    *i = j;
-    return (x - xs[j]) / (xs[j + 1] - xs[j]);
-  };
-  int i = 0, j = 0;
-  double const fr = at(PAIR_RHO, NR, rho, &i);
-  double const fl = at(lnL.data(), NL, log(std::max(1.0, L)), &j);
-  double const f0 = PAIR_F[i][j] * (1 - fl) + PAIR_F[i][j + 1] * fl;
-  double const f1 = PAIR_F[i + 1][j] * (1 - fl) + PAIR_F[i + 1][j + 1] * fl;
-  double f = f0 * (1 - fr) + f1 * fr;
-  // Below the table's rho (q beyond ~2^32 for D = 30) the fraction falls with rho:  at L = 1 it is rho itself
-  if (rho < PAIR_RHO[0]) { f *= rho / PAIR_RHO[0]; }
-  return std::clamp(f, 0.0, 1.0);
-}
+double pairedFractionAt(double rho, double L) { return pairedFractionCell(rho, pairRow(rho), pairColumn(L)); }
 
 double stage2Items(double B1, double B2, u32 D, u32 M) {
-  // A prime pairs with the fraction pairedFractionAt(rho(q), L) of the time; a pair is one item for two primes
   if (B2 <= B1) { return 0; }
-  double const c = phiRatio(D), L = 2.0 * M / D;
-  constexpr int N = 16;
-  double const u0 = log(B1), u1 = log(B2), h = (u1 - u0) / N;
-  double sum = 0;
-  for (int i = 0; i <= N; ++i) {
-    double const u = u0 + i * h;
-    sum += (i == 0 || i == N ? 1 : (i % 2 ? 4 : 2)) * exp(u) / u * (1 - pairedFractionAt(c / u, L) / 2);
-  }
-  return sum * h / 3;
+  ItemNodes const n = itemNodes(B1, B2);
+  return itemsAt(n, itemRows(n, D), D, M);
 }
 
 double pairedFraction(double B1, double B2, u32 D, u32 M) {
@@ -409,18 +504,14 @@ double pairedFraction(double B1, double B2, u32 D, u32 M) {
 }
 
 Stage2Choice stage2Estimate(u64 B1, u64 B2, u32 D, u32 M) {
-  Stage2Choice c{.D = D, .M = M, .tableSize = stage2TableSize(D, M)};
-  c.items = stage2Items(double(B1), double(B2), D, M);
-  c.kSteps = double(B2 - B1) / D + 1;
-  c.tableSteps = double((M + 1) / 2);
-  c.cost = c.items + K_STEP * c.kSteps + TABLE_ODD * c.tableSteps + TABLE_ENTRY * c.tableSize + SETUP;
-  return c;
+  return estimateWith(B1, B2, D, M, stage2Items(double(B1), double(B2), D, M));
 }
 
 Stage2Choice chooseStage2(u64 B1, u64 B2, u64 maxN, u32 onlyD) {
   Stage2Choice best{};
   if (B2 <= B1) { return best; }
   double const nPrimes = primesBetween(double(B1), double(B2));
+  ItemNodes const nodes = itemNodes(double(B1), double(B2));
   for (u32 D : onlyD ? vector<u32>{onlyD} : stage2Ds()) {
     if (D % 2 || !stage2DFits(D, B1)) { continue; }
     u32 const Mmax = stage2MaxM(D, maxN);
@@ -430,9 +521,10 @@ Stage2Choice chooseStage2(u64 B1, u64 B2, u64 maxN, u32 onlyD) {
     if (best.D && nPrimes / 2 + K_STEP * kSteps + TABLE_ODD * (D / 4) >= best.cost) { continue; }
     // M from D/2 by steps of sqrt(2) up to the memory's M; no use beyond the range (a pair is at most B2 - B1 apart) or 2^24
     u32 const top = u32(std::min<u64>({Mmax, std::max<u64>(D / 2, (B2 - B1) / 2 + 1), u64(1) << 24}));
+    ItemRows const rows = itemRows(nodes, D);
     for (double m = D / 2.0; ; m *= std::numbers::sqrt2) {
       u32 const M = u32(std::min(m, double(top)));
-      Stage2Choice const c = stage2Estimate(B1, B2, D, M);
+      Stage2Choice const c = estimateWith(B1, B2, D, M, itemsAt(nodes, rows, D, M));
       if (!best.D || c.cost < best.cost) { best = c; }
       if (M >= top) { break; }
     }
@@ -441,9 +533,10 @@ Stage2Choice chooseStage2(u64 B1, u64 B2, u64 maxN, u32 onlyD) {
   if (best.D) {
     u32 const D = best.D, M0 = best.M;
     u32 const top = u32(std::min<u64>({stage2MaxM(D, maxN), std::max<u64>(D / 2, (B2 - B1) / 2 + 1), u64(1) << 24}));
+    ItemRows const rows = itemRows(nodes, D);
     for (int i = -3; i <= 3; ++i) {
       u32 const M = u32(std::clamp(M0 * exp2(i / 8.0), D / 2.0, double(top)));
-      Stage2Choice const c = stage2Estimate(B1, B2, D, M);
+      Stage2Choice const c = estimateWith(B1, B2, D, M, itemsAt(nodes, rows, D, M));
       if (c.cost < best.cost) { best = c; }
     }
   }
@@ -516,16 +609,20 @@ double goldenMax(double lo, double hi, F&& f, int steps) {
   return fa < fb ? b : a;
 }
 
-// The best B2 for B1:  B2 = B1 (no stage 2), or B2 = B1 * ratio on a grid in log(ratio) up to MAX_B2, refined around the best grid point
+// The best B2 for B1:  B2 = B1 (no stage 2), or B2 = B1 * ratio on a grid in log(ratio) up to MAX_B2 (evaluated in parallel), refined
+// around the best grid point
 Bounds bestB2(u64 exponent, double tfBits, double testsSaved, u64 B1, u64 maxN, const Stage1Model& model) {
   Bounds best = evaluateBounds(exponent, tfBits, testsSaved, B1, B1, maxN, model);
   if (maxN < stage2MinTable() || B1 >= MAX_B2) { return best; }
   constexpr double STEP = 1.2, MAX_RATIO = 10000;
   double const top = std::min(double(B1) * MAX_RATIO, double(MAX_B2));
   double bestX = 0;
-  for (double x = log(double(B1) * 1.5); x <= log(top) + 1e-9; x += log(STEP)) {
-    Bounds const b = evaluateBounds(exponent, tfBits, testsSaved, B1, u64(exp(x)), maxN, model);
-    if (b.savings > best.savings) { best = b; bestX = x; }
+  vector<double> xs;
+  for (double x = log(double(B1) * 1.5); x <= log(top) + 1e-9; x += log(STEP)) { xs.push_back(x); }
+  vector<Bounds> grid(xs.size());
+  parallelFor(xs.size(), [&](size_t i) { grid[i] = evaluateBounds(exponent, tfBits, testsSaved, B1, u64(exp(xs[i])), maxN, model); });
+  for (size_t i = 0; i < xs.size(); ++i) {
+    if (grid[i].savings > best.savings) { best = grid[i]; bestX = xs[i]; }
   }
   if (!bestX) { return best; }
   auto const at = [&](double x) { return evaluateBounds(exponent, tfBits, testsSaved, B1, u64(exp(std::min(x, log(top)))), maxN, model); };
@@ -545,11 +642,15 @@ Bounds chooseBounds(u64 exponent, double tfBits, double testsSaved, u64 maxN, co
   // B1 on a grid in log(B1) from p / 100000 to p / 10 (as mprime's search, which starts at p / 3300 and goes up), each with its best B2
   constexpr double STEP = 1.25;
   double const lo = std::max(double(MIN_B1), exponent / 1e5), hi = std::max(lo * 2, exponent / 10.0);
+  // The grid points are independent of each other:  evaluated in parallel, each B1's B2 search on one thread
   Bounds best{};
   double bestX = 0;
-  for (double x = log(lo); x <= log(hi) + 1e-9; x += log(STEP)) {
-    Bounds const b = bestB2(exponent, tfBits, testsSaved, u64(exp(x)), maxN, model);
-    if (!best.B1 || b.savings > best.savings) { best = b; bestX = x; }
+  vector<double> xs;
+  for (double x = log(lo); x <= log(hi) + 1e-9; x += log(STEP)) { xs.push_back(x); }
+  vector<Bounds> grid(xs.size());
+  parallelFor(xs.size(), [&](size_t i) { grid[i] = bestB2(exponent, tfBits, testsSaved, u64(exp(xs[i])), maxN, model); });
+  for (size_t i = 0; i < xs.size(); ++i) {
+    if (!best.B1 || grid[i].savings > best.savings) { best = grid[i]; bestX = xs[i]; }
   }
   auto const at = [&](double x) { return bestB2(exponent, tfBits, testsSaved, std::max(MIN_B1, u64(exp(x))), maxN, model); };
   double const x = goldenMax(bestX - log(STEP), bestX + log(STEP), [&](double x) { return at(x).savings; }, 12);

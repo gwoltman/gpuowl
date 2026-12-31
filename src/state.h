@@ -10,6 +10,8 @@
 
 vector<u32> compactBits(const vector<Word> &dataVect, u64 E);
 vector<Word> expandBits(const vector<u32> &compactBits, u32 N, u64 E);
+// The same words as two 32-bit integers per Word, the format of the GPU buffers when FFTConfig::WordSize is 4
+vector<Word> expandBitsPacked(const vector<u32> &compactBits, u32 N, u64 E);
 
 // Rewrite balanced words (each in [-2^(b-1), 2^(b-1))) the way the kernels with ZEROMEAN do (carryutil.cl): the word at index p whose tie
 // bit zmLb(p) is 1 is in (-2^(b-1), 2^(b-1)] instead.  The value mod 2^E - 1 does not change.

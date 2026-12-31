@@ -1,5 +1,6 @@
 #include "KernelCompiler.h"
 #include "Context.h"
+#include "KernelKey.h"
 #include "Sha3Hash.h"
 #include "log.h"
 #include "timeutil.h"
@@ -9,11 +10,13 @@
 #include <cassert>
 #include <cctype>
 #include <cinttypes>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <future>
 #include <semaphore>
 #include <thread>
+#include <tuple>
 #include <algorithm>
 #include <utility>
 #include <filesystem>
@@ -148,6 +151,12 @@ static bool runtimeSavesTemps() {
 #endif
 }
 
+// Whether the environment gives the OpenCL compiler macros that KernelSources doesn't see
+static bool environmentDefines() {
+  return std::ranges::any_of(initializer_list<const char*>{"AMD_OCL_BUILD_OPTIONS", "AMD_OCL_BUILD_OPTIONS_APPEND", "POCL_EXTRA_BUILD_FLAGS"},
+                             [](const char* var) { const char* const val = getenv(var); return val && (strstr(val, "-D") || strstr(val, "-U")); });
+}
+
 // Where -v 10 saves each kernel's assembly (AMD) or PTX (CUDA), rather than in the working directory
 static const char KERNEL_DUMP_DIR[] = "kernel-dump";
 
@@ -276,6 +285,19 @@ KernelCompiler::KernelCompiler(const Args& args, const Context* context, const s
   }
   contextHash = std::move(hasher).finish()[0];
   // log("OpenCL %d files, hash %016" PRIx64 "\n", n, contextHash);
+
+  if (useMemCache && !gcdBundle && !environmentDefines()) {
+    // The same files in every KernelCompiler of a process, so they are parsed once
+#ifdef CUDA_BACKEND
+    static const KernelSources parsed{files, clNames[0]};
+#elif defined(METAL_BACKEND)
+    static const KernelSources parsed{files, "", "-DNO_INT128=1 -DMETAL_BACKEND=1 -DNO_ASM=1"};   // as compileOpenCLToMSL passes them
+#else
+    static const KernelSources parsed{files};
+#endif
+    sources = &parsed;
+    hwHash = SHA3::hash(hw)[0];
+  }
 }
 
 #ifndef CUDA_BACKEND
@@ -540,14 +562,68 @@ static string takeRegLimit(const string& args, int& maxRegs, int& minBlocks, boo
 }
 #endif
 
-// The tuners build a Gpu for every FFT and setting they time, and many of those compile kernels with exactly the same source and
-// defines as an earlier one (in a -tune config phase about 30% of the compiles).  So while tuning, the binaries of this process's
-// compiles are kept in memory and loaded from there, keyed by the options that the kernel uses (sharedKey):  most settings and variants
-// change only one or two of the kernels.  Bounded: past the limit new binaries are simply not kept.
-static std::mutex memCacheMutex;
-static std::map<u64, string> memCache;
-static size_t memCacheBytes = 0;
-static constexpr size_t MEM_CACHE_LIMIT = size_t(1) << 30;
+// The tuners build a Gpu for every FFT and setting they time, and most of the kernels of one are the same as an earlier one's:  a
+// setting changes a few kernels, although all are compiled with it.  So while tuning, the binaries of this process's compiles are kept
+// in memory and loaded from there, each under two keys:  what the compiler saw (see KernelSources), and the options that the kernel uses
+// (sharedKey).  The first finds more by far (in replays of the compiles of a -tune, 40% fewer were left than with the second alone).  The
+// second still finds a few that the first can't, where an option is named in the source but makes no difference to the kernel.
+// Bounded:  past the limit new binaries are simply not kept.  A kernel that another thread is compiling (-tune workers=N builds the same
+// Gpu N times) is waited for, not compiled again.
+namespace {
+
+class MemCache {
+  static constexpr size_t LIMIT = size_t(1) << 30;
+  std::mutex mut;
+  std::condition_variable compiled;
+  std::map<u64, std::shared_ptr<const string>> binaries;
+  std::set<u64> compiling;
+  size_t bytes = 0;
+
+public:
+  // The right to compile a kernel;  the other threads that want it wait until this is gone
+  class Claim {
+    MemCache* cache = nullptr;
+    u64 key = 0;
+  public:
+    Claim() = default;
+    Claim(MemCache* cache, u64 key) : cache{cache}, key{key} {}
+    Claim(Claim&& o) noexcept : cache{std::exchange(o.cache, nullptr)}, key{o.key} {}
+    Claim& operator=(Claim&& o) noexcept { std::swap(cache, o.cache); std::swap(key, o.key); return *this; }
+    ~Claim() {
+      if (!cache) { return; }
+      { std::lock_guard const lock{cache->mut}; cache->compiling.erase(key); }
+      cache->compiled.notify_all();
+    }
+  };
+
+  // The binary under either key, or a claim to compile it.  A waiter holds one of KernelCompiler::load's slots, but so does the one it
+  // waits for.
+  pair<std::shared_ptr<const string>, Claim> find(u64 key, u64 key2) {
+    std::unique_lock lock{mut};
+    compiled.wait(lock, [&] { return !compiling.contains(key); });
+    for (u64 const k : {key, key2}) {
+      if (auto it = binaries.find(k); it != binaries.end()) {
+        auto const binary = it->second;
+        for (u64 const other : {key, key2}) { binaries.try_emplace(other, binary); }
+        return {binary, Claim{}};
+      }
+    }
+    compiling.insert(key);
+    return {nullptr, Claim{this, key}};
+  }
+
+  void add(u64 key, u64 key2, string&& binary) {
+    std::lock_guard const lock{mut};
+    if (binary.empty() || bytes + binary.size() > LIMIT) { return; }
+    bytes += binary.size();
+    auto const kept = std::make_shared<const string>(std::move(binary));
+    for (u64 const k : {key, key2}) { binaries.try_emplace(k, kept); }
+  }
+};
+
+MemCache memCache;
+
+}
 
 // Which kernels use an option, by group.  Only the options and kernels listed here share binaries:  every kernel depends on an option that
 // is not in the table, and a kernel in no group (transposeIn, isEqual ...) on all the options.  So a new option costs compiles until it is
@@ -584,7 +660,7 @@ static u32 groupsUsing(string_view option) {
   return it == table.end() ? ALL : it->second;
 }
 
-// The key a kernel's binary has in memCache:  the kernel and the options it uses.  (The sources and the device are the same all through a tune.)
+// The second key of a kernel's binary in memCache:  the kernel and the options it uses.  (The sources and the device are the same all through a tune.)
 u64 KernelCompiler::sharedKey(const string& fileName, const string& kernelName, const string& args) const {
   string const all = baseArgs + ' ' + args + ' ';
   u32 const group = kernelGroup(kernelName);
@@ -634,15 +710,17 @@ KernelHolder KernelCompiler::loadAux(const string& fileName, const string& kerne
     program = loadBinary(context, deviceId, cacheFile);
   }
 
-  u64 const memKey = !program && useMemCache ? sharedKey(fileName, kernelName, compileArgs) : key;
+  u64 memKey = key, memKey2 = key;
+  MemCache::Claim claim;
   if (!program && useMemCache) {
-    string bytes;
-    {
-      std::lock_guard lock{memCacheMutex};
-      if (auto it = memCache.find(memKey); it != memCache.end()) { bytes = it->second; }
+    memKey = memKey2 = sharedKey(fileName, kernelName, compileArgs);
+    if (sources) {
+      if (auto const seen = sources->hash(fileName, baseArgs + ' ' + compileArgs)) { memKey = SHA3::hash(hwHash, (*seen)[0], (*seen)[1], fileName, kernelName)[0]; }
     }
-    if (!bytes.empty()) {
-      program = loadBinaryBytes(context, deviceId, bytes, kernelName);
+    std::shared_ptr<const string> binary;
+    tie(binary, claim) = memCache.find(memKey, memKey2);
+    if (binary) {
+      program = loadBinaryBytes(context, deviceId, *binary, kernelName);
       // Not saved for -cache, should it be new there:  what production loads was always compiled with its own options
     }
   }
@@ -668,12 +746,8 @@ KernelHolder KernelCompiler::loadAux(const string& fileName, const string& kerne
   }
 
   if (!fromCache && useMemCache) {
-    string bytes = getBinary(program.get());
-    std::lock_guard lock{memCacheMutex};
-    if (memCacheBytes + bytes.size() <= MEM_CACHE_LIMIT) {
-      memCacheBytes += bytes.size();
-      memCache.emplace(memKey, std::move(bytes));
-    }
+    memCache.add(memKey, memKey2, getBinary(program.get()));
+    claim = {};      // the threads that wait for this kernel can load it
   }
 
 #ifdef CUDA_BACKEND

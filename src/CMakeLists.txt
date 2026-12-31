@@ -15,6 +15,7 @@ add_executable(prpll
   gpuid.cpp
   version.cpp
   KernelCompiler.cpp
+  KernelKey.cpp
   Kernel.cpp
   Saver.cpp
   Queue.cpp
