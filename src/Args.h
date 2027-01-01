@@ -49,6 +49,11 @@ public:
   [[nodiscard]] static bool isRadixKey(const string& k) { return k == "256RADIX8_W" || k == "256RADIX8_H"; }
   [[nodiscard]] bool radix8At256(bool height) const;
   void setBpwRadix8() const;          // Tells FFTConfig::maxBpw.  To be called when one of the two flags changes
+  // -use WEAVE=1 to 4 and INPLACE, TILE64, TILE32 each set the in-place memory layout.  To be called before uses are put over flags:  erases
+  // from flags the one of the two that uses override.  Keys in keep are not erased.
+  static void overrideLayout(std::map<string, string>& flags, const vector<KeyVal>& uses, const std::set<string>& keep = {});
+  static bool isLayoutKey(const string& k) { return k == "INPLACE" || k == "INPLACE64" || k == "INPLACE32" || k == "TILE64" || k == "TILE32"; }
+  static string weaveTile64(const string& weave) { return weave == "1" || weave == "2" ? "8" : "16"; }   // The TILE64 of a WEAVE (TILE32 is 16)
   // A copy of these args with a tune.txt line's -use settings for one FFT applied on top of config.txt, but not over the command line.
   [[nodiscard]] Args withFftUses(const string& fftSpec, const vector<KeyVal>& uses, bool doLog = true) const;
   [[nodiscard]] u32 getProofPow(u64 exponent) const;

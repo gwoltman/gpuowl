@@ -699,6 +699,37 @@ void OVERLOAD writeCarryFusedLines(T2_F2_GF31_GF61 *u, P(T2_F2_GF31_GF61) out, u
 // workgroup's WMUL lines are SIZEBLK apart, so readCarryFusedLines splits each address into a part that is the same for the whole
 // workgroup (scalar registers on AMD) and a part that depends only on the local id.  That saves ALU ops and keeps the address out of
 // the vector registers that carryFused needs for its FFT (84 VGPRs, 3 waves per SIMD on gfx906, instead of 85 and 2 with INPLACE=1).
+//
+// WEAVE=1 to 4 (from PR #278, nVidia only) store INPLACE=1's tiles in another order.  INPLACE=1 stores, for each of the TILE lanes of a block of
+// TILE tail lines, all of the SMALL_HEIGHT / TILE runs of TILE values one after the other (swizzled).  WEAVE stores for each lane WK * WJ runs:
+// those of WK blocks that are neighbors in WIDTH and of WJ runs that are neighbors in SMALL_HEIGHT.  So WK x WJ tiles share
+// WK * WJ * TILE * TILE consecutive values, carryFused finds WK * TILE consecutive values of its line together, and a tail line is in pieces.
+// With WEAVE_SLAB the MIDDLE rows of WK blocks are adjacent, not WIDTH lines apart.  Each WEAVE comes with its tiles, set by Gpu.cpp (weaveTile64):
+//      WEAVE   TILE64  TILE32  WK  WJ  WEAVE_SLAB
+//      1       8       16      2   4   0
+//      2       8       16      1   8   0
+//      3       16      16      4   4   0
+//      4       16      16      4   4   1
+// These were the fastest of many on a TITAN V and an RTX 5080, by up to 4%.  Pads, a swizzle, or interleaving the MIDDLE rows did not help.  On a
+// Radeon VII all of them were slower than INPLACE=0, 1 and 3.
+#if WEAVE
+#if INPLACE64 != 1 || INPLACE32 != 1
+#error WEAVE needs INPLACE=1
+#endif
+#if WEAVE == 1
+#define WK 2u
+#define WJ 4u
+#elif WEAVE == 2
+#define WK 1u
+#define WJ 8u
+#elif WEAVE == 3 || WEAVE == 4
+#define WK 4u
+#define WJ 4u
+#else
+#error WEAVE must be 0 to 4
+#endif
+#define WEAVE_SLAB (WEAVE == 4)
+#endif
 
 #ifdef T2_GF61
 
@@ -733,6 +764,21 @@ void OVERLOAD writeCarryFusedLines(T2_F2_GF31_GF61 *u, P(T2_F2_GF31_GF61) out, u
 #define SWIZ(a,m) ((m) ^ (a))                                  // Swizzle 16 rows (remove "^ (a)" to turn swizzling off)
 #endif
 
+// WIDX(w) is where the block of TILE tail lines w starts
+#if WEAVE
+#undef SIZEBLK
+#undef SIZEW
+#undef SIZEM
+#undef SWIZ
+#define SIZEBLK (WK * WJ * TILE64)
+#define SIZEW   (SMALL_HEIGHT * TILE64 * (WEAVE_SLAB ? MIDDLE : 1))
+#define SIZEM   (SMALL_HEIGHT * (WEAVE_SLAB ? WK * TILE64 : WIDTH))
+#define WIDX(w)   ((w) / WK * (WK * SIZEW) + (w) % WK * TILE64)
+#define SWIZ(a,m) ((m) / WJ * (WK * WJ * TILE64) + (m) % WJ * WK)
+#else
+#define WIDX(w)   ((w) * SIZEW)
+#endif
+
 //      me        ranges 0...WIDTH/NW-1 (multiples of BIG_HEIGHT)
 //      u[i]      ranges 0..NW-1 (big multiples of BIG_HEIGHT) 
 //      line      ranges 0...BIG_HEIGHT-1 (multiples of one)
@@ -741,7 +787,7 @@ void OVERLOAD writeCarryFusedLines(T2_F2_GF31_GF61 *u, P(T2_F2_GF31_GF61) out, u
 void OVERLOAD readCarryFusedLine(CP(T2_GF61) in, T2_GF61 *u, u32 line, u32 me) {
   u32 middle = line / SMALL_HEIGHT;     // Multiples of SMALL_HEIGHT
   line = line % SMALL_HEIGHT;           // Multiples of one
-  in += (me / TILE64 * SIZEW) + (middle * SIZEM) + (line % TILE64 * SIZEBLK) + SWIZ(line % TILE64, line / TILE64) * TILE64 + (me % TILE64);
+  in += WIDX(me / TILE64) + (middle * SIZEM) + (line % TILE64 * SIZEBLK) + SWIZ(line % TILE64, line / TILE64) * TILE64 + (me % TILE64);
   for (u32 i = 0; i < NW; ++i) { u[i] = FFTLOAD(&in[i * G_W / TILE64 * SIZEW]); }
 }
 
@@ -749,7 +795,7 @@ void OVERLOAD readCarryFusedLine(CP(T2_GF61) in, T2_GF61 *u, u32 line, u32 me) {
 void OVERLOAD writeCarryFusedLine(T2_GF61 *u, P(T2_GF61) out, u32 line, u32 me) {  // me is multiples of BIG_HEIGHT
   u32 middle = line / SMALL_HEIGHT;     // Multiples of SMALL_HEIGHT
   line = line % SMALL_HEIGHT;           // Multiples of one
-  out += (me / TILE64 * SIZEW) + (middle * SIZEM) + (line % TILE64 * SIZEBLK) + SWIZ(line % TILE64, line / TILE64) * TILE64 + (me % TILE64);
+  out += WIDX(me / TILE64) + (middle * SIZEM) + (line % TILE64 * SIZEBLK) + SWIZ(line % TILE64, line / TILE64) * TILE64 + (me % TILE64);
   for (i32 i = 0; i < NW; ++i) { FFTSTORE(&out[i * G_W / TILE64 * SIZEW], u[i]); }
 }
 
@@ -789,7 +835,7 @@ void OVERLOAD writeCarryFusedLines(T2_GF61 *u, P(T2_GF61) out, u32 gr, u32 me, u
 //      y         ranges 0...SMALL_HEIGHT-1 (multiples of one)
 
 void OVERLOAD readMiddleInLines(T2_GF61 *u, CP(T2_GF61) in, u32 y, u32 x, u32 j, u32 n) {
-  in += (x / TILE64 * SIZEW) + (y % TILE64 * SIZEBLK) + (SWIZ(y % TILE64, y / TILE64) * TILE64) + (x % TILE64);
+  in += WIDX(x / TILE64) + (y % TILE64 * SIZEBLK) + (SWIZ(y % TILE64, y / TILE64) * TILE64) + (x % TILE64);
   for (i32 k = 0; k < MIDDLE / n; ++k) { i32 i = j + n * k; u[k] = FFTLOAD(&in[MIDDLE_IN_INDEX(i, y) * SIZEM]); }
 }
 void OVERLOAD readMiddleInLine(T2_GF61 *u, CP(T2_GF61) in, u32 y, u32 x) { readMiddleInLines(u, in, y, x, 0, 1); }
@@ -797,7 +843,7 @@ void OVERLOAD readMiddleInLine(T2_GF61 *u, CP(T2_GF61) in, u32 y, u32 x) { readM
 // NOTE:  writeMiddleInLine uses the same definition of x,y as readMiddleInLine.  Caller transposes 16x16 blocks of FFT data before calling writeMiddleInLine.
 void OVERLOAD writeMiddleInLines(P(T2_GF61) out, T2_GF61 *u, u32 y, u32 x, u32 j, u32 n)
 {
-  out += (x / TILE64 * SIZEW) + (y % TILE64 * SIZEBLK) + (SWIZ(y % TILE64, y / TILE64) * TILE64) + (x % TILE64);
+  out += WIDX(x / TILE64) + (y % TILE64 * SIZEBLK) + (SWIZ(y % TILE64, y / TILE64) * TILE64) + (x % TILE64);
   for (i32 k = 0; k < MIDDLE / n; ++k) { i32 i = j + n * k; FFTSTORE(&out[i * SIZEM], u[k]); }
 }
 void OVERLOAD writeMiddleInLine(P(T2_GF61) out, T2_GF61 *u, u32 y, u32 x) { writeMiddleInLines(out, u, y, x, 0, 1); }
@@ -822,7 +868,7 @@ void OVERLOAD readTailFusedLine(CP(T2_GF61) in, T2_GF61 *u, u32 line, u32 me) {
   }
   u32 width = line % WIDTH;            // Multiples of BIG_HEIGHT
   u32 middle = line / WIDTH;           // Multiples of SMALL_HEIGHT
-  in += (width / TILE64 * SIZEW) + (middle * SIZEM) + (width % TILE64 * SIZEBLK) + (me % TILE64);
+  in += WIDX(width / TILE64) + (middle * SIZEM) + (width % TILE64 * SIZEBLK) + (me % TILE64);
   for (i32 i = 0; i < NH; ++i) { u[i] = FFTLOAD(&in[SWIZ(width % TILE64, (i * SMALL_HEIGHT / NH + me) / TILE64) * TILE64]); }
 }
 
@@ -834,7 +880,7 @@ void OVERLOAD writeTailFusedLine(T2_GF61 *u, P(T2_GF61) out, u32 line, u32 me) {
   }
   u32 width = line % WIDTH;            // Multiples of BIG_HEIGHT
   u32 middle = line / WIDTH;           // Multiples of SMALL_HEIGHT
-  out += (width / TILE64 * SIZEW) + (middle * SIZEM) + (width % TILE64 * SIZEBLK) + (me % TILE64);
+  out += WIDX(width / TILE64) + (middle * SIZEM) + (width % TILE64 * SIZEBLK) + (me % TILE64);
   for (i32 i = 0; i < NH; ++i) { FFTSTORE(&out[SWIZ(width % TILE64, (i * SMALL_HEIGHT / NH + me) / TILE64) * TILE64], u[i]); }
 }
 
@@ -847,7 +893,7 @@ void OVERLOAD writeTailFusedLine(T2_GF61 *u, P(T2_GF61) out, u32 line, u32 me) {
 //      y         ranges 0...WIDTH-1 (multiples of BIG_HEIGHT)
 
 void OVERLOAD readMiddleOutLines(T2_GF61 *u, CP(T2_GF61) in, u32 y, u32 x, u32 j, u32 n) {
-  in += (y / TILE64 * SIZEW) + (y % TILE64 * SIZEBLK) + (SWIZ(y % TILE64, x / TILE64) * TILE64) + (x % TILE64);
+  in += WIDX(y / TILE64) + (y % TILE64 * SIZEBLK) + (SWIZ(y % TILE64, x / TILE64) * TILE64) + (x % TILE64);
   for (i32 k = 0; k < MIDDLE / n; ++k) { i32 i = j + n * k; u[k] = FFTLOAD(&in[i * SIZEM]); }
 }
 void OVERLOAD readMiddleOutLine(T2_GF61 *u, CP(T2_GF61) in, u32 y, u32 x) { readMiddleOutLines(u, in, y, x, 0, 1); }
@@ -858,7 +904,7 @@ void OVERLOAD readMiddleOutLine(T2_GF61 *u, CP(T2_GF61) in, u32 y, u32 x) { read
 void OVERLOAD writeMiddleOutLines(P(T2_GF61) out, T2_GF61 *u, u32 y, u32 x, u32 j, u32 n)
 {
   u32 xs = x / TILE64 * TILE64 + y % TILE64;
-  out += (y / TILE64 * SIZEW) + (y % TILE64 * SIZEBLK) + (SWIZ(y % TILE64, x / TILE64) * TILE64) + (x % TILE64);
+  out += WIDX(y / TILE64) + (y % TILE64 * SIZEBLK) + (SWIZ(y % TILE64, x / TILE64) * TILE64) + (x % TILE64);
   for (i32 k = 0; k < MIDDLE / n; ++k) { i32 i = j + n * k; FFTSTORE(&out[MIDDLE_IN_INDEX(i, xs) * SIZEM], u[k]); }
 }
 void OVERLOAD writeMiddleOutLine(P(T2_GF61) out, T2_GF61 *u, u32 y, u32 x) { writeMiddleOutLines(out, u, y, x, 0, 1); }
@@ -904,6 +950,21 @@ void OVERLOAD writeMiddleOutLine(P(T2_GF61) out, T2_GF61 *u, u32 y, u32 x) { wri
 #define SWIZ32(a,m) ((m) ^ (a))                                // Swizzle 16 rows (remove "^ (a)" to turn swizzling off)
 #endif
 
+// WIDX32(w) is where the block of TILE tail lines w starts
+#if WEAVE
+#undef SIZEBLK32
+#undef SIZEW32
+#undef SIZEM32
+#undef SWIZ32
+#define SIZEBLK32 (WK * WJ * TILE32)
+#define SIZEW32   (SMALL_HEIGHT * TILE32 * (WEAVE_SLAB ? MIDDLE : 1))
+#define SIZEM32   (SMALL_HEIGHT * (WEAVE_SLAB ? WK * TILE32 : WIDTH))
+#define WIDX32(w)   ((w) / WK * (WK * SIZEW32) + (w) % WK * TILE32)
+#define SWIZ32(a,m) ((m) / WJ * (WK * WJ * TILE32) + (m) % WJ * WK)
+#else
+#define WIDX32(w)   ((w) * SIZEW32)
+#endif
+
 //      me        ranges 0...WIDTH/NW-1 (multiples of BIG_HEIGHT)
 //      u[i]      ranges 0..NW-1 (big multiples of BIG_HEIGHT) 
 //      line      ranges 0...BIG_HEIGHT-1 (multiples of one)
@@ -912,7 +973,7 @@ void OVERLOAD writeMiddleOutLine(P(T2_GF61) out, T2_GF61 *u, u32 y, u32 x) { wri
 void OVERLOAD readCarryFusedLine(CP(F2_GF31) in, F2_GF31 *u, u32 line, u32 me) {
   u32 middle = line / SMALL_HEIGHT;     // Multiples of SMALL_HEIGHT
   line = line % SMALL_HEIGHT;           // Multiples of one
-  in += (me / TILE32 * SIZEW32) + (middle * SIZEM32) + (line % TILE32 * SIZEBLK32) + SWIZ32(line % TILE32, line / TILE32) * TILE32 + (me % TILE32);
+  in += WIDX32(me / TILE32) + (middle * SIZEM32) + (line % TILE32 * SIZEBLK32) + SWIZ32(line % TILE32, line / TILE32) * TILE32 + (me % TILE32);
   for (u32 i = 0; i < NW; ++i) { u[i] = FFTLOAD(&in[i * G_W / TILE32 * SIZEW32]); }
 }
 
@@ -920,7 +981,7 @@ void OVERLOAD readCarryFusedLine(CP(F2_GF31) in, F2_GF31 *u, u32 line, u32 me) {
 void OVERLOAD writeCarryFusedLine(F2_GF31 *u, P(F2_GF31) out, u32 line, u32 me) {   // me is multiples of BIG_HEIGHT
   u32 middle = line / SMALL_HEIGHT;     // Multiples of SMALL_HEIGHT
   line = line % SMALL_HEIGHT;           // Multiples of one
-  out += (me / TILE32 * SIZEW32) + (middle * SIZEM32) + (line % TILE32 * SIZEBLK32) + SWIZ32(line % TILE32, line / TILE32) * TILE32 + (me % TILE32);
+  out += WIDX32(me / TILE32) + (middle * SIZEM32) + (line % TILE32 * SIZEBLK32) + SWIZ32(line % TILE32, line / TILE32) * TILE32 + (me % TILE32);
   for (i32 i = 0; i < NW; ++i) { FFTSTORE(&out[i * G_W / TILE32 * SIZEW32], u[i]); }
 }
 
@@ -958,7 +1019,7 @@ void OVERLOAD writeCarryFusedLines(F2_GF31 *u, P(F2_GF31) out, u32 gr, u32 me, u
 //      y         ranges 0...SMALL_HEIGHT-1 (multiples of one)
 
 void OVERLOAD readMiddleInLines(F2_GF31 *u, CP(F2_GF31) in, u32 y, u32 x, u32 j, u32 n) {
-  in += (x / TILE32 * SIZEW32) + (y % TILE32 * SIZEBLK32) + (SWIZ32(y % TILE32, y / TILE32) * TILE32) + (x % TILE32);
+  in += WIDX32(x / TILE32) + (y % TILE32 * SIZEBLK32) + (SWIZ32(y % TILE32, y / TILE32) * TILE32) + (x % TILE32);
   for (i32 k = 0; k < MIDDLE / n; ++k) { i32 i = j + n * k; u[k] = FFTLOAD(&in[MIDDLE_IN_INDEX(i, y) * SIZEM32]); }
 }
 void OVERLOAD readMiddleInLine(F2_GF31 *u, CP(F2_GF31) in, u32 y, u32 x) { readMiddleInLines(u, in, y, x, 0, 1); }
@@ -966,7 +1027,7 @@ void OVERLOAD readMiddleInLine(F2_GF31 *u, CP(F2_GF31) in, u32 y, u32 x) { readM
 // NOTE:  writeMiddleInLine uses the same definition of x,y as readMiddleInLine.  Caller transposes 16x16 blocks of FFT data before calling writeMiddleInLine.
 void OVERLOAD writeMiddleInLines(P(F2_GF31) out, F2_GF31 *u, u32 y, u32 x, u32 j, u32 n)
 {
-  out += (x / TILE32 * SIZEW32) + (y % TILE32 * SIZEBLK32) + (SWIZ32(y % TILE32, y / TILE32) * TILE32) + (x % TILE32);
+  out += WIDX32(x / TILE32) + (y % TILE32 * SIZEBLK32) + (SWIZ32(y % TILE32, y / TILE32) * TILE32) + (x % TILE32);
   for (i32 k = 0; k < MIDDLE / n; ++k) { i32 i = j + n * k; FFTSTORE(&out[i * SIZEM32], u[k]); }
 }
 void OVERLOAD writeMiddleInLine(P(F2_GF31) out, F2_GF31 *u, u32 y, u32 x) { writeMiddleInLines(out, u, y, x, 0, 1); }
@@ -991,7 +1052,7 @@ void OVERLOAD readTailFusedLine(CP(F2_GF31) in, F2_GF31 *u, u32 line, u32 me) {
   }
   u32 width = line % WIDTH;            // Multiples of BIG_HEIGHT
   u32 middle = line / WIDTH;           // Multiples of SMALL_HEIGHT
-  in += (width / TILE32 * SIZEW32) + (middle * SIZEM32) + (width % TILE32 * SIZEBLK32) + (me % TILE32);
+  in += WIDX32(width / TILE32) + (middle * SIZEM32) + (width % TILE32 * SIZEBLK32) + (me % TILE32);
   for (i32 i = 0; i < NH; ++i) { u[i] = FFTLOAD(&in[SWIZ32(width % TILE32, (i * SMALL_HEIGHT / NH + me) / TILE32) * TILE32]); }
 }
 
@@ -1003,7 +1064,7 @@ void OVERLOAD writeTailFusedLine(F2_GF31 *u, P(F2_GF31) out, u32 line, u32 me) {
   }
   u32 width = line % WIDTH;            // Multiples of BIG_HEIGHT
   u32 middle = line / WIDTH;           // Multiples of SMALL_HEIGHT
-  out += (width / TILE32 * SIZEW32) + (middle * SIZEM32) + (width % TILE32 * SIZEBLK32) + (me % TILE32);
+  out += WIDX32(width / TILE32) + (middle * SIZEM32) + (width % TILE32 * SIZEBLK32) + (me % TILE32);
   for (i32 i = 0; i < NH; ++i) { FFTSTORE(&out[SWIZ32(width % TILE32, (i * SMALL_HEIGHT / NH + me) / TILE32) * TILE32], u[i]); }
 }
 
@@ -1016,7 +1077,7 @@ void OVERLOAD writeTailFusedLine(F2_GF31 *u, P(F2_GF31) out, u32 line, u32 me) {
 //      y         ranges 0...WIDTH-1 (multiples of BIG_HEIGHT)
 
 void OVERLOAD readMiddleOutLines(F2_GF31 *u, CP(F2_GF31) in, u32 y, u32 x, u32 j, u32 n) {
-  in += (y / TILE32 * SIZEW32) + (y % TILE32 * SIZEBLK32) + (SWIZ32(y % TILE32, x / TILE32) * TILE32) + (x % TILE32);
+  in += WIDX32(y / TILE32) + (y % TILE32 * SIZEBLK32) + (SWIZ32(y % TILE32, x / TILE32) * TILE32) + (x % TILE32);
   for (i32 k = 0; k < MIDDLE / n; ++k) { i32 i = j + n * k; u[k] = FFTLOAD(&in[i * SIZEM32]); }
 }
 void OVERLOAD readMiddleOutLine(F2_GF31 *u, CP(F2_GF31) in, u32 y, u32 x) { readMiddleOutLines(u, in, y, x, 0, 1); }
@@ -1026,7 +1087,7 @@ void OVERLOAD readMiddleOutLine(F2_GF31 *u, CP(F2_GF31) in, u32 y, u32 x) { read
 void OVERLOAD writeMiddleOutLines(P(F2_GF31) out, F2_GF31 *u, u32 y, u32 x, u32 j, u32 n)
 {
   u32 xs = x / TILE32 * TILE32 + y % TILE32;
-  out += (y / TILE32 * SIZEW32) + (y % TILE32 * SIZEBLK32) + (SWIZ32(y % TILE32, x / TILE32) * TILE32) + (x % TILE32);
+  out += WIDX32(y / TILE32) + (y % TILE32 * SIZEBLK32) + (SWIZ32(y % TILE32, x / TILE32) * TILE32) + (x % TILE32);
   for (i32 k = 0; k < MIDDLE / n; ++k) { i32 i = j + n * k; FFTSTORE(&out[MIDDLE_IN_INDEX(i, xs) * SIZEM32], u[k]); }
 }
 void OVERLOAD writeMiddleOutLine(P(F2_GF31) out, F2_GF31 *u, u32 y, u32 x) { writeMiddleOutLines(out, u, y, x, 0, 1); }

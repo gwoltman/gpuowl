@@ -130,7 +130,7 @@ std::optional<u64> Args::parseExponent(const string& s) {
 }
 
 std::optional<std::set<string>> Args::retuneKeys(const string& val) {
-  std::set<string> const shortKeys{"INPLACE", "NTT_WEIGHT_TABLE", "TILE64", "TILE32", "MULTI_Q", "REGS", "WMUL", "L2PERSIST", "L1CUDA"};
+  std::set<string> const shortKeys{"INPLACE", "NTT_WEIGHT_TABLE", "TILE64", "TILE32", "WEAVE", "MULTI_Q", "REGS", "WMUL", "L2PERSIST", "L1CUDA"};
   if (val.empty() || val == "short") { return shortKeys; }
   if (val == "long") {
     std::set<string> keys = shortKeys;
@@ -138,7 +138,7 @@ std::optional<std::set<string>> Args::retuneKeys(const string& val) {
     keys.insert("LDSSWIZ");
     return keys;
   }
-  std::set<string> const known{"INPLACE", "NTT_WEIGHT_TABLE", "TILE64", "TILE32", "LDSSWIZ", "MULTI_Q", "REGS", "WMUL", "TAIL_KERNELS", "L2PERSIST", "L1CUDA"};
+  std::set<string> const known{"INPLACE", "NTT_WEIGHT_TABLE", "TILE64", "TILE32", "WEAVE", "LDSSWIZ", "MULTI_Q", "REGS", "WMUL", "TAIL_KERNELS", "L2PERSIST", "L1CUDA"};
   std::set<string> keys;
   for (const string& k : split(val, '+')) {
     if (!known.contains(k)) { return {}; }
@@ -176,7 +176,7 @@ static void checkTuneOptions(const string& options) {
     }
     if (pos != string::npos && key == "regs") {
       if (!Args::retuneKeys(s.substr(pos + 1))) {
-        log("-tune regs expects short, long or settings joined by '+' from INPLACE, NTT_WEIGHT_TABLE, TILE64, TILE32, LDSSWIZ, MULTI_Q, REGS, WMUL,"
+        log("-tune regs expects short, long or settings joined by '+' from INPLACE, NTT_WEIGHT_TABLE, TILE64, TILE32, WEAVE, LDSSWIZ, MULTI_Q, REGS, WMUL,"
             " TAIL_KERNELS, L2PERSIST and L1CUDA (found '%s')\n", s.substr(pos + 1).c_str());
         throw "-tune option value";
       }
@@ -298,10 +298,34 @@ void Args::setBpwRadix8() const {
   FFTShape::bpwRadix8H = radix8At256(true);
 }
 
+void Args::overrideLayout(std::map<string, string>& flags, const vector<KeyVal>& uses, const std::set<string>& keep) {
+  bool weave = false, weaveOff = false, layout = false;
+  for (const auto& [key, val] : uses) {
+    if (key == "WEAVE") { (val == "0" ? weaveOff : weave) = true; }
+    layout |= isLayoutKey(key);
+  }
+  std::erase_if(flags, [&](const auto& kv) {
+    return !keep.contains(kv.first) && (weave ? isLayoutKey(kv.first) : layout && !weaveOff && kv.first == "WEAVE");
+  });
+}
+
 Args Args::withFftUses(const string& fftSpec, const vector<KeyVal>& uses, bool doLog) const {
   Args ret{*this};
   string applied;
+  // The command line's memory layout, WEAVE or INPLACE and the tiles, also beats the other one of the line
+  auto const weave = flags.find("WEAVE");
+  bool const cmdlineWeave = cmdlineUses.contains("WEAVE") && weave != flags.end() && weave->second != "0";
+  bool const cmdlineLayout = !cmdlineWeave && std::ranges::any_of(cmdlineUses, isLayoutKey);
+  vector<KeyVal> lineUses;
   for (const auto& [key, val] : uses) {
+    if (!cmdlineUses.contains(key) && ((cmdlineWeave && isLayoutKey(key)) || (cmdlineLayout && key == "WEAVE"))) {
+      if (doLog) { log("%s: tune.txt %s=%s overridden by the command line's memory layout\n", fftSpec.c_str(), key.c_str(), val.c_str()); }
+      continue;
+    }
+    lineUses.emplace_back(key, val);
+  }
+  overrideLayout(ret.flags, lineUses, cmdlineUses);
+  for (const auto& [key, val] : lineUses) {
     if (cmdlineUses.contains(key)) {
       if (doLog && flags.at(key) != val) { log("%s: tune.txt %s=%s overridden by command line %s=%s\n", fftSpec.c_str(), key.c_str(), val.c_str(), key.c_str(), flags.at(key).c_str()); }
       continue;
@@ -538,6 +562,9 @@ R"(-use <define>      : comma separated list of defines for configuring openCL
                      address calculations, 256-byte runs; tuned on a Radeon
                      Pro VII).  Default 1 on nVidia, 2 on wave32 AMD (RDNA),
                      0 otherwise.
+  -use WEAVE=n     : nVidia only.  1 to 4 = alternative in-place memory layouts.
+                     They replace INPLACE, TILE64 and TILE32.  Default 0 = off.
+                     -tune finds the best one for each FFT.
   -use PAD=<val>   : insert pad bytes to possibly improve memory access
                      patterns.  Val is number of bytes to pad.
   -use MIDDLE_IN_LDS_TRANSPOSE=0|1
@@ -639,7 +666,8 @@ R"(-use <define>      : comma separated list of defines for configuring openCL
                      either is given): MULTI_Q (FFTs with more than one number
                      type; 2 for FP32+M31+M61 where 1 beats 0) and (CUDA) L2
                      persistence and L1CUDA, WMUL, INPLACE, the weight table
-                     and in-place tile sizes, and the register limits.
+                     and in-place tile sizes, (nVidia) WEAVE, and the
+                     register limits.
                      -tune does this for the FFTs it adds, and for NTTs that
                      were at most 1%% too slow to be added.  Rerun it after a
                      new CUDA driver/toolkit or PRPLL version.  The settings
@@ -654,8 +682,8 @@ R"(-use <define>      : comma separated list of defines for configuring openCL
                      one that is slower there is followed by a full search.
   full             : Without the shortcuts that -tune and -tune regs take:
                      only the settings that end up in tune.txt are checked for
-                     errors, INPLACE values and tile sizes that keep losing
-                     are no longer timed, the settings a tune.txt line had are
+                     errors, INPLACE and WEAVE values and tile sizes that keep
+                     losing are no longer timed, the settings a tune.txt line had are
                      not tuned again before they are compared with the new
                      ones, and (AMD) a register limit is only tried where the
                      kernel is close to it.  Takes about twice as long, for a
@@ -1062,6 +1090,7 @@ void Args::parse(const string& line) {
         throw "invalid log size";
       }
     } else if (key == "-use") {
+      if (!readingConfig) { overrideLayout(flags, splitUses(s), cmdlineUses); }
       for (const auto& [key, val] : splitUses(s)) {
         auto it = flags.find(key);
         if (it != flags.end() && it->second != val) {

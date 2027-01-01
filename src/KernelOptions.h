@@ -70,6 +70,7 @@ inline const std::map<std::string_view, Use>& table() {
     {"LOADS", {FFTS | CARRIES, ANY, {FFTS, FFTS, FFTS | CARRIES, CARRY_FUSED | H, H}}},
     {"STORES", {FFTS, ANY, {FFTS, CARRY_FUSED}}},
     {"INPLACE", {FFTS}}, {"TILE64", {FFTS, FP64 | GF61}}, {"TILE32", {FFTS, FP32 | GF31}},      // each size of data has a tile of its own
+    {"WEAVE", {FFTS}},
     {"CMUL61WHERE", {FFTS, GF61}}, {"MODM31", {FFTS | CARRIES, GF31}},
     {"TRIG_SCALE", {FFTS | CARRIES, FP}}, {"TRIG_SIN", {FFTS | CARRIES, FP}}, {"TRIG_COS", {FFTS | CARRIES, FP}},
 

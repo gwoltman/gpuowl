@@ -1288,6 +1288,11 @@ void dependentLaunchWait() {
 #error L2_STRIPING needs 16x16 tiles (-use TILE64=16)
 #endif
 
+// The order of INPLACE=1's tiles, 0 for its usual layout (see middle.cl).  Gpu.cpp sets INPLACE=1, TILE64 and TILE32 with it.
+#ifndef WEAVE
+#define WEAVE 0
+#endif
+
 // INPLACE=3's pads in bytes (see middle.cl).  Gpu.cpp sizes the buffers and passes the values it used, these are only for completeness.
 #ifndef ROWPAD
 #define ROWPAD 256

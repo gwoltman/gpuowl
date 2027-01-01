@@ -86,13 +86,13 @@ private:
   // first thing to try, with a full search only if they are slower there (-tune sharedregs=0 for a full search each time).
   bool shareRegs = true;
   std::map<std::string, int> knownRegs;                 // by regId (tune.cpp), 0 = the compiler's default registers
-  std::map<std::string, std::map<std::string, int>> shapeSettings;   // INPLACE and the tiles, by FP64 shape and middle variant
+  std::map<std::string, std::map<std::string, int>> shapeSettings;   // INPLACE, the tiles and WEAVE, by FP64 shape and middle variant
 
   // Take the shortcuts that hardly change the result (-tune full does not):  check only the final entries for errors (checkedEntry), don't
-  // time the INPLACE values and tiles that keep losing (inplacesToTime, tileWins), don't tune the registers of settings that lost,
+  // time the INPLACE and WEAVE values and tiles that keep losing (valuesToTime, tileWins), don't tune the registers of settings that lost,
   // and on AMD only try register limits close to the registers a kernel uses
   bool fast = true;
-  std::map<std::string, std::map<int, int>> inplaceLosses;           // how often each INPLACE value lost in a row, see inplaceLossesOf
+  std::map<std::string, std::map<int, int>> losses;                  // how often each INPLACE and WEAVE value lost in a row, see lossesOf
   std::map<std::string, int> tileWins;                               // how often TILE64=16 or TILE32=16 won in a row, by FFT type
 
   // An option that only changes one kernel is timed by that kernel, which varies less than a whole iteration.  key:  the start of the
@@ -141,9 +141,9 @@ private:
   TuneEntry checkedEntry(const TuneEntry& e, int quick, const RegLimits& sm);
 
   // The INPLACE values worth timing for this FFT, from how they did for similar ones
-  std::map<int, int>& inplaceLossesOf(const FFTConfig& fft);
-  std::vector<int> inplacesToTime(const FFTConfig& fft);
-  void recordInplaces(const FFTConfig& fft, const std::map<int, double>& costs);
+  std::map<int, int>& lossesOf(const FFTConfig& fft, const std::string& setting);
+  std::vector<int> valuesToTime(const FFTConfig& fft, const std::string& setting);
+  void recordLosses(const FFTConfig& fft, const std::string& setting, const std::map<int, double>& costs);
 
 public:
   Tune(GpuCommon shared) : shared{shared} {}

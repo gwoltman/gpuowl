@@ -575,6 +575,31 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
   // Next, args config
   config.insert(args.flags.begin(), args.flags.end());
 
+  // WEAVE=1 to 4 is a whole in-place layout (see middle.cl):  it replaces INPLACE and the tiles.  Args::overrideLayout has dropped the one of
+  // WEAVE and those that comes from a place of lower priority, so here both are from the same place.
+  if (auto it = config.find("WEAVE"); it != config.end()) {
+    string const weave = it->second;
+    if (weave.size() != 1 || weave[0] < '0' || weave[0] > '4') {
+      log("Invalid WEAVE=%s, must be 0 to 4\n", weave.c_str());
+      throw "invalid WEAVE";
+    }
+    auto const isOn = [&](const char* key) { return config.contains(key) && atoi(config[key].c_str()); };
+    const char* const why = !isNvidiaGpu(id) ? "it is only for nVidia GPUs" : isOn("L2_STRIPING") ? "it does not work with L2_STRIPING"
+                          : isOn("MSPLIT") ? "it does not work with MSPLIT" : nullptr;
+    if (weave == "0" || why) {
+      if (weave != "0" && doLog) { log("Note: -use WEAVE=%s is ignored, %s\n", weave.c_str(), why); }
+      config.erase(it);
+    } else {
+      map<string, string> const layout{{"INPLACE", "1"}, {"INPLACE64", "1"}, {"INPLACE32", "1"}, {"TILE64", Args::weaveTile64(weave)}, {"TILE32", "16"}};
+      for (const auto& [key, val] : layout) {
+        if (auto old = config.find(key); old != config.end() && old->second != val && doLog) {
+          log("Note: -use %s=%s is ignored, WEAVE=%s sets its own memory layout\n", key.c_str(), old->second.c_str(), weave.c_str());
+        }
+        if (key == "INPLACE64" || key == "INPLACE32") { config.erase(key); } else { config[key] = val; }
+      }
+    }
+  }
+
   // Default value for -use options that must also be parsed in C++ code
   tail_single_wide = false, tail_single_kernel = true;         // Default tailSquare is double-wide in one kernel
   zero_q = false;
@@ -636,6 +661,7 @@ string clDefines(const Args& args, cl_device_id id, FFTConfig fft, u32 nW, u32 n
                               "DEBUG",
                               "CARRY64",
                               "INPLACE",
+                              "WEAVE",
                               "INPLACE64","INPLACE32",  // Hidden, for testing:  the in-place layout (1-3) of the 64-bit / 32-bit data types (see base.cl)
                               "PAD",
                               "MIDDLE_IN_LDS_TRANSPOSE",
@@ -1217,6 +1243,7 @@ string formatSecsPerIter(float secsPerIter) {
 // A Gpu's own args: the shared args, then the FFT's tune.txt settings (not over the command line), then extraConf over everything
 static Args gpuArgs(const Args& shared, const string& fftSpec, const vector<KeyVal>& fftUses, const vector<KeyVal>& extraConf, bool doLog = true) {
   Args ret = shared.withFftUses(fftSpec, fftUses, doLog);
+  Args::overrideLayout(ret.flags, extraConf);
   for (const auto& [key, val] : extraConf) { ret.flags[key] = val; }
   return ret;
 }

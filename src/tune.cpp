@@ -1088,6 +1088,11 @@ void Tune::tune() {
     u32 const default_inplace = Gpu::defaultInplace(shared.context->deviceId());
     u32 const current_inplace = args->value("INPLACE", default_inplace);
     args->flags["INPLACE"] = to_string(0);
+    // A WEAVE would replace every INPLACE timed here.  It is tuned for each FFT (retuneEntry).
+    if (args->value("WEAVE", 0)) {
+      args->flags["WEAVE"] = to_string(0);
+      newConfigKeyVals.emplace_back("WEAVE", 0);
+    }
 
     // Find best IN_WG,IN_SIZEX,OUT_WG,OUT_SIZEX settings (a Minimal tune keeps the defaults of these and of the next three)
     if (!time_inplace_only && !minimal) {
@@ -2247,7 +2252,7 @@ bool Tune::canTuneRegs() {
 
 void Tune::regTune(int quick, const vector<FFTShape>& onlyShapes, const set<string>* onlySpecs, u64 minExp, u64 maxExp) {
   // Where the register limits can't be tuned, the settings timed with the default registers still are (retuneEntry:  INPLACE,
-  // NTT_WEIGHT_TABLE, TILE64/TILE32, MULTI_Q, WMUL);  the register limits and what is tuned together with them (TAIL_KERNELS) are not
+  // NTT_WEIGHT_TABLE, TILE64/TILE32, WEAVE, MULTI_Q, WMUL);  the register limits and what is tuned together with them (TAIL_KERNELS) are not
   bool const canRegs = canTuneRegs();
   if (!canRegs) {
     // Only -tune regs says so
@@ -2262,6 +2267,7 @@ void Tune::regTune(int quick, const vector<FFTShape>& onlyShapes, const set<stri
     return;
   }
   RegLimits const sm = canRegs ? regLimits(shared.context->deviceId()) : RegLimits{};
+  if (!isNvidiaGpu(shared.context->deviceId())) { retune.erase("WEAVE"); }
   // Leave out what this build and GPU never tune:  L1CUDA and L2PERSIST are CUDA only and L2PERSIST needs persisting L2
 #ifdef CUDA_BACKEND
   if (sm.maxPersistingL2 <= 0) { retune.erase("L2PERSIST"); }
@@ -2516,7 +2522,7 @@ string regValueName(int v, bool amd) {
 // The settings selected by retune, in the order they depend on each other.  First MULTI_Q with (CUDA) L2PERSIST, then (CUDA) L1CUDA, with
 // the default registers if those are tuned below.  Then those that change the kernels whose register limits are tuned: WMUL (as found for the
 // type and width), INPLACE (the tiles apply to its in-place transforms), NTT_WEIGHT_TABLE, TILE64 and TILE32 (the in-place middle kernels'
-// threads per block), and LDSSWIZ_W/H (regs=long, and only where the device's local-memory limit drops LDSPAD), each timed with the
+// threads per block), WEAVE (nVidia: in-place layouts that replace the best INPLACE and tiles if faster), and LDSSWIZ_W/H (regs=long, and only where the device's local-memory limit drops LDSPAD), each timed with the
 // compiler's default registers.  Then the register limits with TAIL_KERNELS and WMUL=1 (regTuneEntry), also when one of the first changed the
 // kernels: the line's limits were tuned for the old ones.
 // A setting not selected keeps its value on the line.  A setting is written to the line only where it differs from what the FFT gets without it
@@ -2551,7 +2557,7 @@ TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) 
 #endif
   // A new value of a setting that changes the kernels must win again with register limits (kernelsChanged below)
   bool kernelsChanged = false;
-  // INPLACE and the tiles are about the middle kernels, which the width and height variants of an FP64 shape share:  the first of them that
+  // INPLACE, the tiles and WEAVE are about the middle kernels, which the width and height variants of an FP64 shape share:  the first of them that
   // is tuned decides for the others (shapeSettings).  So it does for L1CUDA.
   string const shapeKey = e.fft.shape.spec() + ':' + to_string(variant_M(e.fft.variant));
   // changesKernels:  false for a setting that only the host uses.  Such a new value needs no comparison with the old kernels, and without a
@@ -2577,7 +2583,12 @@ TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) 
         return;
       }
     }
-    int const current = lineValue(key).value_or(without);
+    // WEAVE was taken off the line to tune INPLACE and the tiles (below):  the one it had
+    int current = lineValue(key).value_or(without);
+    if (key == "WEAVE") {
+      current = without;
+      for (const KeyVal& kv : e.uses) { if (kv.first == key) { current = atoi(kv.second.c_str()); } }
+    }
     vector<KeyVal> const uses = usesBut(key);
     double bestCost = numeric_limits<double>::infinity();
     int best = current;
@@ -2745,8 +2756,21 @@ TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) 
     }
   }
   int const defaultInPlace = int(Gpu::defaultInplace(shared.context->deviceId()));
-  search("INPLACE", defaultInPlace, inplacesToTime(e.fft));
-  recordInplaces(e.fft, searched);
+  // WEAVE replaces INPLACE and the tiles.  So if it is tuned, they are tuned without it and then it is timed against the best of them.
+  // If it is not tuned but on, they have no effect and are not tuned.
+  bool const cmdlineLayout = std::ranges::any_of(std::initializer_list<const char*>{"WEAVE", "INPLACE", "INPLACE64", "INPLACE32", "TILE64", "TILE32"},
+                                                 [&](const char* key) { return args->usedOnCommandLine(key); });
+  bool const tuneWeave = retune.contains("WEAVE") && isNvidiaGpu(shared.context->deviceId()) && !cmdlineLayout
+                         && !args->value("L2_STRIPING", 0) && !args->value("MSPLIT", 0);
+  int const weaveWithout = args->value("WEAVE", 0), oldWeave = lineValue("WEAVE").value_or(weaveWithout);
+  int const oldWeightTable = lineValue("NTT_WEIGHT_TABLE").value_or(args->value("NTT_WEIGHT_TABLE", 0));
+  bool const changedBefore = kernelsChanged;
+  if (tuneWeave) { setOnLine("WEAVE", 0, weaveWithout); }
+  bool const tuneInplace = tuneWeave || !oldWeave;
+  if (tuneInplace) {
+    search("INPLACE", defaultInPlace, valuesToTime(e.fft, "INPLACE"));
+    recordLosses(e.fft, "INPLACE", searched);
+  }
   bool const inPlace = lineValue("INPLACE").value_or(args->value("INPLACE", defaultInPlace)) != 0;
   if (!inPlace) { std::erase_if(out.uses, [](const KeyVal& kv) { return kv.first == "TILE64" || kv.first == "TILE32"; }); }
   if (e.fft.NTT_GF31 || e.fft.NTT_GF61) { search("NTT_WEIGHT_TABLE", 0, {0, 1, 2}); }
@@ -2767,8 +2791,19 @@ TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) 
     if (searched.size() == 2) { wins = searched.at(16) < searched.at(8) ? wins + 1 : 0; }
     if (fast && wins == (amd ? 2 : 3)) { log("%-18s %s=16 won %d times in a row, using it for the larger FFTs of this type\n", "", key.c_str(), wins); }
   };
-  if (inPlace && (e.fft.FFT_FP64 || e.fft.NTT_GF61)) { searchTile("TILE64", amd ? 16 : 8); }     // the defaults as base.cl
-  if (inPlace && (e.fft.FFT_FP32 || e.fft.NTT_GF31)) { searchTile("TILE32", 16); }
+  if (tuneInplace && inPlace && (e.fft.FFT_FP64 || e.fft.NTT_GF61)) { searchTile("TILE64", amd ? 16 : 8); }     // the defaults as base.cl
+  if (tuneInplace && inPlace && (e.fft.FFT_FP32 || e.fft.NTT_GF31)) { searchTile("TILE32", 16); }
+  if (tuneWeave) {
+    search("WEAVE", 0, valuesToTime(e.fft, "WEAVE"));
+    recordLosses(e.fft, "WEAVE", searched);
+    int const weave = lineValue("WEAVE").value_or(weaveWithout);
+    if (weave) { std::erase_if(out.uses, [](const KeyVal& kv) { return Args::isLayoutKey(kv.first); }); }
+    // Each search compared with a line without its WEAVE
+    if (oldWeave) {
+      kernelsChanged = changedBefore || weave != oldWeave
+                       || lineValue("NTT_WEIGHT_TABLE").value_or(args->value("NTT_WEIGHT_TABLE", 0)) != oldWeightTable;
+    }
+  }
   if (retune.contains("LDSSWIZ")) {
     Gpu::LdsSwizzleEligible const swiz = Gpu::ldsSwizzleEligible(*args, shared.context->deviceId(), e.fft, out.uses);
     if (swiz.w) { search("LDSSWIZ_W", 0, {0, 1}, "LDSSWIZ"); }
@@ -2803,7 +2838,7 @@ TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) 
   }
   if (shareRegs && e.fft.FFT_FP64) {
     for (auto [key, builtIn] : {pair{"INPLACE", defaultInPlace}, pair{"TILE64", isAmdGpu(shared.context->deviceId()) ? 16 : 8}, pair{"TILE32", 16},
-                                pair{"L1CUDA", 0}}) {
+                                pair{"WEAVE", 0}, pair{"L1CUDA", 0}}) {
       if (retune.contains(key)) { shapeSettings[shapeKey][key] = lineValue(key).value_or(args->value(key, builtIn)); }
     }
   }
@@ -2811,17 +2846,18 @@ TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) 
   return out;
 }
 
-// The INPLACE values are tracked by FFT type and height, and middle 16 apart from the others:  on a Radeon Pro VII INPLACE=0 is 5 to 6%
+// The INPLACE and WEAVE values are tracked by FFT type and height, and middle 16 apart from the others:  on a Radeon Pro VII INPLACE=0 is 5 to 6%
 // slower than 3 for 512:15:512, and 10 to 11% faster for 512:16:512.  In the logs of a Radeon VII (72 FFTs), a Radeon Pro VII, a TITAN V and an
 // RTX 5080 the height said more about which one wins than the width did, and there are too few FFTs of each width and height to track both.
-// A value that was at least INPLACE_LOSS slower than the best INPLACE_LOSSES times in a row is no longer timed, but at least two are.
+// A value that was at least INPLACE_LOSS slower than the best INPLACE_LOSSES times in a row is no longer timed, but at least two are, and always
+// WEAVE=0 (the best INPLACE and tiles).
 constexpr double INPLACE_LOSS = 0.03;
 constexpr int INPLACE_LOSSES = 3;
 
-map<int, int>& Tune::inplaceLossesOf(const FFTConfig& fft) {
-  string const key = to_string(int(fft.shape.fft_type)) + ':' + to_string(fft.shape.height) + (fft.shape.middle == 16 ? ":16" : "");
-  auto const [it, isNew] = inplaceLosses.try_emplace(key);
-  if (isNew) {
+map<int, int>& Tune::lossesOf(const FFTConfig& fft, const string& setting) {
+  string const key = setting + ':' + to_string(int(fft.shape.fft_type)) + ':' + to_string(fft.shape.height) + (fft.shape.middle == 16 ? ":16" : "");
+  auto const [it, isNew] = losses.try_emplace(key);
+  if (isNew && setting == "INPLACE") {
     // The usual losers need to lose only once:  1 and 2 on wave64 AMD, 2 on nVidia
     cl_device_id const id = shared.context->deviceId();
     if (isNvidiaGpu(id)) { it->second = {{2, INPLACE_LOSSES - 1}}; }
@@ -2830,26 +2866,28 @@ map<int, int>& Tune::inplaceLossesOf(const FFTConfig& fft) {
   return it->second;
 }
 
-vector<int> Tune::inplacesToTime(const FFTConfig& fft) {
-  vector<int> const all = inplaceOnly ? vector{1, 2, 3} : vector{0, 1, 2, 3};
+vector<int> Tune::valuesToTime(const FFTConfig& fft, const string& setting) {
+  bool const weave = setting == "WEAVE";
+  vector<int> const all = weave ? vector{0, 1, 2, 3, 4} : inplaceOnly ? vector{1, 2, 3} : vector{0, 1, 2, 3};
   if (!fast) { return all; }
-  map<int, int>& losses = inplaceLossesOf(fft);
+  map<int, int>& losses = lossesOf(fft, setting);
   vector<int> order = all;
   std::ranges::stable_sort(order, {}, [&](int v) { return losses[v]; });
   vector<int> ret;
-  for (int const v : all) { if (losses[v] < INPLACE_LOSSES || v == order[0] || v == order[1]) { ret.push_back(v); } }
+  for (int const v : all) { if (losses[v] < INPLACE_LOSSES || v == order[0] || v == order[1] || (weave && v == 0)) { ret.push_back(v); } }
   return ret;
 }
 
-void Tune::recordInplaces(const FFTConfig& fft, const map<int, double>& costs) {
+void Tune::recordLosses(const FFTConfig& fft, const string& setting, const map<int, double>& costs) {
   double best = numeric_limits<double>::infinity();
   for (const auto& [v, cost] : costs) { best = std::min(best, cost); }
   if (!fast || !std::isfinite(best)) { return; }
-  map<int, int>& losses = inplaceLossesOf(fft);
+  map<int, int>& losses = lossesOf(fft, setting);
   for (const auto& [v, cost] : costs) {
+    if (setting == "WEAVE" && v == 0) { continue; }
     int& n = losses[v];
     n = cost < best * (1 + INPLACE_LOSS) ? 0 : n + 1;
-    if (n == INPLACE_LOSSES) { log("%-18s INPLACE=%d keeps losing by %g%% or more, no longer timing it for FFTs like this\n", "", v, INPLACE_LOSS * 100); }
+    if (n == INPLACE_LOSSES) { log("%-18s %s=%d keeps losing by %g%% or more, no longer timing it for FFTs like this\n", "", setting.c_str(), v, INPLACE_LOSS * 100); }
   }
 }
 
@@ -2968,7 +3006,7 @@ TuneEntry Tune::regTuneEntry(const TuneEntry& e, int quick, const RegLimits& sm,
       for (int v : {int(shape.height), key == "REGTS64" ? same(variant_H(e.fft.variant)) : 0, useValue("TAIL_KERNELS", 2), int(args->radix8At256(true))}) { add(v); }
     } else {
       for (int v : {int(shape.width), int(shape.middle), int(shape.height), int(variant_M(e.fft.variant)), useValue("INPLACE", -1), useValue("TILE64", -1),
-                    useValue("TILE32", -1)}) { add(v); }
+                    useValue("TILE32", -1), useValue("WEAVE", 0)}) { add(v); }
     }
     return id;
   };
