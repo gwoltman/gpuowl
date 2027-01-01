@@ -1174,6 +1174,27 @@ GF31 OVERLOAD modM31(GF31q a) { return U2(modM31(a.x), modM31(a.y)); }
 
 #if NTT_GF61
 
+// a + b and a - b for the sums that feed the multiplies of csqq and the cmuls.  sm_120 has a 64-bit add (IADD.64), but it takes a slot on both
+// integer pipes; a 32-bit add and an add with carry each go to whichever pipe is free.  Not for the butterflies:  there this was slower
+// on a 5080 (tailSquareGF61 grew by 17% in instructions).
+#if HAS_PTX >= 1200
+Z61 OVERLOAD add32x2(Z61 a, Z61 b) {
+  uint2 x = as_uint2(a), y = as_uint2(b), r;
+  __asm("add.cc.u32  %0, %2, %4;\n\t"
+        "addc.u32    %1, %3, %5;" : "=&r"(r.x), "=r"(r.y) : "r"(x.x), "r"(x.y), "r"(y.x), "r"(y.y));
+  return as_ulong(r);
+}
+Z61 OVERLOAD sub32x2(Z61 a, Z61 b) {
+  uint2 x = as_uint2(a), y = as_uint2(b), r;
+  __asm("sub.cc.u32  %0, %2, %4;\n\t"
+        "subc.u32    %1, %3, %5;" : "=&r"(r.x), "=r"(r.y) : "r"(x.x), "r"(x.y), "r"(y.x), "r"(y.y));
+  return as_ulong(r);
+}
+#else
+Z61 OVERLOAD add32x2(Z61 a, Z61 b) { return a + b; }
+Z61 OVERLOAD sub32x2(Z61 a, Z61 b) { return a - b; }
+#endif
+
 Z61 OVERLOAD make_Z61(i32 a) { return (Z61) optional_addM61((i64) a); }           // Handles all values of a
 Z61 OVERLOAD make_Z61(i64 a) { return (Z61) optional_addM61(a); }                 // a must be in range of -M61 .. M61-1
 Z61 OVERLOAD make_Z61(u32 a) { return (Z61) (a); }                                // Handles all values of a
@@ -1496,7 +1517,7 @@ GF61 OVERLOAD conjugate(GF61 a) { return U2(a.x, neg(a.y)); }
 // Complex square. Uses (a + i*b)^2 == ((a+b)*(a-b) + i*2*a*b).
 GF61 OVERLOAD csqq(GF61 a, u32 x_m61_count, u32 y_m61_count) {
   if (x_m61_count + y_m61_count >= 9) { a = modM61(a), x_m61_count = 2, y_m61_count = 2; }  // This used to be a recursive call to csqq, but then CUDA compiler won't inline
-  Z61 re = weakMul(a.x + a.y, a.x + neg(a.y, y_m61_count), x_m61_count + y_m61_count - 1, x_m61_count + y_m61_count);
+  Z61 re = weakMul(add32x2(a.x, a.y), add32x2(a.x, neg(a.y, y_m61_count)), x_m61_count + y_m61_count - 1, x_m61_count + y_m61_count);
   Z61 im = (x_m61_count <= y_m61_count) ? weakMul(a.x + a.x, a.y, x_m61_count + x_m61_count - 1, y_m61_count) :
                                           weakMul(a.x, a.y + a.y, x_m61_count, y_m61_count + y_m61_count - 1);
   return U2(re, im);
@@ -1534,7 +1555,7 @@ GF61 OVERLOAD csqa(GF61 a, GF61 c) { return csqa(a, c, 2); }
 // cmul given b.x and b's two Karatsuba terms pre = (b.y - b.x, -(b.y + b.x)) as 0..pre_m61_count-1 times M61 plus epsilon.  The GF61 twiddle
 // tables store them reduced (pre_m61_count = 2, see tabMul); cmul makes them with neg(), which leaves 0..3+ (pre_m61_count = 4).
 GF61 OVERLOAD cmulPre(GF61 a, Z61 bx, GF61 pre, const u32 pre_m61_count) {
-  u128 k1 = mul64s(bx, a.x + a.y);                            // max value is 2*M61^2+epsilon
+  u128 k1 = mul64s(bx, add32x2(a.x, a.y));                    // max value is 2*M61^2+epsilon
   Z61 k1k2 = weakMulAdd(a.x, pre.x, k1, 2, pre_m61_count);    // max value is 4*M61+epsilon with pre_m61_count = 2, 6*M61+epsilon with 4
   Z61 k1k3 = weakMulAdd(a.y, pre.y, k1, 2, pre_m61_count);
   return U2(modM61(k1k3), modM61(k1k2));
@@ -1543,7 +1564,7 @@ GF61 OVERLOAD cmul(GF61 a, GF61 b) { return cmulPre(a, b.x, U2(b.y + neg(b.x, 2)
 // cmulPre with b.x and the two terms each stored times 8 (and below M61 before that):  the same sums times 8, reduced by weakModM61x8.  Same
 // results and ranges as cmulPre with pre_m61_count = 2.  The products need the full mul64:  bx8 is not small enough for mul64s.
 GF61 OVERLOAD cmulPre8(GF61 a, Z61 bx8, GF61 pre8) {
-  u128 k1 = mul64(bx8, a.x + a.y);                            // max value is 8 * (2*M61^2+epsilon)
+  u128 k1 = mul64(bx8, add32x2(a.x, a.y));                    // max value is 8 * (2*M61^2+epsilon)
   Z61 k1k2 = weakModM61x8(mad64(a.x, pre8.x, k1));            // max value is 4*M61+epsilon
   Z61 k1k3 = weakModM61x8(mad64(a.y, pre8.y, k1));
   return U2(modM61(k1k3), modM61(k1k2));
@@ -1563,8 +1584,8 @@ GF61 OVERLOAD cmulPre4(GF61 a, Z61 bx4, GF61 pre4) {
 // 4 (b.y - b.x) + 4 M61 and 8 M61 - 4 (b.x + b.y), are below 2^64; the sums of products are 4 times cmul's.  The term products need the full
 // mad64 (mad64s on NVIDIA is the same):  a term near 2^64 is too large for mad64s.
 GF61 OVERLOAD cmul4(GF61 a, GF61 b4) {
-  Z61 t1 = b4.y + (X4(M61) - b4.x), t2 = X8(M61) - (b4.x + b4.y);
-  u128 k1 = mul64s(b4.x, a.x + a.y);                          // max value is 4 * (2*M61^2+epsilon)
+  Z61 t1 = add32x2(b4.y, sub32x2(X4(M61), b4.x)), t2 = sub32x2(X8(M61), add32x2(b4.x, b4.y));
+  u128 k1 = mul64s(b4.x, add32x2(a.x, a.y));                  // max value is 4 * (2*M61^2+epsilon)
   Z61 k1k2 = weakModM61x4(mad64(a.x, t1, k1));                // max value is 2^63.6
   Z61 k1k3 = weakModM61x4(mad64(a.y, t2, k1));
   return U2(modM61(k1k3), modM61(k1k2));
