@@ -80,6 +80,7 @@ private:                            // This replaces the "call queue->finish eve
   int squareCount{0};                  // Count of squarings/multiplies since last marker queued
   int squareTime{50};                   // Time to do one squaring (in microseconds)
   bool firstSetTime{true};                // Flag so we can ignore first setSquareTime call (which is inaccurate because of all the initial openCL compiles)
+  bool wasPaused{false};                // TRUE if this process was paused (e.g. SIGSTOP) since the last setSquareTime call, making its time useless
   bool graphRecording{false};              // Graph recording in progress.  waitForMarkerEvent and enqueueMarker must be avoided.
   void queueMarkerEvent();          // Queue the marker event
   void waitForMarkerEvent();        // Wait for marker event to complete

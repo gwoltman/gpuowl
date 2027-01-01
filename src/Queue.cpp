@@ -140,17 +140,25 @@ void Queue::waitForMarkerEvent() {
     if (status < 0) { CHECK1(status); }
     // There are usually 4, 7, or 10 kernels per squaring.  Use a rolling average to create a very accurate kernel count.
     // Don't overestimate sleep time.  Divide by much more than the number of kernels.
-    std::this_thread::sleep_for(std::chrono::microseconds((squareCount + 1) * squareTime / 2));
+    auto const sleepTime = std::chrono::microseconds((squareCount + 1) * squareTime / 2);
+    auto const start = std::chrono::steady_clock::now();
+    std::this_thread::sleep_for(sleepTime);
+    // A sleep that lasts much longer than asked for means this process was paused (SIGSTOP, ctrl-Z, a debugger).  See setSquareTime.
+    if (std::chrono::steady_clock::now() - start > sleepTime + std::chrono::milliseconds(200)) { wasPaused = true; }
   }
   markerQueued = false;
 }
 
 void Queue::setSquareTime(int time) {
   assert(!isAuxQueue);
+  bool const paused = std::exchange(wasPaused, false);
   if (firstSetTime) {                 // Ignore first setSquareTime call.  First measured times are wrong because of startup costs
     firstSetTime = false;
     return;
   }
+  // The caller's time is an average since its last call, and includes any time this process was paused.  Keep the previous estimate:  one
+  // that is too long oversleeps, leaving the GPU idle until the next call.  A 5080 ran at 770us instead of 200us for 1M iterations.
+  if (paused) return;
   time = std::max(time, 10);           // Assume a minimum square time of 10us.  30us made the 5080 at 5M (17us) sleep through
                                        // most of what is queued between markers: 6% slower with GRAPH_BATCH=256.
   time = std::min(time, 3000);       // Assume a maximum square time of 3000us
