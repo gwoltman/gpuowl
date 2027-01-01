@@ -467,11 +467,11 @@ u128 OVERLOAD mad64s(u64 a, u64 b, u128 c) {
 #define X2_mul_t8(a, b)       X2_mul_t8_internal(&(a), &(b))          // X2(a, b), b = mul_t8(b)
 #define X2_mul_3t8(a, b)      X2_mul_3t8_internal(&(a), &(b))         // X2(a, b), b = mul_3t8(b)
 #define X2_conjb(a, b)        X2_conjb_internal(&(a), &(b))           // X2(a, b), b = conjugate(b)
-// Macros for GF31 only.  They leave results unnormalized ("quick signed"), see addqs.
-#define X2qs(a, b)            X2qs_internal(&(a), &(b))               // X2(a, b), both quick signed
-#define X2bqs(a, b)           X2bqs_internal(&(a), &(b))              // X2(a, b), only b quick signed
-#define X2conjbqs(a, b)       X2conjbqs_internal(&(a), &(b))          // X2conjb(a, b), both quick signed
-#define X2t4qs(a, b)          X2t4qs_internal(&(a), &(b))             // X2t4(a, b), both quick signed
+// Macros for GF31 only.  They leave results unnormalized ("quick signed"), see add_qs.
+#define X2_qs(a, b)           X2_qs_internal(&(a), &(b))              // X2(a, b), both quick signed
+#define X2_bqs(a, b)          X2_bqs_internal(&(a), &(b))             // X2(a, b), only b quick signed
+#define X2conjb_qs(a, b)      X2conjb_qs_internal(&(a), &(b))         // X2conjb(a, b), both quick signed
+#define X2t4_qs(a, b)         X2t4_qs_internal(&(a), &(b))            // X2t4(a, b), both quick signed
 #define SWAP(a, b)            SWAP_internal(&(a), &(b))               // a = b, b = a
 #define SWAP_XY(a)            U2((a).y, (a).x)                        // Swap real and imaginary components of a
 // Macros for FP64 and FP32 only.  They allow some optimizations using FMA.  NOTE: "ad" stands for "apply delayed" mul (see partial_cmul).
@@ -993,37 +993,60 @@ GF31 OVERLOAD cmul(GF31 a, GF31 b) {
 #endif
 
 // "Quick signed" (qs) values:  a Z31 / GF31 holding a signed 32-bit number in -M31..M31 (two's complement) that has not been normalized.  Ordinary
-// values, 0..M31, are also valid quick signed values.  A butterfly whose outputs go straight into a complex mul need not normalize them:  addqs
-// and subqs leave that to cmulqs.  Only one such layer is possible, a second add or sub would overflow 32 bits.
-Z31 OVERLOAD addqs(Z31 a, Z31 b) { return a + b - M31; }                // a, b in 0..M31.  Subtracting M31 centers the result
-GF31 OVERLOAD addqs(GF31 a, GF31 b) { return U2(addqs(a.x, b.x), addqs(a.y, b.y)); }
-Z31 OVERLOAD subqs(Z31 a, Z31 b) { return a - b; }                      // a, b in 0..M31
-GF31 OVERLOAD subqs(GF31 a, GF31 b) { return U2(subqs(a.x, b.x), subqs(a.y, b.y)); }
-Z31 OVERLOAD mul2qs(Z31 a) { return addqs(a, a); }                      // 2 * a, a in 0..M31.  The result is odd (see mul2_cmul)
-GF31 OVERLOAD mul2qs(GF31 a) { return addqs(a, a); }
+// values, 0..M31, are also valid quick signed values.  A butterfly whose outputs go straight into a complex mul need not normalize them:  add_qs
+// and sub_qs leave that to cmul_qsin.  Only one such layer is possible, a second add or sub would overflow 32 bits.
+// Naming:  a routine ending in _qs outputs quick signed values (an fft or X2 may leave some outputs normalized, its comment says which), one with _qsin in
+// its name accepts them as input.  Without either, a routine takes and returns normalized values, 0..M31.
+Z31 OVERLOAD add_qs(Z31 a, Z31 b) { return a + b - M31; }               // a, b in 0..M31.  Subtracting M31 centers the result
+GF31 OVERLOAD add_qs(GF31 a, GF31 b) { return U2(add_qs(a.x, b.x), add_qs(a.y, b.y)); }
+Z31 OVERLOAD sub_qs(Z31 a, Z31 b) { return a - b; }                     // a, b in 0..M31
+GF31 OVERLOAD sub_qs(GF31 a, GF31 b) { return U2(sub_qs(a.x, b.x), sub_qs(a.y, b.y)); }
+Z31 OVERLOAD mul2_qs(Z31 a) { return add_qs(a, a); }                    // 2 * a, a in 0..M31.  The result is odd (see mul2_cmul)
+GF31 OVERLOAD mul2_qs(GF31 a) { return add_qs(a, a); }
 
-// Twiddles for cmulqs are stored doubled and balanced:  b (0..M31) becomes the even number 2 b or 2 b - 2 M31, whichever is in -(M31-1)..M31-1.
+// Twiddles for cmul_qsin are stored doubled and balanced ("2x"):  b (0..M31) becomes the even number 2 b or 2 b - 2 M31, whichever is in -(M31-1)..M31-1.
 // The small trig tables for fft_WIDTH / fft_HEIGHT and the middle trig tables are stored that way, except the ones middleMul2 and pfaTwiddle(Inv) read a
-// cmulqs's first factor from, see genSmallTrigGF31 and genMiddleTrigGF31.  twiddleqs converts a twiddle computed at run time.  b >= 2^30 needs
+// complex mul's first factor from, see genSmallTrigGF31 and genMiddleTrigGF31.  twiddle2x converts a twiddle computed at run time.  b >= 2^30 needs
 // 2 b - 2 M31 = 2 b + 2 (mod 2^32), hence 2 * (b + (b >> 30)).
-Z31 OVERLOAD twiddleqs(Z31 b) { return (b + (b >> 30)) << 1; }
-GF31 OVERLOAD twiddleqs(GF31 b) { return U2(twiddleqs(b.x), twiddleqs(b.y)); }
+Z31 OVERLOAD twiddle2x(Z31 b) { return (b + (b >> 30)) << 1; }
+GF31 OVERLOAD twiddle2x(GF31 b) { return U2(twiddle2x(b.x), twiddle2x(b.y)); }
 
-// a * c + b * d as a signed 64-bit value, and half of it mod M31, 0..M31.  Bounds for quick signed a, b and |c|, |d| <= M31:  abs(r) <= 2 M31^2 < 2^63, so
-// hi32(r) is in -M31..M31 and modM31(i32) handles it.  The sum of products must be even.  Then r / 2 == hi32(r) * 2^31 + lo32(r) / 2 == hi32(r) + (lo32(r) >> 1),
-// with no shift across the 32-bit word boundary.
-i64 OVERLOAD dotqs(Z31 a, Z31 c, Z31 b, Z31 d) { return (i64) as_int(a) * as_int(c) + (i64) as_int(b) * as_int(d); }
-Z31 OVERLOAD fold2qs(i64 r) { return modM31(modM31(as_int(hi32((u64) r))) + (lo32((u64) r) >> 1)); }
+// The same for a quick signed b.  The result is in -2^31..M31-1:  b = -2^30 gives -2^31, which has no negative in 32 bits:  multiply by it with cmul_nega_qsin.
+Z31 OVERLOAD twiddle2x_qsin(Z31 b) { return (b + (as_int(b) >> 30) + (b >> 31)) << 1; }
+GF31 OVERLOAD twiddle2x_qsin(GF31 b) { return U2(twiddle2x_qsin(b.x), twiddle2x_qsin(b.y)); }
 
-// Complex mul of a quick signed a by a twiddle in the doubled, balanced form b2 described above.  The result is normalized, 0..M31.
-GF31 OVERLOAD cmulqs(GF31 a, GF31 b2) { return U2(fold2qs(dotqs(a.x, b2.x, a.y, -b2.y)), fold2qs(dotqs(a.x, b2.y, a.y, b2.x))); }
+// a * c + b * d as a signed 64-bit value.  Bounds for quick signed a, b and |c|, |d| <= 2^31:  abs(r) <= 2 * M31 * 2^31 = 2^63 - 2^32, so hi32(r) is in -M31..M31.
+i64 OVERLOAD dot_qsin(Z31 a, Z31 c, Z31 b, Z31 d) { return (i64) as_int(a) * as_int(c) + (i64) as_int(b) * as_int(d); }
 
-// Complex mul of a quick signed a by a constant b, 0..M31 (the constant's doubled, balanced form is computed at compile time)
-GF31 OVERLOAD cmul_constqs(GF31 a, GF31 b) { return cmulqs(a, twiddleqs(b)); }
+// a * c - b * d, same bounds.  On nVidia the subtract is free, IMAD.WIDE can negate its 64-bit addend.  Elsewhere d is negated, so there d must not be -2^31.
+i64 OVERLOAD dotsub_qsin(Z31 a, Z31 c, Z31 b, Z31 d) {
+  if (NVIDIAGPU) return (i64) as_int(a) * as_int(c) - (i64) as_int(b) * as_int(d);
+  return dot_qsin(a, c, b, -d);
+}
 
-// 2 * a * b, a and b in 0..M31.  The four factors are 2 a - M31 and 2 b - M31, whose product is 4 a b;  cmulqs halves that.  All are odd, so each sum of two
-// products is even as fold2qs requires.  csq computes the same factors, so in onePairSq they are free.
-GF31 OVERLOAD mul2_cmul(GF31 a, GF31 b) { return cmulqs(mul2qs(a), mul2qs(b)); }
+// Half of an even dot_qsin mod M31:  r / 2 == hi32(r) * 2^31 + lo32(r) / 2 == hi32(r) + (lo32(r) >> 1), with no shift across the 32-bit word boundary.
+// fold2 returns 0..M31.  fold2_qs brings hi32(r) to -M31..0 instead of 0..M31, for the same cost, and then needs no reduction after the add.
+Z31 OVERLOAD fold2(i64 r) { return modM31(modM31(as_int(hi32((u64) r))) + (lo32((u64) r) >> 1)); }
+#if MODM31 == 0
+Z31 OVERLOAD foldhi_qs(i32 a) { return (a | 0x80000000) + (a >> 31) + 1; }     // a - M31 if a >= 0, else a
+#else
+Z31 OVERLOAD foldhi_qs(i32 a) { i32 alt = a - M31; return select32(a, alt, a); }
+#endif
+Z31 OVERLOAD fold2_qs(i64 r) { return foldhi_qs(as_int(hi32((u64) r))) + (lo32((u64) r) >> 1); }
+
+// Complex mul of a quick signed a by b, where b2x is b in the doubled, balanced form, -M31..M31, made by twiddle2x.  b2x must not be an ordinary GF31 value.
+GF31 OVERLOAD cmul_qsin(GF31 a, GF31 b2x) { return U2(fold2(dotsub_qsin(a.x, b2x.x, a.y, b2x.y)), fold2(dot_qsin(a.x, b2x.y, a.y, b2x.x))); }
+GF31 OVERLOAD cmul_qsin_qs(GF31 a, GF31 b2x) { return U2(fold2_qs(dotsub_qsin(a.x, b2x.x, a.y, b2x.y)), fold2_qs(dot_qsin(a.x, b2x.y, a.y, b2x.x))); }
+
+// cmul_qsin for a b2x from twiddle2x_qsin, whose y can be -2^31:  where dotsub_qsin negates a factor, it must be a.y
+GF31 OVERLOAD cmul_nega_qsin(GF31 a, GF31 b2x) { return U2(fold2(dotsub_qsin(a.x, b2x.x, b2x.y, a.y)), fold2(dot_qsin(a.x, b2x.y, a.y, b2x.x))); }
+
+// Complex mul of a quick signed a by a constant b, 0..M31 (an ordinary GF31 value, its doubled, balanced form is computed at compile time)
+GF31 OVERLOAD cmul_const_qsin(GF31 a, GF31 b) { return cmul_qsin(a, twiddle2x(b)); }
+
+// 2 * a * b, a and b in 0..M31.  The four factors are 2 a - M31 and 2 b - M31, whose product is 4 a b;  cmul_qsin halves that.  All are odd, so each sum of two
+// products is even as fold2 requires.  csq computes the same factors, so in onePairSq they are free.
+GF31 OVERLOAD mul2_cmul(GF31 a, GF31 b) { return cmul_qsin(mul2_qs(a), mul2_qs(b)); }
 
 // mul with (0, 1). (twiddle of tau/4, sqrt(-1) aka "i").
 GF31 OVERLOAD mul_t4(GF31 a) { return U2(neg(a.y), a.x); }                                              // GWBUG:  Can caller use a version that does not negate real?
@@ -1036,18 +1059,18 @@ GF31 OVERLOAD mul_3t8(GF31 a) { return U2(shl(neg(add(a.x, a.y)), 15), shl(sub(a
 
 // Return a+b and a-b
 void OVERLOAD X2_internal(GF31 *a, GF31 *b) { GF31 t = *a; *a = add(t, *b); *b = sub(t, *b); }
-void OVERLOAD X2qs_internal(GF31 *a, GF31 *b) { GF31 t = *a; *a = addqs(t, *b); *b = subqs(t, *b); }
-void OVERLOAD X2bqs_internal(GF31 *a, GF31 *b) { GF31 t = *a; *a = add(t, *b); *b = subqs(t, *b); }
+void OVERLOAD X2_qs_internal(GF31 *a, GF31 *b) { GF31 t = *a; *a = add_qs(t, *b); *b = sub_qs(t, *b); }
+void OVERLOAD X2_bqs_internal(GF31 *a, GF31 *b) { GF31 t = *a; *a = add(t, *b); *b = sub_qs(t, *b); }
 
 // Same as X2(a, mul_t4(b))
 void OVERLOAD X2t4_internal(GF31 *a, GF31 *b) { Z31 by = b->y; b->y = sub(a->y, b->x); a->y = add(a->y, b->x); b->x = add(a->x, by); a->x = sub(a->x, by); }
 
-void OVERLOAD X2t4qs_internal(GF31 *a, GF31 *b) { GF31 t = *a; *a = U2(subqs(t.x, b->y), addqs(t.y, b->x)); *b = U2(addqs(t.x, b->y), subqs(t.y, b->x)); }
+void OVERLOAD X2t4_qs_internal(GF31 *a, GF31 *b) { GF31 t = *a; *a = U2(sub_qs(t.x, b->y), add_qs(t.y, b->x)); *b = U2(add_qs(t.x, b->y), sub_qs(t.y, b->x)); }
 
 // Same as X2(a, conjugate(b))
 void OVERLOAD X2conjb_internal(GF31 *a, GF31 *b) { GF31 t = *a; a->x = add(a->x, b->x); a->y = sub(a->y, b->y); b->x = sub(t.x, b->x); b->y = add(t.y, b->y); }
 
-void OVERLOAD X2conjbqs_internal(GF31 *a, GF31 *b) { GF31 t = *a; *a = U2(addqs(t.x, b->x), subqs(t.y, b->y)); *b = U2(subqs(t.x, b->x), addqs(t.y, b->y)); }
+void OVERLOAD X2conjb_qs_internal(GF31 *a, GF31 *b) { GF31 t = *a; *a = U2(add_qs(t.x, b->x), sub_qs(t.y, b->y)); *b = U2(sub_qs(t.x, b->x), add_qs(t.y, b->y)); }
 
 // Same as X2(a, b), b = mul_t4(b)
 void OVERLOAD X2_mul_t4_internal(GF31 *a, GF31 *b) { Z31 by = b->y; b->y = sub(a->x, b->x); a->x = add(a->x, b->x); b->x = sub(by, a->y); a->y = add(a->y, by); }
@@ -1123,14 +1146,14 @@ Z31q OVERLOAD subq(Z31q a, Z31q b) { return makeZ31q(a.v + ((u64) M31 << 32) - b
 GF31q OVERLOAD addq(GF31q a, GF31q b) { return makeGF31q(addq(a.x, b.x), addq(a.y, b.y)); }
 GF31q OVERLOAD subq(GF31q a, GF31q b) { return makeGF31q(subq(a.x, b.x), subq(a.y, b.y)); }
 
-// Signed differences for the radix-PFA DFTs, from X2bqs.  mulqs / madqs multiply such a difference by a signed constant (balanced, |c| <= M31/2) with a signed 32x32 -> 64 multiply
+// Signed differences for the radix-PFA DFTs, from X2_bqs.  mulq_qsin / madq_qsin multiply such a difference by a signed constant (balanced, |c| <= M31/2) with a signed 32x32 -> 64 multiply
 // (IMAD.WIDE on nVidia, v_mad_i64_i32 on AMD):  |x * c| <= M31 * |c|, and the sum is a signed GF31q in two's complement.  The caller adds
 // a multiple of M31, at least the sum's magnitude, to the other operand once (into the shared base), so that addq(a, b) and subqs(a, b)
 // = a - b are both in 0..0xFFFFFFFF7FFFFFFF.
-Z31q OVERLOAD mulqs(Z31 x, i32 c) { return makeZ31q((u64) ((i64) (i32) x * c)); }
-Z31q OVERLOAD madqs(Z31 x, i32 c, Z31q acc) { return makeZ31q(acc.v + (u64) ((i64) (i32) x * c)); }
-GF31q OVERLOAD mulqs(GF31 a, i32 c) { return makeGF31q(mulqs(a.x, c), mulqs(a.y, c)); }
-GF31q OVERLOAD madqs(GF31 a, i32 c, GF31q acc) { return makeGF31q(madqs(a.x, c, acc.x), madqs(a.y, c, acc.y)); }
+Z31q OVERLOAD mulq_qsin(Z31 x, i32 c) { return makeZ31q((u64) ((i64) (i32) x * c)); }
+Z31q OVERLOAD madq_qsin(Z31 x, i32 c, Z31q acc) { return makeZ31q(acc.v + (u64) ((i64) (i32) x * c)); }
+GF31q OVERLOAD mulq_qsin(GF31 a, i32 c) { return makeGF31q(mulq_qsin(a.x, c), mulq_qsin(a.y, c)); }
+GF31q OVERLOAD madq_qsin(GF31 a, i32 c, GF31q acc) { return makeGF31q(madq_qsin(a.x, c, acc.x), madq_qsin(a.y, c, acc.y)); }
 Z31q OVERLOAD subqs(Z31q a, Z31q b) { return makeZ31q(a.v - b.v); }
 GF31q OVERLOAD subqs(GF31q a, GF31q b) { return makeGF31q(subqs(a.x, b.x), subqs(a.y, b.y)); }
 

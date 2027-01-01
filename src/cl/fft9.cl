@@ -148,10 +148,10 @@ void OVERLOAD fft9(F2 *u) {
 // Radix-9 DFT, y_j = sum_k u_k w^(jk) with w = 7^((p-1)/9) (pfaRootOfUnity).  Paired as in fft7/fft11 (64-bit dot products reduced
 // once), with the structure 9 = 3 * 3 adds as in the FP fft9:  rows 1, 2, 4 share base = u0 + c3 sum3 + c4 (sum1 + sum2 + sum4).  A c4 base
 // (c1 + c2 + c4 = 0) leaves the smallest cos constants, c1 - c4 and c2 - c4.  c3 = -1/2 and c4 are used as negative constants (balanced),
-// with a signed multiply (madqs) of the reduced sums, so the base ranges from K - 0.712 to K:  that keeps a + |b| below 4.0 with K = 2.0.
+// with a signed multiply (madq_qsin) of the reduced sums, so the base ranges from K - 0.712 to K:  that keeps a + |b| below 4.0 with K = 2.0.
 //
-// The differences are signed (X2bqs:  u_k - u_(9-k) as an i32, -M31..M31, one instruction, no fold), multiplied by the balanced sine constants
-// (|s| <= M31/2, the sign of each row's term folded into the constant) with a signed multiply (mulqs / madqs).  Each row's sine sum b is then
+// The differences are signed (X2_bqs:  u_k - u_(9-k) as an i32, -M31..M31, one instruction, no fold), multiplied by the balanced sine constants
+// (|s| <= M31/2, the sign of each row's term folded into the constant) with a signed multiply (mulq_qsin / madq_qsin).  Each row's sine sum b is then
 // a signed value of magnitude at most sum_m |s_m| * M31.  K, a multiple of M31 at least that plus the base's negative part, is added once to
 // the base (and to row 3's t), so y_j = a + b and y_(9-j) = a - b need no per-row offset.  Each row's first partial sums go through opaque(),
 // which keeps NVVM from adding cbase to each row as a separate 64-bit add (see opaque in math.cl).
@@ -171,47 +171,47 @@ void OVERLOAD fft9(GF31 *u) {
   const i32 S4 = -927699006;        // s4                                   -0.432 M31
   const u64 K = (u64) M31 << 32;    // 2.0 M31^2, low word 0 (u0 + K needs no add):  more than every row's |b| plus 0.712 (1.917)
 
-  X2bqs(u[1], u[8]);                                   // u[1] = 0..M31, u[8] = -M31..M31
-  X2bqs(u[2], u[7]);                                   // u[2] = 0..M31, u[7] = -M31..M31
-  X2bqs(u[3], u[6]);                                   // u[3] = 0..M31, u[6] = -M31..M31
-  X2bqs(u[4], u[5]);                                   // u[4] = 0..M31, u[5] = -M31..M31
+  X2_bqs(u[1], u[8]);                                   // u[1] = 0..M31, u[8] = -M31..M31
+  X2_bqs(u[2], u[7]);                                   // u[2] = 0..M31, u[7] = -M31..M31
+  X2_bqs(u[3], u[6]);                                   // u[3] = 0..M31, u[6] = -M31..M31
+  X2_bqs(u[4], u[5]);                                   // u[4] = 0..M31, u[5] = -M31..M31
 
   GF31 s124 = add(add(u[1], u[2]), u[4]);              // 0..M31
   GF31 t = add(u[0], u[3]);                            // 0..M31
   GF31q u0K = makeGF31q(u[0].x + K, u[0].y + K);
   GF31q tK = makeGF31q(t.x + K, t.y + K);
-  GF31q cbase = madqs(s124, C4, madqs(u[3], C3, opaque(u0K)));       // rows 1, 2, 4:  K + u0 + c3 sum3 + c4 (sum1 + sum2 + sum4):  1.499..2.001, 1.288..2.001
+  GF31q cbase = madq_qsin(s124, C4, madq_qsin(u[3], C3, opaque(u0K)));       // rows 1, 2, 4:  K + u0 + c3 sum3 + c4 (sum1 + sum2 + sum4):  1.499..2.001, 1.288..2.001
   u[0] = add(t, s124);                                 // y0:  0..M31
 
   // One row at a time; the outputs are kept until the last row.  The comments give each partial sum's bounds in M31^2.
   GF31q tmp29a = opaque(madq(u[1], C1_C4, cbase, M31));   // 1.288..2.485
-  GF31q tmp29b = opaque(mulqs(u[8], S1));                 // +-0.130
+  GF31q tmp29b = opaque(mulq_qsin(u[8], S1));                 // +-0.130
   tmp29a = madq(u[2], C2_C4, tmp29a, M31);                // 1.288..2.635
-  tmp29b = madqs(u[7], S2, tmp29b);                       // +-0.569
-  tmp29b = madqs(u[6], S3, tmp29b);                       // +-0.773
-  tmp29b = madqs(u[5], S4, tmp29b);                       // +-1.205
+  tmp29b = madq_qsin(u[7], S2, tmp29b);                       // +-0.569
+  tmp29b = madq_qsin(u[6], S3, tmp29b);                       // +-0.773
+  tmp29b = madq_qsin(u[5], S4, tmp29b);                       // +-1.205
   GF31 y1 = modM31(addq(tmp29a, tmp29b)), y8 = modM31(subqs(tmp29a, tmp29b));
 
   GF31q tmp38a = opaque(madq(u[1], C2_C4, cbase, M31));   // 1.288..2.150
-  GF31q tmp38b = opaque(mulqs(u[8], S2));                 // +-0.439
+  GF31q tmp38b = opaque(mulq_qsin(u[8], S2));                 // +-0.439
   tmp38a = madq(u[4], C1_C4, tmp38a, M31);                // 1.288..2.635  (c8 = c1)
-  tmp38b = madqs(u[7], S4, tmp38b);                       // +-0.871
-  tmp38b = madqs(u[6], -S3, tmp38b);                      // +-1.076  (s6 = -s3)
-  tmp38b = madqs(u[5], -S1, tmp38b);                      // +-1.205  (s8 = -s1)
+  tmp38b = madq_qsin(u[7], S4, tmp38b);                       // +-0.871
+  tmp38b = madq_qsin(u[6], -S3, tmp38b);                      // +-1.076  (s6 = -s3)
+  tmp38b = madq_qsin(u[5], -S1, tmp38b);                      // +-1.205  (s8 = -s1)
   GF31 y2 = modM31(addq(tmp38a, tmp38b)), y7 = modM31(subqs(tmp38a, tmp38b));
 
-  GF31q tmp47a = madqs(s124, C3, opaque(tK));             // 1.499..2.001
-  GF31q tmp47b = opaque(mulqs(u[8], S3));                 // +-0.205
-  tmp47b = madqs(u[7], -S3, tmp47b);                      // +-0.410  (s6 = -s3)
-  tmp47b = madqs(u[5], S3, tmp47b);                       // +-0.615
+  GF31q tmp47a = madq_qsin(s124, C3, opaque(tK));             // 1.499..2.001
+  GF31q tmp47b = opaque(mulq_qsin(u[8], S3));                 // +-0.205
+  tmp47b = madq_qsin(u[7], -S3, tmp47b);                      // +-0.410  (s6 = -s3)
+  tmp47b = madq_qsin(u[5], S3, tmp47b);                       // +-0.615
   GF31 y3 = modM31(addq(tmp47a, tmp47b)), y6 = modM31(subqs(tmp47a, tmp47b));
 
   GF31q tmp56a = opaque(madq(u[2], C1_C4, cbase, M31));   // 1.288..2.485  (c8 = c1)
-  GF31q tmp56b = opaque(mulqs(u[8], S4));                 // +-0.432
+  GF31q tmp56b = opaque(mulq_qsin(u[8], S4));                 // +-0.432
   tmp56a = madq(u[4], C2_C4, tmp56a, M31);                // 1.288..2.635  (c7 = c2)
-  tmp56b = madqs(u[7], -S1, tmp56b);                      // +-0.562  (s8 = -s1)
-  tmp56b = madqs(u[6], S3, tmp56b);                       // +-0.767
-  tmp56b = madqs(u[5], -S2, tmp56b);                      // +-1.205  (s7 = -s2)
+  tmp56b = madq_qsin(u[7], -S1, tmp56b);                      // +-0.562  (s8 = -s1)
+  tmp56b = madq_qsin(u[6], S3, tmp56b);                       // +-0.767
+  tmp56b = madq_qsin(u[5], -S2, tmp56b);                      // +-1.205  (s7 = -s2)
   GF31 y4 = modM31(addq(tmp56a, tmp56b)), y5 = modM31(subqs(tmp56a, tmp56b));
 
   u[1] = y1; u[8] = y8;

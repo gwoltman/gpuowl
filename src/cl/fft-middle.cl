@@ -917,30 +917,28 @@ void OVERLOAD fft_MIDDLE(GF31 *u) {
 #endif
 }
 
-// The step before a middleMul or middleMul2:  outputs 1 to MIDDLE-1 are left quick signed (see addqs in math.cl), output 0 is normalized.
-void OVERLOAD fft_MIDDLEqs(GF31 *u) {
+// The step before a middleMul or middleMul2:  outputs 1 to MIDDLE-1 are left quick signed (see add_qs in math.cl), output 0 is normalized.
+void OVERLOAD fft_MIDDLE_qs(GF31 *u) {
 #if MIDDLE == 1 || PFA
   fft_MIDDLE(u);
 #elif MIDDLE == 2
-  X2bqs(u[0], u[1]);
+  X2_bqs(u[0], u[1]);
 #elif MIDDLE == 4
-  fft4qs(u);
+  fft4_qs(u);
 #elif MIDDLE == 8
-  fft8qs(u);
+  fft8_qs(u);
 #elif MIDDLE == 16
-  fft16qs(u);
+  fft16_qs(u);
 #endif
 }
 
-// Twiddles in the middle trig table are stored doubled and balanced, see cmulqs and genMiddleTrigGF31
-#define WADDQS(i, w2) u[i] = cmulqs(u[i], w2)
-
+// The twiddles in the middle trig table are stored doubled and balanced, see cmul_qsin and genMiddleTrigGF31
 void OVERLOAD middleMul(GF31 *u, u32 s, TrigGF31 trig) {
   assert(s < SMALL_HEIGHT);
   if (MIDDLE == 1) return;
 
   for (u32 k = 1; k < MIDDLE; ++k) {
-    WADDQS(k, TFLOAD(&trig[s]));
+    u[k] = cmul_qsin(u[k], TFLOAD(&trig[s]));
     s += SMALL_HEIGHT;
   }
 }
@@ -982,20 +980,20 @@ void OVERLOAD pfaRotate(GF31 *a, u32 t, bool right) {
 //   at PFA_BH:                       the middleMul twiddles of a row, w^(WIDTH*y*k) at (k - 1) * SMALL_HEIGHT + y for k < PFA_M2
 //   at SMALL_HEIGHT * (2*PFA_M2 - 1): trig2[k] / PFA for k < PFA_BH (GF31, GF61:  fftMiddleOut's normalization, see pfaTwiddleInv)
 //   at SMALL_HEIGHT * (MIDDLE - 1):  trig1[k] = w^(PFA_BH*k) for k < WIDTH
-// The GF31 middleMul twiddles and trig1 are stored doubled and balanced for cmulqs, trig2 and trig2 / PFA are not.  The product of two entries is
-// normalized, so pfaMiddleIn / pfaMiddleOut convert it with twiddleqs.
+// The GF31 middleMul twiddles and trig1 are stored doubled and balanced for cmul_qsin, trig2 and trig2 / PFA are not.  The product of two entries is
+// normalized, so pfaMiddleIn / pfaMiddleOut convert it with twiddle2x.
 // The twiddle w^(x*b) between the width step and the middle step of a row:
 GF31 OVERLOAD pfaTwiddle(u32 x, u32 b, TrigGF31 trig) {
   TrigGF31 trig1 = trig + SMALL_HEIGHT * (MIDDLE - 1);
   u32 desired_root = x * b;
-  return cmulqs(TFLOAD(&trig[desired_root % PFA_BH]), TFLOAD(&trig1[desired_root / PFA_BH]));
+  return cmul_qsin(TFLOAD(&trig[desired_root % PFA_BH]), TFLOAD(&trig1[desired_root / PFA_BH]));
 }
 // pfaTwiddle times 1/PFA (fftMiddleOut's normalization) from the copy of trig2 times 1/PFA at SMALL_HEIGHT * (2 * PFA_M2 - 1)
 GF31 OVERLOAD pfaTwiddleInv(u32 x, u32 b, TrigGF31 trig) {
   TrigGF31 trig1 = trig + SMALL_HEIGHT * (MIDDLE - 1);
   TrigGF31 trig2inv = trig + SMALL_HEIGHT * (2 * PFA_M2 - 1);
   u32 desired_root = x * b;
-  return cmulqs(TFLOAD(&trig2inv[desired_root % PFA_BH]), TFLOAD(&trig1[desired_root / PFA_BH]));
+  return cmul_qsin(TFLOAD(&trig2inv[desired_root % PFA_BH]), TFLOAD(&trig1[desired_root / PFA_BH]));
 }
 
 // The middle step of a row: radix-PFA_M2 on u[0..PFA_M2-1], then the twiddles w^(WIDTH*y*k), as fft_MIDDLE + middleMul of a
@@ -1003,13 +1001,13 @@ GF31 OVERLOAD pfaTwiddleInv(u32 x, u32 b, TrigGF31 trig) {
 void OVERLOAD pfaRowMiddle(GF31 *u, u32 y, TrigGF31 trig, bool inverse) {
 #if PFA_M2 > 1
   TrigGF31 mm = trig + PFA_BH;
-  if (inverse) { for (u32 k = 1; k < PFA_M2; ++k) { u[k] = cmulqs(u[k], TFLOAD(&mm[(k - 1) * SMALL_HEIGHT + y])); } }
+  if (inverse) { for (u32 k = 1; k < PFA_M2; ++k) { u[k] = cmul_qsin(u[k], TFLOAD(&mm[(k - 1) * SMALL_HEIGHT + y])); } }
 #if PFA_M2 == 2
-  if (inverse) { X2(u[0], u[1]); } else { X2bqs(u[0], u[1]); }     // Forward: u[0] is normalized, the others go to cmulqs quick signed
+  if (inverse) { X2(u[0], u[1]); } else { X2_bqs(u[0], u[1]); }     // Forward: u[0] is normalized, the others go to cmul_qsin quick signed
 #else
-  if (inverse) { fft4(u); } else { fft4qs(u); }
+  if (inverse) { fft4(u); } else { fft4_qs(u); }
 #endif
-  if (!inverse) { for (u32 k = 1; k < PFA_M2; ++k) { u[k] = cmulqs(u[k], TFLOAD(&mm[(k - 1) * SMALL_HEIGHT + y])); } }
+  if (!inverse) { for (u32 k = 1; k < PFA_M2; ++k) { u[k] = cmul_qsin(u[k], TFLOAD(&mm[(k - 1) * SMALL_HEIGHT + y])); } }
 #endif
 }
 
@@ -1017,8 +1015,8 @@ void OVERLOAD pfaRowMiddle(GF31 *u, u32 y, TrigGF31 trig, bool inverse) {
 // (binary middle index m % PFA_M2), see pfaInIndex.  On output u[km + PFA_M2*k3] is row frequency k3, middle frequency km.
 void OVERLOAD pfaMiddleIn(GF31 *u, u32 x, u32 y, TrigGF31 trig) {
   for (u32 m2 = 0; m2 < PFA_M2; ++m2) {
-    GF31 w = twiddleqs(pfaTwiddle(x, y + SMALL_HEIGHT * m2, trig));      // The same for all rows
-    for (u32 j = 0; j < PFA; ++j) { u[m2 + PFA_M2 * j] = cmulqs(u[m2 + PFA_M2 * j], w); }
+    GF31 w = twiddle2x(pfaTwiddle(x, y + SMALL_HEIGHT * m2, trig));      // The same for all rows
+    for (u32 j = 0; j < PFA; ++j) { u[m2 + PFA_M2 * j] = cmul_qsin(u[m2 + PFA_M2 * j], w); }
   }
   for (u32 m2 = 0; m2 < PFA_M2; ++m2) {
     // Put the rows in order: a fixed permutation (readMiddleInLine did the rotation by t = (m2*SMALL_HEIGHT + y) % PFA, see pfaInIndex)
@@ -1045,8 +1043,8 @@ void OVERLOAD pfaMiddleOut(GF31 *u, u32 x, u32 y, TrigGF31 trig, bool rotate) {
     for (u32 j = 0; j < PFA; ++j) { u[m2 + PFA_M2 * j] = a[j * (PFA_BH % PFA) % PFA]; }
   }
   for (u32 m2 = 0; m2 < PFA_M2; ++m2) {
-    GF31 w = twiddleqs(pfaTwiddleInv(x, y + SMALL_HEIGHT * m2, trig));
-    for (u32 j = 0; j < PFA; ++j) { u[m2 + PFA_M2 * j] = cmulqs(u[m2 + PFA_M2 * j], w); }
+    GF31 w = twiddle2x(pfaTwiddleInv(x, y + SMALL_HEIGHT * m2, trig));
+    for (u32 j = 0; j < PFA; ++j) { u[m2 + PFA_M2 * j] = cmul_qsin(u[m2 + PFA_M2 * j], w); }
   }
 }
 
@@ -1066,11 +1064,11 @@ void OVERLOAD middleMul2(GF31 *u, u32 x, u32 y, TrigGF31 trig) {
   u32 desired_root = x * y;
   GF31 t2 = TFLOAD(&trig2[desired_root % SMALL_HEIGHT]), t1 = TFLOAD(&trig1[desired_root / SMALL_HEIGHT]);
 
-  GF31 base = cmulqs(t2, t1);
-  WADDQS(0, twiddleqs(base));
+  GF31 base = cmul_qsin_qs(t2, t1);               // The chain stays quick signed
+  u[0] = cmul_nega_qsin(u[0], twiddle2x_qsin(base));
   for (u32 k = 1; k < MIDDLE; ++k) {
-    base = cmulqs(base, w);
-    WADDQS(k, twiddleqs(base));
+    base = cmul_qsin_qs(base, w);
+    u[k] = cmul_nega_qsin(u[k], twiddle2x_qsin(base));
   }
 }
 

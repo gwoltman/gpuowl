@@ -122,8 +122,8 @@ void OVERLOAD fft8(GF31 *u) {
   SWAP(u[3], u[6]);
 }
 
-// As fft8, but outputs 1 to 7 are quick signed (see addqs in math.cl) for a cmulqs.  Output 0 is normalized.
-void OVERLOAD fft8qs(GF31 *u) {
+// As fft8, but outputs 1 to 7 are quick signed (see add_qs in math.cl) for a cmul_qsin.  Output 0 is normalized.
+void OVERLOAD fft8_qs(GF31 *u) {
   X2(u[0], u[4]);
   X2_mul_t8(u[1], u[5]);
   X2_mul_t4(u[2], u[6]);
@@ -134,10 +134,10 @@ void OVERLOAD fft8qs(GF31 *u) {
   X2(u[4], u[6]);
   X2_mul_t4(u[5], u[7]);
 
-  X2bqs(u[0], u[1]);
-  X2qs(u[2], u[3]);
-  X2qs(u[4], u[5]);
-  X2qs(u[6], u[7]);
+  X2_bqs(u[0], u[1]);
+  X2_qs(u[2], u[3]);
+  X2_qs(u[4], u[5]);
+  X2_qs(u[6], u[7]);
 
   SWAP(u[1], u[4]);
   SWAP(u[3], u[6]);
@@ -320,9 +320,9 @@ void OVERLOAD fft8_16b(F2 *u) {
 #if NTT_GF31
 
 // Do two fft4s on eight FFT values
-void OVERLOAD fft8_4qs(GF31 *u) {       // Outputs 2 to 7 are quick signed, 0 and 1 are normalized
-  fft4byqs(u, 0, 2, 8);
-  fft4byqs(u, 1, 2, 8);
+void OVERLOAD fft8_4_qs(GF31 *u) {       // Outputs 2 to 7 are quick signed, 0 and 1 are normalized
+  fft4by_qs(u, 0, 2, 8);
+  fft4by_qs(u, 1, 2, 8);
 }
 
 // Perform the last three levels of a radix-16 butterfly.  The initial radix-2 has already been performed and shufl'ed.
@@ -330,8 +330,8 @@ void OVERLOAD fft8_4qs(GF31 *u) {       // Outputs 2 to 7 are quick signed, 0 an
 void OVERLOAD fft8_16a(GF31 *u) {
   fft8(u);
 }
-void OVERLOAD fft8_16aqs(GF31 *u) {     // Outputs 1 to 7 are quick signed, 0 is normalized
-  fft8qs(u);
+void OVERLOAD fft8_16a_qs(GF31 *u) {     // Outputs 1 to 7 are quick signed, 0 is normalized
+  fft8_qs(u);
 }
 
 // All of fft8_16b except its last radix-2 layer, which is X2conjb on u[0],u[1] and u[2],u[3], and X2 on u[4],u[5] and u[6],u[7]
@@ -342,26 +342,26 @@ void OVERLOAD fft8_16bStart(GF31 *u) {
   const Z31 negS1 = M31 - S1;
 
   X2t4(u[0], u[4]);
-  X2t4qs(u[1], u[5]);
+  X2t4_qs(u[1], u[5]);
   X2t4(u[2], u[6]);
-  X2t4qs(u[3], u[7]);
+  X2t4_qs(u[3], u[7]);
 
   // The twiddles are taken as w = -w^9 and w^3 = -i * w^7, with w^7 = (-C1, S1) and w^9 = (-C1, -S1), and the -1 and -i folded into each
   // fft4's first-stage add/sub.
 
   // First half: u1*w = -m1 and u3*w^3 = (m3.y, -m3.x) make fft4's first stage u1 + u3 = (p, -q) and i*(u1 - u3) = (r, -s).
-  GF31 m1 = cmul_constqs(u[1], U2(negC1, negS1));
+  GF31 m1 = cmul_const_qsin(u[1], U2(negC1, negS1));
   u[2] = mul_t8(u[2]);
-  GF31 m3 = cmul_constqs(u[3], U2(negC1, S1));
+  GF31 m3 = cmul_const_qsin(u[3], U2(negC1, S1));
   X2(u[0], u[2]);
   u[1] = U2(sub(m3.y, m1.x), add(m1.y, m3.x));          // p, q
   u[3] = U2(sub(m1.y, m3.x), add(m1.x, m3.y));          // r, s
 
   // Second half: u5*w^3 = (m5.y, -m5.x) and u7*w^9 = m7 make fft4's first stage u5 + u7 = (m5.y + m7.x, m7.y - m5.x) and
   // i*(u5 - u7) = (m5.x + m7.y, m5.y - m7.x).
-  GF31 m5 = cmul_constqs(u[5], U2(negC1, S1));
+  GF31 m5 = cmul_const_qsin(u[5], U2(negC1, S1));
   u[6] = mul_3t8(u[6]);
-  GF31 m7 = cmul_constqs(u[7], U2(negC1, negS1));
+  GF31 m7 = cmul_const_qsin(u[7], U2(negC1, negS1));
   X2(u[4], u[6]);
   u[5] = U2(add(m5.y, m7.x), sub(m7.y, m5.x));
   u[7] = U2(add(m5.x, m7.y), sub(m5.y, m7.x));
@@ -376,12 +376,12 @@ void OVERLOAD fft8_16b(GF31 *u) {
   SWAP(u[1], u[4]);
   SWAP(u[3], u[6]);
 }
-void OVERLOAD fft8_16bqs(GF31 *u) {     // All outputs are quick signed
+void OVERLOAD fft8_16b_qs(GF31 *u) {     // All outputs are quick signed
   fft8_16bStart(u);
-  X2conjbqs(u[0], u[1]);
-  X2conjbqs(u[2], u[3]);
-  X2qs(u[4], u[5]);
-  X2qs(u[6], u[7]);
+  X2conjb_qs(u[0], u[1]);
+  X2conjb_qs(u[2], u[3]);
+  X2_qs(u[4], u[5]);
+  X2_qs(u[6], u[7]);
 
   SWAP(u[1], u[4]);
   SWAP(u[3], u[6]);

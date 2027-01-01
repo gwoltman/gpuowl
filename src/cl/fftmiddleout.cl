@@ -192,7 +192,7 @@ KERNEL_CAP(OUT_WG) fftMiddleOutGF31(PA_MO(T2) out, CPA_MO(T2) in, u32 base, Trig
 #else
   middleMul(u, x, trig31);
 
-  fft_MIDDLEqs(u);
+  fft_MIDDLE_qs(u);
 
   middleMul2(u, y, x, trig31);
 #endif
@@ -484,7 +484,7 @@ KERNEL_CAP((TILE32*TILE32)) fftMiddleOutGF31(PA_MO(T2) out, PA_MO(T2) in, u32 ba
 #if !PFA
   middleMul(u, x, trig31);
 
-  fft_MIDDLEqs(u);
+  fft_MIDDLE_qs(u);
 #endif
 
 #if PFA

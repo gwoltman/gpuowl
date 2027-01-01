@@ -1902,12 +1902,12 @@ void OVERLOAD fft_RADIX(GF31 *u) {
 #endif
 }
 
-// The step before a tabMul:  the outputs that tabMul multiplies are left quick signed (see addqs in math.cl)
-void OVERLOAD fft_RADIXqs(GF31 *u) {
+// The step before a tabMul:  the outputs that tabMul multiplies are left quick signed (see add_qs in math.cl)
+void OVERLOAD fft_RADIX_qs(GF31 *u) {
 #if RADIX == 4
-  fft4qs(u);
+  fft4_qs(u);
 #else
-  fft8qs(u);
+  fft8_qs(u);
 #endif
 }
 
@@ -1917,7 +1917,7 @@ void OVERLOAD tabMul(TrigGF31 trig, GF31 *u, u32 f, u32 me) {
 
   #pragma unroll
   for (u32 i = 1; i < RADIX; ++i) {
-    u[i] = cmulqs(u[i], TFLOAD(&trig[(i-1)*WG + p]));
+    u[i] = cmul_qsin(u[i], TFLOAD(&trig[(i-1)*WG + p]));
   }
 }
 
@@ -1931,7 +1931,7 @@ void OVERLOAD tabMul16(TrigGF31 trig, GF31 *u, u32 me) {
   u32 h = me / (WG / 2);
   for (u32 i = 0; i < 8; ++i) {
     if (i == 0 && h == 0) continue;
-    u[i] = cmulqs(u[i], TFLOAD(&trig[(2 * i + h - 1) * 16 + q]));
+    u[i] = cmul_qsin(u[i], TFLOAD(&trig[(2 * i + h - 1) * 16 + q]));
   }
 }
 
@@ -1941,7 +1941,7 @@ void OVERLOAD tabMul8_4a(TrigGF31 trig, GF31 *u, u32 f, u32 me) {
   if (f == 1) {                      // fft8_4 is performed first
     u32 p = me;
     for (u32 i = 2; i < RADIX; ++i) {
-      u[i] = cmulqs(u[i], TFLOAD(&trig[(i-2)*WG + p]));
+      u[i] = cmul_qsin(u[i], TFLOAD(&trig[(i-2)*WG + p]));
     }
   }
 
@@ -1951,7 +1951,7 @@ void OVERLOAD tabMul8_4a(TrigGF31 trig, GF31 *u, u32 f, u32 me) {
     trig += 7 * WG;                 // Skip over the trig values used in the first tabmul
 
     for (u32 i = 2; i < RADIX; ++i) {
-      u[i] = cmulqs(u[i], TFLOAD(&trig[(i-2)*WG/8 + p]));
+      u[i] = cmul_qsin(u[i], TFLOAD(&trig[(i-2)*WG/8 + p]));
     }
   }
 }
@@ -1963,7 +1963,7 @@ void OVERLOAD tabMul8_4b(TrigGF31 trig, GF31 *u, u32 f, u32 me) {
 
   #pragma unroll
   for (u32 i = 1; i < RADIX; ++i) {
-    u[i] = cmulqs(u[i], TFLOAD(&trig[(i-1)*(WG/4) + p]));
+    u[i] = cmul_qsin(u[i], TFLOAD(&trig[(i-1)*(WG/4) + p]));
   }
 }
 
@@ -1972,11 +1972,11 @@ void OVERLOAD fft_common(local GF31 *lds, GF31 *u, TrigGF31 trig, u32 numWG, u32
 // Code for SIZE=256, RADIX=8
 #if WG == 32 && RADIX == 8
 
-  fft8_4qs(u);
+  fft8_4_qs(u);
   tabMul8_4a(trig, u, 1, lowMe);
   shufl(lds, u, 1, 4, numWG, lowMe);
 
-  fft_RADIXqs(u);
+  fft_RADIX_qs(u);
   tabMul8_4b(trig, u, 4, lowMe);
   shufl(lds, u, 4, numWG, lowMe);
 
@@ -1987,13 +1987,13 @@ void OVERLOAD fft_common(local GF31 *lds, GF31 *u, TrigGF31 trig, u32 numWG, u32
 
   u32 me = lowMe;
   if (HOIST >= 1) OPAQUE(me);       // This step's LDS addresses and twiddle loads are not computed before the step starts (see HOIST_W/H)
-  fft_RADIXqs(u);
+  fft_RADIX_qs(u);
   tabMul(trig, u, 1, me);
   shufl(lds, u, 1, numWG, me);
 
   me = lowMe;
   if (HOIST >= 1) OPAQUE(me);
-  fft_RADIXqs(u);
+  fft_RADIX_qs(u);
   tabMul(trig, u, 8, me);
   shufl_and_fft2(lds, u, 8, numWG, me);
 
@@ -2005,13 +2005,13 @@ void OVERLOAD fft_common(local GF31 *lds, GF31 *u, TrigGF31 trig, u32 numWG, u32
 
   u32 me = lowMe;
   if (HOIST >= 1) OPAQUE(me);       // This step's LDS addresses and twiddle loads are not computed before the step starts (see HOIST_W/H)
-  fft_RADIXqs(u);
+  fft_RADIX_qs(u);
   tabMul(trig, u, 1, me);
   shufl_and_fft2(lds, u, 1, numWG, me);
 
   me = lowMe;
   if (HOIST >= 1) OPAQUE(me);
-  if (lowMe < WG / 2) fft8_16aqs(u); else fft8_16bqs(u);
+  if (lowMe < WG / 2) fft8_16a_qs(u); else fft8_16b_qs(u);
   tabMul16(trig, u, me);
   shufl_and_fft2(lds, u, 16, numWG, me);
 
@@ -2029,7 +2029,7 @@ void OVERLOAD fft_common(local GF31 *lds, GF31 *u, TrigGF31 trig, u32 numWG, u32
   for (u32 s = 1; s < WG; s *= RADIX) {
     u32 me = lowMe;
     if (HOIST >= 1) OPAQUE(me);     // This step's LDS addresses and twiddle loads are not computed before the step starts (see HOIST_W/H)
-    fft_RADIXqs(u);
+    fft_RADIX_qs(u);
     tabMul(trig, u, s, me);
     shufl(lds, u, s, numWG, me);
   }

@@ -727,10 +727,10 @@ uint2 root1GF31(u32 N, u32 k) {
   return root1GF31(root1N, k);
 }
 
-// The doubled, balanced form of a GF31 twiddle that cmulqs in math.cl multiplies by:  each component b (0 <= b < M31) becomes the even number 2 b or
+// The doubled, balanced form of a GF31 twiddle that cmul_qsin in math.cl multiplies by:  each component b (0 <= b < M31) becomes the even number 2 b or
 // 2 b - 2 M31, whichever is in -(M31-1)..M31-1, as a signed 32-bit value
-static u32 twiddleqs(u32 b) { return 2 * (b + (b >> 30)); }
-static uint2 twiddleqs(uint2 b) { return uint2{twiddleqs(b.first), twiddleqs(b.second)}; }
+static u32 twiddle2x(u32 b) { return 2 * (b + (b >> 30)); }
+static uint2 twiddle2x(uint2 b) { return uint2{twiddle2x(b.first), twiddle2x(b.second)}; }
 
 static vector<uint2> genSmallTrigGF31(u32 size, u32 radix) {
   u32 const WG = size / radix;
@@ -771,7 +771,7 @@ static vector<uint2> genSmallTrigGF31(u32 size, u32 radix) {
   }
 
   tab.resize(size);
-  for (uint2& b : tab) { b = twiddleqs(b); }
+  for (uint2& b : tab) { b = twiddle2x(b); }
   return tab;
 }
 
@@ -852,7 +852,7 @@ static vector<uint2> genMiddleTrigGF31(u32 smallH, u32 middle, u32 width) {
     for (u32 k = 0; k < bh; ++k) { tab.push_back(root1GF31(root1wbh, k)); }
     PowTable<GF31> const root1bh{GF31::root_one(bh), bh};
     for (u32 k = 1; k < m2; ++k) {
-      for (u32 y = 0; y < smallH; ++y) { tab.push_back(twiddleqs(root1GF31(root1bh, y * k))); }
+      for (u32 y = 0; y < smallH; ++y) { tab.push_back(twiddle2x(root1GF31(root1bh, y * k))); }
     }
     // A copy of the first table times 1/PFA, for pfaMiddleOut (see pfaTwiddleInv), in the space up to smallH * (middle - 1)
     u32 const R = middle / m2;
@@ -860,7 +860,7 @@ static vector<uint2> genMiddleTrigGF31(u32 smallH, u32 middle, u32 width) {
     for (u32 k = 0; k < bh; ++k) { tab.push_back(tab[k]); tab.back().first = pfaMulMod(31, tab[k].first, invR); tab.back().second = pfaMulMod(31, tab[k].second, invR); }
     tab.resize(smallH * (middle - 1));
     PowTable<GF31> const root1w{GF31::root_one(width), width};
-    for (u32 k = 0; k < width; ++k)  { tab.push_back(twiddleqs(root1GF31(root1w, k))); }
+    for (u32 k = 0; k < width; ++k)  { tab.push_back(twiddle2x(root1GF31(root1w, k))); }
   } else {
     PowTable<GF31> const root1hm{GF31::root_one(smallH * middle), smallH * middle};
     for (u32 m = 1; m < middle; ++m) {
@@ -869,7 +869,7 @@ static vector<uint2> genMiddleTrigGF31(u32 smallH, u32 middle, u32 width) {
     PowTable<GF31> const root1mw{GF31::root_one(middle * width), width};
     for (u32 k = 0; k < width; ++k)  { tab.push_back(root1GF31(root1mw, k)); }
     // The twiddles middleMul and middleMul2 multiply by (the tables before the last smallH values) are stored doubled and balanced
-    for (uint2& b : tab) { b = twiddleqs(b); }
+    for (uint2& b : tab) { b = twiddle2x(b); }
     PowTable<GF31> const root1wmh{GF31::root_one(width * middle * smallH), smallH};
     for (u32 k = 0; k < smallH; ++k)  { tab.push_back(root1GF31(root1wmh, k)); }
   }

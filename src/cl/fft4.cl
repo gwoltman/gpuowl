@@ -164,16 +164,16 @@ void OVERLOAD fft4by(GF31 *u, u32 base, u32 step, u32 M) {
 
 void OVERLOAD fft4(GF31 *u) { fft4by(u, 0, 1, 4); }
 
-// The "qs" versions leave their outputs quick signed (see addqs in math.cl) for a cmulqs, except output 0, which most callers do not multiply
-void OVERLOAD fft4byqs(GF31 *u, u32 base, u32 step, u32 M) {
+// The "qs" versions leave their outputs quick signed (see add_qs in math.cl) for a cmul_qsin, except output 0, which most callers do not multiply
+void OVERLOAD fft4by_qs(GF31 *u, u32 base, u32 step, u32 M) {
   X2(A(0), A(2));
   X2_mul_t4(A(1), A(3));
-  X2bqs(A(0), A(1));
-  X2qs(A(2), A(3));
+  X2_bqs(A(0), A(1));
+  X2_qs(A(2), A(3));
   SWAP(A(1), A(2));
 }
 
-void OVERLOAD fft4qs(GF31 *u) { fft4byqs(u, 0, 1, 4); }
+void OVERLOAD fft4_qs(GF31 *u) { fft4by_qs(u, 0, 1, 4); }
 
 #endif
 
