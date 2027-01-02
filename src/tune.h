@@ -86,7 +86,7 @@ private:
   // first thing to try, with a full search only if they are slower there (-tune sharedregs=0 for a full search each time).
   bool shareRegs = true;
   std::map<std::string, int> knownRegs;                 // by regId (tune.cpp), 0 = the compiler's default registers
-  std::map<std::string, std::map<std::string, int>> shapeSettings;   // INPLACE, the tiles and WEAVE, by FP64 shape and middle variant
+  std::map<std::string, std::map<std::string, int>> shapeSettings;   // INPLACE, the tiles and WEAVE by FP64 shape and middle variant, NTT_WEIGHT_TABLE and L1CUDA by shape
 
   // Take the shortcuts that hardly change the result (-tune full does not):  check only the final entries for errors (checkedEntry), don't
   // time the INPLACE and WEAVE values and tiles that keep losing (valuesToTime, tileWins), don't tune the registers of settings that lost,
@@ -100,7 +100,7 @@ private:
   struct KernelClock { std::string key; double rest = -1; };
 
   double timeOption(u64 exponent, FFTConfig fft, int quick, u32* usedWmul = nullptr, KernelClock* clock = nullptr,
-                    const std::vector<KeyVal>& config = {});
+                    const std::vector<KeyVal>& config = {}, const std::vector<KeyVal>& uses = {});
 
   // The FP64 variants of a shape's width or height that are worth timing on this device
   [[nodiscard]] std::vector<u32> variantsOf(const FFTShape& shape, bool height) const;
@@ -114,7 +114,8 @@ private:
 
   // The best WMUL for this FFT's type and width, timed once.  wmulUses:  as a tune.txt setting if it differs from what the FFT gets
   // without it.  knownWmul:  without timing, the best one known for this type or, failing that, for this kind of FFT (FP64 or not).
-  u32 bestWmul(FFTConfig fft, int quick);
+  // uses:  the other settings to time it with, those of a tune.txt line.
+  u32 bestWmul(FFTConfig fft, int quick, const std::vector<KeyVal>& uses = {});
   std::vector<KeyVal> wmulUses(FFTConfig fft, int quick);
   [[nodiscard]] std::vector<KeyVal> knownWmul(const FFTConfig& fft) const;
 
@@ -135,7 +136,8 @@ private:
   // Retune the settings of one tune.txt entry that retune selects: first those that change the kernels (INPLACE, NTT_WEIGHT_TABLE,
   // TILE64, TILE32), then MULTI_Q with (CUDA) L2PERSIST, then the register limits with WMUL and TAIL_KERNELS (regTuneEntry).  Returns
   // the new entry.
-  TuneEntry retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm);
+  // isNew:  the entry was added by this run, so the log does not speak of its old settings.
+  TuneEntry retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm, bool isNew);
 
   // The entry with its cost from a timing with the error check, or an infinite one if it fails (see tune.cpp)
   TuneEntry checkedEntry(const TuneEntry& e, int quick, const RegLimits& sm);

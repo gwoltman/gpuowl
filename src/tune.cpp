@@ -193,6 +193,13 @@ u32 quickFor(u64 exponent, int quick) {
   return std::clamp(exponent < 50000000 ? quick - 1 : exponent < 170000000 ? quick : exponent < 350000000 ? quick + 1 : quick + 2, 1, 10);
 }
 
+// A tune.txt line's settings, for the log
+string settingsText(const vector<KeyVal>& uses) {
+  string s;
+  for (const auto& [key, val] : uses) { s += (s.empty() ? "" : " ") + key + '=' + val; }
+  return s.empty() ? "none" : s;
+}
+
 string listText(const vector<u32>& values) {
   string s;
   for (u32 const v : values) { s += (s.empty() ? "" : ", ") + to_string(v); }
@@ -551,23 +558,24 @@ static void configsUpdate(double current_cost, double best_cost, double threshol
 // The FFT runs with the WMUL found for its type and width (config, if given, overrides it).
 // clock:  time the option by one kernel (see KernelClock).  The result is the time of the kernel plus the same rest of the iteration for all
 // of the option's values.  With several workers the others' kernels would be in the kernel's time, so it is the whole iteration.
-double Tune::timeOption(u64 exponent, FFTConfig fft, int quick, u32* usedWmul, KernelClock* clock, const vector<KeyVal>& config) {
+double Tune::timeOption(u64 exponent, FFTConfig fft, int quick, u32* usedWmul, KernelClock* clock, const vector<KeyVal>& config,
+                        const vector<KeyVal>& uses) {
   vector<KeyVal> const conf = config.empty() ? knownWmul(fft) : config;
   if (workers == 1 && clock) {
     KernelTimes kernels;
-    double const cost = timeConfig(exponent, shared, fft, conf, quick, usedWmul, {}, &kernels);
+    double const cost = timeConfig(exponent, shared, fft, conf, quick, usedWmul, uses, &kernels);
     double const us = kernelUs(kernels, {clock->key.c_str()});
     if (!std::isfinite(cost) || us <= 0) { return cost; }
     if (clock->rest < 0) { clock->rest = cost - us; }
     return clock->rest + us;
   }
-  if (workers == 1) { return timeConfig(exponent, shared, fft, conf, quick, usedWmul); }
+  if (workers == 1) { return timeConfig(exponent, shared, fft, conf, quick, usedWmul, uses); }
 
   // Same error handling as timeConfig: a worker that can't be built or run makes the option a failure
   if (Signal::stopRequested()) { throw "stop requested"; }
   try {
     vector<unique_ptr<Gpu>> gpus;
-    for (int i = 0; i < workers; ++i) { gpus.push_back(Gpu::make(exponent, shared, fft, conf, false)); }
+    for (int i = 0; i < workers; ++i) { gpus.push_back(Gpu::make(exponent, shared, fft, conf, false, uses)); }
     // The workers are identical, so they all lowered an unusable WMUL the same way
     if (usedWmul) { *usedWmul = gpus.front()->effectiveWmul(); }
     LogLink const link = logLink();
@@ -689,7 +697,7 @@ u32 Tune::fastestVariant(const FFTShape& shape, int quick) {
   return variant_WMH(fastestOf(widthTimes.at(shape.width)), 0, fastestOf(heightTimes.at(shape.height)));
 }
 
-u32 Tune::bestWmul(FFTConfig fft, int quick) {
+u32 Tune::bestWmul(FFTConfig fft, int quick, const vector<KeyVal>& uses) {
   Args const& args = *shared.args;
   u32 const without = args.value("WMUL", 2);
   int const type = fft.shape.fft_type;
@@ -705,7 +713,8 @@ u32 Tune::bestWmul(FFTConfig fft, int quick) {
   auto const time = [&](u32 wmul) {
     if (costs.contains(wmul)) { return; }
     u32 used = wmul;
-    double const cost = timeOption(exponent, fft, quickFor(exponent, quick), &used, &clock, {{"WMUL", to_string(wmul)}});
+    // The register limits in uses were for another WMUL
+    double const cost = timeOption(exponent, fft, quickFor(exponent, quick), &used, &clock, {{"WMUL", to_string(wmul)}, {"NOREG", "1"}}, uses);
     ranAs[wmul] = used;
     costs.try_emplace(used, cost);
   };
@@ -718,13 +727,16 @@ u32 Tune::bestWmul(FFTConfig fft, int quick) {
   // Where the setting there already is runs as the best one, tune.txt needs none
   if (auto const it = ranAs.find(without); it != ranAs.end() && it->second == best) { best = without; }
   wmuls[key] = best;
+  // The kernel's own time.  The whole iteration was profiled, without MULTI_Q and graphs, so its time is not like those of the other settings.
+  bool const kernelOnly = clock.rest >= 0;
   string text;
   for (const auto& [wmul, cost] : costs) {
     char buf[48];
-    snprintf(buf, sizeof(buf), "%s%u: %.1f", text.empty() ? "" : ", ", wmul, cost);
+    snprintf(buf, sizeof(buf), "%s%u: %.1f", text.empty() ? "" : ", ", wmul, kernelOnly ? cost - clock.rest : cost);
     text += buf;
   }
-  log("WMUL for FFT type %d, width %u (%s):  %s us/iter.  Best is %u\n", type, fft.shape.width, fft.spec().c_str(), text.c_str(), best);
+  log("WMUL for FFT type %d, width %u (%s):  %s %s.  Best is %u\n", type, fft.shape.width, fft.spec().c_str(), text.c_str(),
+      kernelOnly ? "us for carryFused alone" : "us/iter", best);
   return best;
 }
 
@@ -1913,7 +1925,7 @@ void Tune::tune() {
       // has to earn the entry with them.
       if (fine_pct > 0 && std::isfinite(cost) && TuneEntry{cost * (1 - fine_pct / 100), fft, {}}.willUpdate(results)) {
         log("~ %6.1f %12s %9" PRIu64 " is within %g%% of a tune.txt entry: tuning its register limits\n", cost, fft.spec().c_str(), fft.maxExp(), fine_pct);
-        entry = retuneEntry(entry, quick, sm);
+        entry = retuneEntry(entry, quick, sm, true);
       }
       if (!fft.FFT_FP64 && std::isfinite(cost)) { sweptNtts.push_back(entry); }
       bool const isUseful = std::isfinite(entry.cost) && entry.update(results);
@@ -2012,7 +2024,7 @@ void Tune::tune() {
     log("Tuning %u FFTs that missed a tune.txt entry by at most %g%%\n", u32(nearTies.size()), NEAR_TIE * 100);
     results = TuneEntry::readTuneFile(*args);
     for (const TuneEntry& t : nearTies) {
-      TuneEntry const entry = checkedEntry(retuneEntry(t, quick, sm), quick, sm);
+      TuneEntry const entry = checkedEntry(retuneEntry(t, quick, sm, true), quick, sm);
       bool const isUseful = std::isfinite(entry.cost) && entry.update(results);
       log("%c %6.1f %12s %9" PRIu64 "\n", isUseful ? '*' : ' ', entry.cost, entry.fft.spec().c_str(), entry.fft.maxExp());
       if (isUseful) { TuneEntry::writeTuneFile(results); addedSpecs.insert(entry.fft.spec()); }
@@ -2303,7 +2315,7 @@ void Tune::regTune(int quick, const vector<FFTShape>& onlyShapes, const set<stri
     bool const selected = (onlyShapes.empty() || std::ranges::any_of(onlyShapes, [&](const FFTShape& s) { return s.spec() == e.fft.shape.spec(); }))
                           && (!onlySpecs || onlySpecs->contains(e.fft.spec()))
                           && e.fft.maxExp() >= minExp && lowestExp <= maxExp;
-    TuneEntry const entry = selected ? checkedEntry(retuneEntry(e, quick, sm), quick, sm) : e;
+    TuneEntry const entry = selected ? checkedEntry(retuneEntry(e, quick, sm, onlySpecs != nullptr), quick, sm) : e;
     if (std::isfinite(entry.cost)) {
       done.push_back(entry);
     } else if (onlySpecs) {
@@ -2527,7 +2539,7 @@ string regValueName(int v, bool amd) {
 // kernels: the line's limits were tuned for the old ones.
 // A setting not selected keeps its value on the line.  A setting is written to the line only where it differs from what the FFT gets without it
 // (config.txt or the default), so that a later change of the default reaches the line.
-TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) {
+TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm, bool isNew) {
   Args* args = shared.args;
   int const requestedExponent = args->value("TUNE_EXP", 0);
   if (requestedExponent > 0 && (u64)requestedExponent > e.fft.maxExp()) { return e; }
@@ -2557,11 +2569,14 @@ TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) 
 #endif
   // A new value of a setting that changes the kernels must win again with register limits (kernelsChanged below)
   bool kernelsChanged = false;
-  // INPLACE, the tiles and WEAVE are about the middle kernels, which the width and height variants of an FP64 shape share:  the first of them that
-  // is tuned decides for the others (shapeSettings).  So it does for L1CUDA.
-  string const shapeKey = e.fft.shape.spec() + ':' + to_string(variant_M(e.fft.variant));
-  // changesKernels:  false for a setting that only the host uses.  Such a new value needs no comparison with the old kernels, and without a
-  // register tune to follow it is timed with the line's register limits.
+  // Some settings hardly depend on the variant of an FP64 shape:  the first variant that is tuned decides for the others (shapeSettings), each
+  // of which still keeps its old line if that is faster (kernelsChanged).  L1CUDA and NTT_WEIGHT_TABLE (the NTTs' weights in carryFused) are
+  // shared by all the variants.  The layout settings (INPLACE, the tiles, WEAVE) are about the middle kernels, so only by those with the same
+  // middle variant:  on a TITAN V the WEAVE=4 of 512:9:1K:403 made 315, 414, 415 and 515 0.6% slower than their TILE64=16.
+  string const shapeKey = e.fft.shape.spec(), layoutKey = shapeKey + ':' + to_string(variant_M(e.fft.variant));
+  auto const isLayout = [](const string& key) { return key != "L1CUDA" && key != "NTT_WEIGHT_TABLE"; };
+  // changesKernels:  false for a setting that only the host uses.  Without a register tune to follow such a value is timed with the line's
+  // register limits.
   bool const oddWmul = isNvidiaBuild && retune.contains("WMUL");       // regTuneEntry tries WMUL=1 for an odd number of blocks
   bool const regs = retune.contains("REGS") || oddWmul || retune.contains("TAIL_KERNELS");
   // The times of the last search's values, empty if they were not timed
@@ -2572,11 +2587,14 @@ TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) 
     int const without = args->value(key, builtIn);
     bool const defaultRegs = changesKernels || regs;
     if (shareRegs && e.fft.FFT_FP64) {
-      if (auto it = shapeSettings.find(shapeKey); it != shapeSettings.end() && it->second.contains(key)) {
-        log("%-18s %s=%d, as for the shape's other variants\n", spec.c_str(), key.c_str(), it->second.at(key));
-        int const old = lineValue(key).value_or(without);
-        setOnLine(key, it->second.at(key), without);
-        if (!defaultRegs && it->second.at(key) != old) {
+      if (auto it = shapeSettings.find(isLayout(key) ? layoutKey : shapeKey); it != shapeSettings.end() && it->second.contains(key)) {
+        int const fromShape = it->second.at(key), old = lineValue(key).value_or(without);
+        log("%-18s %s=%d, as for the shape's other variants%s\n", spec.c_str(), key.c_str(), fromShape,
+            isLayout(key) ? " with this middle digit" : "");
+        setOnLine(key, fromShape, without);
+        // As for a value timed here, the new kernels have to beat the line's old ones (WEAVE:  see below where it is tuned)
+        if (fromShape != old && changesKernels) { kernelsChanged = true; }
+        if (!defaultRegs && fromShape != old) {
           double const cost = timeConfig(exponent, shared, e.fft, {}, quick, nullptr, out.uses);
           if (std::isfinite(cost)) { out.cost = cost; }
         }
@@ -2745,13 +2763,13 @@ TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) 
   // The best one depends on the FFT:  on an RTX 5080 3 was 1 to 2% faster than 0 for 4:512:6:512, and 1.5% slower for 1:512:7:512
   search("L1CUDA", 0, {0, 1, 3}, nullptr, false);
   if (retune.contains("WMUL") && !args->usedOnCommandLine("WMUL")) {
-    int const without = args->value("WMUL", 2), current = lineValue("WMUL").value_or(without), best = bestWmul(e.fft, quick);
+    int const without = args->value("WMUL", 2), current = lineValue("WMUL").value_or(without), best = bestWmul(e.fft, quick, out.uses);
     // An entry that was just timed has it already.  Widths of 1K and 4K run with at most 2 and 1.
     int const most = e.fft.shape.width >= 4096 ? 1 : e.fft.shape.width >= 1024 ? 2 : 4;
     if (std::min(best, most) != std::min(current, most)) {
       log("%-18s WMUL=%d, was %d\n", spec.c_str(), best, current);
       setOnLine("WMUL", best, without);
-      // regTuneEntry tries 1 in place of 2 anyway, so no comparison with the old settings is needed
+      // regTuneEntry tries 1 in place of 2 anyway
       kernelsChanged = !(isNvidiaBuild && best == 2 && current == 1);
     }
   }
@@ -2810,36 +2828,47 @@ TuneEntry Tune::retuneEntry(const TuneEntry& e, int quick, const RegLimits& sm) 
     if (swiz.h) { search("LDSSWIZ_H", 0, {0, 1}, "LDSSWIZ"); }
   }
 
-  if (kernelsChanged) {
-    // The new kernels won with the compiler's default registers, which flatters a setting that saves registers (on a TITAN V
-    // NTT_WEIGHT_TABLE=1 was 7% faster so, but no faster once the limits were tuned).  So the new kernels with their own register
-    // limits have to beat the old ones with theirs: the line's, or retuned if the register limits are selected.
-    // Where the register limits can't be tuned (see regTune), both sides are timed with the default registers.  The fast tune times the
-    // old kernels with the registers the line has.
-    bool const canRegs = canTuneRegs();
-    TuneEntry changed = out;
-    if (canRegs) {
-      changed = regTuneEntry(out, quick, sm);
-    } else {
-      changed.cost = timeConfig(exponent, shared, e.fft, {}, quick, nullptr, out.uses);
-    }
+  // The new kernels won with the compiler's default registers, which flatters a setting that saves registers (on a TITAN V
+  // NTT_WEIGHT_TABLE=1 was 7% faster so, but no faster once the limits were tuned).  So new settings with their own register limits have to
+  // beat the old ones with theirs: the line's, or for new kernels retuned if the register limits are selected.  So do new register limits
+  // alone:  they were only compared with the compiler's default registers.
+  // Where the register limits can't be tuned (see regTune), both sides are timed with the default registers.  The fast tune times the
+  // old settings with the registers the line has.
+  bool const canRegs = canTuneRegs();
+  TuneEntry changed = out;
+  bool const tuned = kernelsChanged ? canRegs : regs;
+  if (tuned) { changed = regTuneEntry(out, quick, sm); }
+  auto const sorted = [](vector<KeyVal> uses) { std::ranges::sort(uses); return uses; };
+  bool const sameLine = sorted(changed.uses) == sorted(original.uses);
+  if (kernelsChanged || (!isNew && !sameLine)) {
+    if (!tuned) { changed.cost = timeConfig(exponent, shared, e.fft, {}, quick, nullptr, changed.uses); }
     TuneEntry kept = original;
-    if (regs && canRegs && !fast) {
+    if (kernelsChanged && regs && canRegs && !fast) {
       kept = regTuneEntry(original, quick, sm);
     } else {
       kept.cost = timeConfig(exponent, shared, e.fft, {}, quick, nullptr, original.uses);
     }
     bool const change = std::isfinite(changed.cost) && !(kept.cost <= changed.cost);
-    log("%-18s %.1f us/iter with the new settings, %.1f with the old: %s\n", spec.c_str(), changed.cost, kept.cost,
-        change ? "changed" : "kept");
+    // An entry that this run added has no old settings to speak of, only those it was first timed with
+    if (!isNew) {
+      log("%-18s Comparing to current tune.txt entry: %s\n", spec.c_str(), settingsText(original.uses).c_str());
+      log("%-18s %.1f us/iter with the new settings, %.1f with the old: %s\n", spec.c_str(), changed.cost, kept.cost,
+          change ? "changed to new settings" : "kept old settings");
+    } else if (!change) {
+      log("%-18s %.1f us/iter with these settings, %.1f without: not used\n", spec.c_str(), changed.cost, kept.cost);
+    }
     out = change ? changed : kept;
-  } else if (regs) {
-    out = regTuneEntry(out, quick, sm);
+  } else {
+    if (!isNew) { log("%-18s The same settings as the current tune.txt entry\n", spec.c_str()); }
+    out = changed;
   }
   if (shareRegs && e.fft.FFT_FP64) {
     for (auto [key, builtIn] : {pair{"INPLACE", defaultInPlace}, pair{"TILE64", isAmdGpu(shared.context->deviceId()) ? 16 : 8}, pair{"TILE32", 16},
-                                pair{"WEAVE", 0}, pair{"L1CUDA", 0}}) {
-      if (retune.contains(key)) { shapeSettings[shapeKey][key] = lineValue(key).value_or(args->value(key, builtIn)); }
+                                pair{"WEAVE", 0}, pair{"NTT_WEIGHT_TABLE", 0}, pair{"L1CUDA", 0}}) {
+      // Only the first variant's:  a later one that kept its old line does not change them
+      if (retune.contains(key)) {
+        shapeSettings[isLayout(key) ? layoutKey : shapeKey].try_emplace(key, lineValue(key).value_or(args->value(key, builtIn)));
+      }
     }
   }
 
@@ -2913,7 +2942,7 @@ TuneEntry Tune::checkedEntry(const TuneEntry& e, int quick, const RegLimits& sm)
   fast = false;
   knownRegs.clear();
   shapeSettings.clear();
-  TuneEntry const again = retuneEntry(plain, quick, sm);
+  TuneEntry const again = retuneEntry(plain, quick, sm, true);
   fast = true;
   return check(again);
 }
@@ -3219,10 +3248,8 @@ TuneEntry Tune::regTuneEntry(const TuneEntry& e, int quick, const RegLimits& sm,
   for (const string& key : defaultCapKeys) {
     if (std::ranges::none_of(out.uses, [&](const KeyVal& kv) { return kv.first == key; })) { out.uses.emplace_back(key, "-1"); }
   }
-  string settings;
-  for (const KeyVal& kv : out.uses) { if (Args::isRegisterKey(kv.first) || kv.first == "WMUL") { settings += ' ' + kv.first + '=' + kv.second; } }
-  log("%-18s %.1f us/iter with the compiler's default registers, %.1f tuned.  tune.txt:%s\n", "Final result:", baseCost, tunedCost,
-      settings.empty() ? " default registers" : settings.c_str());
+  log("%-18s %.1f us/iter with the compiler's default registers, %.1f tuned.  Settings: %s\n", "Final result:", baseCost, tunedCost,
+      settingsText(out.uses).c_str());
   if (tailOnly) { return out; }
 
   // The other TAIL_KERNELS choices of the same width (0, 1, 11 or 2, 3, 13).  Two kernels (1, 3) leave tailSquare without its special
