@@ -233,24 +233,43 @@ void OVERLOAD fft9(GF31 *u) {
 #error PFA_W61 does not match the root hardwired here (pfaRootOfUnity in TrigBufCache.cpp)
 #endif
 
-// Radix-9 DFT, y_j = sum_k u_k w^(jk) with w = 37^((p-1)/9) (pfaRootOfUnity).
+// Radix-9 DFT, y_j = sum_k u_k w^(jk) with w = 37^((p-1)/9) (pfaRootOfUnity).  Winograd's method:  8 constant multiplies per component, where
+// 3 x 3 Cooley-Tukey needs 10.  Outputs 0, 3 and 6 are a radix-3 DFT of the sums of the inputs 1, 4, 7 and 8, 5, 2 (and of 0, 3, 6).  For the
+// other six, pair inputs k and 9-k:  the cos half (from the sums x, y, z) and the sin half (from the differences f, g, h) are each a 3x3 circulant
+// whose constants add up to zero, done with one product of each difference.
+
+// a times the constant k, as 0..M61 above a * k / M61 (weakModM61x8).  Any a below 2^64.
+GF61 OVERLOAD mul9(GF61 a, const Z61 k) { return U2(weakModM61x8(mul64(a.x, X8(k))), weakModM61x8(mul64(a.y, X8(k)))); }
+
 void OVERLOAD fft9(GF61 *u) {
-  const Z61 W1 = 1102844585000305877u, W2 = 594418010121383343u, W4 = 569931187132395942u;
-  // 3 x 3 Cooley-Tukey: radix-3 down the columns u[n1 + 3 n2], twiddles w^(n1 k2), radix-3 along the rows, then transpose.  (Paired
-  // 64x64-bit dot products, as in fft7/fft11, need about 24 products per component here instead of 10.)
-  fft3by(u, 0, 3, 9);
-  fft3by(u, 1, 3, 9);
-  fft3by(u, 2, 3, 9);
-  u[4] = mul(u[4], W1);
-  u[7] = mul(u[7], W2);
-  u[5] = mul(u[5], W2);
-  u[8] = mul(u[8], W4);
-  fft3by(u, 0, 1, 9);
-  fft3by(u, 3, 1, 9);
-  fft3by(u, 6, 1, 9);
-  SWAP(u[1], u[3]);
-  SWAP(u[2], u[6]);
-  SWAP(u[5], u[7]);
+  const Z61 MW = 636260618972345636u;                                            // -w^3, 0.28 M61, as in fft3by
+  // Quick (unreduced) arithmetic, ranges in M61s as in math.cl.  Inputs 0..1+.  Negative differences wrap until addq makes them positive.
+  GF61 xp = u[1] + u[4] + u[7], xm = u[8] + u[5] + u[2];                         // 0..3+
+  GF61 d = mul9(addq(xm - xp, 4), MW);                                           // 0..2.94
+  GF61 t = mul9(addq(u[6] - u[3], 2), MW);                                       // 0..1.83
+  GF61 s036 = modM61(u[0] + u[3] + u[6]);
+  GF61 a = modM61q(u[0] - u[6] + t, 2);                                          // 1-..4.83 before the mod
+  GF61 b = modM61q(u[0] - u[3] - t, 3);                                          // 0.17-..4+ before the mod
+
+  GF61 x = u[1] + u[8], y = u[4] + u[5], z = u[7] + u[2];                        // 0..2+
+  GF61 f = u[1] - u[8], g = u[4] - u[5], h = u[7] - u[2];                        // -1-..1+
+
+  u[0] = modM61(s036 + xp + xm);                                                 // 0..7+ before the mod
+  u[3] = modM61q(s036 - xm + d, 4);                                              // 1-..7.95 before the mod
+  u[6] = modM61q(s036 - xp - d, 6);                                              // 0.05..7.01 before the mod
+
+  GF61 c0 = modM61(mul9(addq(x - y, 3), 1138736969885821965u)), s0 = mul9(addq(f - g, 4), 597174852195476044u);
+  GF61 c1 = mul9(addq(y - z, 4), 627927158322212748u), s1 = mul9(addq(g - h, 4), 575071265891175326u);
+  GF61 c2 = mul9(addq(z - x, 5), 539178881005659238u), s2 = modM61(mul9(addq(h - f, 3), 1133596891127042581u));
+
+  // Reducing c0 and s2, the two products with constants near M61/2, is enough:  the n below put every output in 0.01..7.17 before the mod.
+  // Adding up the ranges of the terms does not show this:  bound each output as a linear form in the six inputs (a pair's sum and difference are
+  // not independent), plus 0..1 for each product and for a or b.
+  GF61 p0 = c0 + s0, p1 = c1 + s1, p2 = c2 + s2;
+  GF61 q0 = c0 - s0, q1 = c1 - s1, q2 = c2 - s2;
+  u[1] = modM61q(a + p0 - p2, 3); u[8] = modM61q(b + q0 - q2, 5);
+  u[4] = modM61q(a + p1 - p0, 2); u[5] = modM61q(b + q1 - q0, 2);
+  u[7] = modM61q(a + p2 - p1, 4); u[2] = modM61q(b + q2 - q1, 2);
 }
 
 #endif
