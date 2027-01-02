@@ -765,6 +765,8 @@ void OVERLOAD writeCarryFusedLines(T2_F2_GF31_GF61 *u, P(T2_F2_GF31_GF61) out, u
 #endif
 
 // WIDX(w) is where the block of TILE tail lines w starts
+// carryFused's u[i] is i * G_W / TILE blocks after u[0].  That is WIDX(i * G_W / TILE) values, not i * G_W / TILE * SIZEW:  with radix 8 at WIDTH=256
+// (256RADIX8_W) G_W / TILE is 2, less than the WK=4 of WEAVE=3 and 4.
 #if WEAVE
 #undef SIZEBLK
 #undef SIZEW
@@ -788,7 +790,7 @@ void OVERLOAD readCarryFusedLine(CP(T2_GF61) in, T2_GF61 *u, u32 line, u32 me) {
   u32 middle = line / SMALL_HEIGHT;     // Multiples of SMALL_HEIGHT
   line = line % SMALL_HEIGHT;           // Multiples of one
   in += WIDX(me / TILE64) + (middle * SIZEM) + (line % TILE64 * SIZEBLK) + SWIZ(line % TILE64, line / TILE64) * TILE64 + (me % TILE64);
-  for (u32 i = 0; i < NW; ++i) { u[i] = FFTLOAD(&in[i * G_W / TILE64 * SIZEW]); }
+  for (u32 i = 0; i < NW; ++i) { u[i] = FFTLOAD(&in[WIDX(i * G_W / TILE64)]); }
 }
 
 // Write a line from carryFused.  This data will be read by fftMiddleIn.
@@ -796,7 +798,7 @@ void OVERLOAD writeCarryFusedLine(T2_GF61 *u, P(T2_GF61) out, u32 line, u32 me) 
   u32 middle = line / SMALL_HEIGHT;     // Multiples of SMALL_HEIGHT
   line = line % SMALL_HEIGHT;           // Multiples of one
   out += WIDX(me / TILE64) + (middle * SIZEM) + (line % TILE64 * SIZEBLK) + SWIZ(line % TILE64, line / TILE64) * TILE64 + (me % TILE64);
-  for (i32 i = 0; i < NW; ++i) { FFTSTORE(&out[i * G_W / TILE64 * SIZEW], u[i]); }
+  for (i32 i = 0; i < NW; ++i) { FFTSTORE(&out[WIDX(i * G_W / TILE64)], u[i]); }
 }
 
 // The same for all WMUL lines of carryFused workgroup gr: me is the local id, line and lowMe as carryFused computed them from gr and me.
@@ -974,7 +976,7 @@ void OVERLOAD readCarryFusedLine(CP(F2_GF31) in, F2_GF31 *u, u32 line, u32 me) {
   u32 middle = line / SMALL_HEIGHT;     // Multiples of SMALL_HEIGHT
   line = line % SMALL_HEIGHT;           // Multiples of one
   in += WIDX32(me / TILE32) + (middle * SIZEM32) + (line % TILE32 * SIZEBLK32) + SWIZ32(line % TILE32, line / TILE32) * TILE32 + (me % TILE32);
-  for (u32 i = 0; i < NW; ++i) { u[i] = FFTLOAD(&in[i * G_W / TILE32 * SIZEW32]); }
+  for (u32 i = 0; i < NW; ++i) { u[i] = FFTLOAD(&in[WIDX32(i * G_W / TILE32)]); }
 }
 
 // Write a line from carryFused.  This data will be read by fftMiddleIn.
@@ -982,7 +984,7 @@ void OVERLOAD writeCarryFusedLine(F2_GF31 *u, P(F2_GF31) out, u32 line, u32 me) 
   u32 middle = line / SMALL_HEIGHT;     // Multiples of SMALL_HEIGHT
   line = line % SMALL_HEIGHT;           // Multiples of one
   out += WIDX32(me / TILE32) + (middle * SIZEM32) + (line % TILE32 * SIZEBLK32) + SWIZ32(line % TILE32, line / TILE32) * TILE32 + (me % TILE32);
-  for (i32 i = 0; i < NW; ++i) { FFTSTORE(&out[i * G_W / TILE32 * SIZEW32], u[i]); }
+  for (i32 i = 0; i < NW; ++i) { FFTSTORE(&out[WIDX32(i * G_W / TILE32)], u[i]); }
 }
 
 // The same for all WMUL lines of carryFused workgroup gr, see readCarryFusedLines above

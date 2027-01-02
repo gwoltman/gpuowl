@@ -204,6 +204,9 @@ void cudaSetL2Persistent(cl_command_queue q, const std::vector<cl_mem>& buffers)
 void cudaSetL2PersistLimit(int pct);
 void cudaResetL2ForTune();
 
+// Whether an error such as CUDA_ERROR_ILLEGAL_ADDRESS has made the CUDA context unusable.  Every later call then fails until PRPLL is restarted.
+bool cudaContextLost();
+
 // Limit the registers of one kernel of a built program: maxRegs > 0 is a maximum register count, otherwise minBlocks > 0 is the
 // launch bounds minimum blocks per SM.  smemSpill lets ptxas spill registers to shared memory.  The program's module is rebuilt from
 // its PTX.  Returns false on failure.
