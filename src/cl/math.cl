@@ -1805,4 +1805,7 @@ GF61q OVERLOAD madq(GF61 a, Z61 c, GF61 acc) { return madq(a, c, acc, Q61X8); }
 Z61 OVERLOAD weakModM61q(Z61q a, const u32 n) { return Q61X8 && n <= 7 ? weakModM61x8(a.v) : weakModM61(a.v, n <= 7 ? 125 : 128); }
 GF61 OVERLOAD weakModM61q(GF61q a, const u32 n) { return U2(weakModM61q(a.x, n), weakModM61q(a.y, n)); }
 
+// A quick GF61 value (any a below 2^64) times a constant below M61, each component reduced to less than M61 above a * c / M61 (plus epsilon)
+GF61 OVERLOAD weakMulC(GF61 a, const Z61 c) { return U2(weakModM61x8(mul64(a.x, X8(c))), weakModM61x8(mul64(a.y, X8(c)))); }
+
 #endif

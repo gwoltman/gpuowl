@@ -238,15 +238,12 @@ void OVERLOAD fft9(GF31 *u) {
 // other six, pair inputs k and 9-k:  the cos half (from the sums x, y, z) and the sin half (from the differences f, g, h) are each a 3x3 circulant
 // whose constants add up to zero, done with one product of each difference.
 
-// a times the constant k, as 0..M61 above a * k / M61 (weakModM61x8).  Any a below 2^64.
-GF61 OVERLOAD mul9(GF61 a, const Z61 k) { return U2(weakModM61x8(mul64(a.x, X8(k))), weakModM61x8(mul64(a.y, X8(k)))); }
-
 void OVERLOAD fft9(GF61 *u) {
   const Z61 MW = 636260618972345636u;                                            // -w^3, 0.28 M61, as in fft3by
   // Quick (unreduced) arithmetic, ranges in M61s as in math.cl.  Inputs 0..1+.  Negative differences wrap until addq makes them positive.
   GF61 xp = u[1] + u[4] + u[7], xm = u[8] + u[5] + u[2];                         // 0..3+
-  GF61 d = mul9(addq(xm - xp, 4), MW);                                           // 0..2.94
-  GF61 t = mul9(addq(u[6] - u[3], 2), MW);                                       // 0..1.83
+  GF61 d = weakMulC(addq(xm - xp, 4), MW);                                       // 0..2.94
+  GF61 t = weakMulC(addq(u[6] - u[3], 2), MW);                                   // 0..1.83
   GF61 s036 = modM61(u[0] + u[3] + u[6]);
   GF61 a = modM61q(u[0] - u[6] + t, 2);                                          // 1-..4.83 before the mod
   GF61 b = modM61q(u[0] - u[3] - t, 3);                                          // 0.17-..4+ before the mod
@@ -258,9 +255,9 @@ void OVERLOAD fft9(GF61 *u) {
   u[3] = modM61q(s036 - xm + d, 4);                                              // 1-..7.95 before the mod
   u[6] = modM61q(s036 - xp - d, 6);                                              // 0.05..7.01 before the mod
 
-  GF61 c0 = modM61(mul9(addq(x - y, 3), 1138736969885821965u)), s0 = mul9(addq(f - g, 4), 597174852195476044u);
-  GF61 c1 = mul9(addq(y - z, 4), 627927158322212748u), s1 = mul9(addq(g - h, 4), 575071265891175326u);
-  GF61 c2 = mul9(addq(z - x, 5), 539178881005659238u), s2 = modM61(mul9(addq(h - f, 3), 1133596891127042581u));
+  GF61 c0 = modM61(weakMulC(addq(x - y, 3), 1138736969885821965u)), s0 = weakMulC(addq(f - g, 4), 597174852195476044u);
+  GF61 c1 = weakMulC(addq(y - z, 4), 627927158322212748u), s1 = weakMulC(addq(g - h, 4), 575071265891175326u);
+  GF61 c2 = weakMulC(addq(z - x, 5), 539178881005659238u), s2 = modM61(weakMulC(addq(h - f, 3), 1133596891127042581u));
 
   // Reducing c0 and s2, the two products with constants near M61/2, is enough:  the n below put every output in 0.01..7.17 before the mod.
   // Adding up the ranges of the terms does not show this:  bound each output as a linear form in the six inputs (a pair's sum and difference are

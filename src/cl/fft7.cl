@@ -194,9 +194,6 @@ void OVERLOAD fft7(GF31 *u) { fft7by(u, 0, 1, 7); }
 // inputs k and 7-k, then the cos half (from the sums x, y, z) and the sin half (from the differences d, e, f) are each a 3x3 circulant, done with
 // one product of the sum and one product of each difference.  That is 8 constant multiplies per component, where a dot product per row needs 14.
 
-// a times the constant k, as 0..M61 above a * k / M61 (weakModM61x8).  Any a below 2^64.
-GF61 OVERLOAD mul7(GF61 a, const Z61 k) { return U2(weakModM61x8(mul64(a.x, X8(k))), weakModM61x8(mul64(a.y, X8(k)))); }
-
 void OVERLOAD fft7by(GF61 *u, u32 base, u32 step, u32 M) {
   // Quick (unreduced) arithmetic, ranges in M61s as in math.cl.  Inputs 0..1+.  X2q's differences are -1-..1+:  a negative value wraps until
   // addq makes it positive.
@@ -206,13 +203,13 @@ void OVERLOAD fft7by(GF61 *u, u32 base, u32 step, u32 M) {
   GF61 x = A(1), y = A(2), z = A(4), d = A(6), e = A(5), f = A(3);
 
   GF61 sum = x + y + z;                                                          // 0..6+
-  GF61 cp = modM61(A(0) + mul7(sum, 384307168202282325u));                       // u0 - sum / 6
-  GF61 sp = modM61(mul7(neg(d + e + f, 4), 374686897387646219u));
+  GF61 cp = modM61(A(0) + weakMulC(sum, 384307168202282325u));                   // u0 - sum / 6
+  GF61 sp = modM61(weakMulC(neg(d + e + f, 4), 374686897387646219u));
   A(0) = modM61(A(0) + sum);                                                     // 0..7+ before the mod
 
-  GF61 c0 = mul7(addq(x - y, 3), 916476061952082211u), s0 = mul7(addq(d - e, 4), 298797600326036285u);
-  GF61 c1 = mul7(addq(z - y, 4), 399695725068940037u), s1 = mul7(addq(f - e, 3), 755994754610342594u);
-  GF61 c2 = mul7(addq(x - z, 3), 516780336883142174u), s2 = mul7(addq(f - d, 5), 457197154284306309u);
+  GF61 c0 = weakMulC(addq(x - y, 3), 916476061952082211u), s0 = weakMulC(addq(d - e, 4), 298797600326036285u);
+  GF61 c1 = weakMulC(addq(z - y, 4), 399695725068940037u), s1 = weakMulC(addq(f - e, 3), 755994754610342594u);
+  GF61 c2 = weakMulC(addq(x - z, 3), 516780336883142174u), s2 = weakMulC(addq(f - d, 5), 457197154284306309u);
 
   // The n below put every output in 0.017..7.997 before the mod.  Adding up the ranges of the terms does not show this:  bound each output as a
   // linear form in the six inputs (a pair's sum and difference are not independent), plus 0..1 for each product and for cp and sp.

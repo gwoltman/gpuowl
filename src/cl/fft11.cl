@@ -313,117 +313,61 @@ void OVERLOAD fft11(GF31 *u) {
 #error PFA_W61 does not match the root hardwired here (pfaRootOfUnity in TrigBufCache.cpp)
 #endif
 
-// Radix-11 DFT, y_j = sum_k u_k w^(jk) with w = 37^((p-1)/11) (pfaRootOfUnity), for the radix-PFA of a PFA middle.  The method of
-// the FP version above: pair inputs k and 11-k (X2 makes the sums and differences), then output pair j, 11-j is
-// (u0 + sum_k c_jk sum_k) +- sum_k s_jk dif_k, with c_m = (w^m + w^-m)/2 and s_m = (w^m - w^-m)/2 in Z/pZ.  base = u0 + c4 * (the sum of
-// the sums) zeroes one term per cos row, and sbase = s5 * (the sum of the differences) one term per sin row (no roundoff in GF, so the
-// bases are chosen for the bounds).  Each row is a 128-bit dot product reduced once.
+// Radix-11 DFT, y_j = sum_k u_k w^(jk) with w = 37^((p-1)/11) (pfaRootOfUnity), for the radix-PFA of a PFA middle.  Pair inputs k and 11-k as in
+// the FP version above.  The cos half (from the sums) and the sin half (from the differences) are each a symmetric 5x5 matrix C whose rows all
+// add up to the same R (the sin half after negating the difference, and so the outputs, of each k that is not a square mod 11:  only k = 2).
+// Then row j is  R/5 * (the sum of all x) + sum_k (C_jk - R/5) (x_k - x_j),  and the product for (j,k) is minus the one for (k,j).  That is 11
+// constant multiplies per half, 22 per component, where a dot product per row needs 42.
+
 void OVERLOAD fft11(GF61 *u) {
-  const Z61 C4 = 123224072626932599u;
-  const Z61 C1_C4 = 1037129623414667697u;           // c1 - c4
-  const Z61 C2_C4 = 1411401323955138171u;           // c2 - c4
-  const Z61 C3_C4 = 132562184592884328u;            // c3 - c4
-  const Z61 C5_C4 = 261551018723187735u;            // c5 - c4
-  const Z61 S5 = 892586779545797283u;
-  const Z61 S1_S5 = 213757932401582565u;            // s1 - s5
-  const Z61 S2_S5 = 496875036475571045u;            // s2 - s5
-  const Z61 S3_S5 = 1183163122638166100u;           // s3 - s5
-  const Z61 S4_S5 = 1393734592053029365u;           // s4 - s5
-  const Z61 NS1_S5 = 306911517720516820u;           // -s1 - s5
-  const Z61 NS2_S5 = 23794413646528340u;            // -s2 - s5
-  const Z61 NS3_S5 = 1643349336697627236u;          // -s3 - s5
-  const Z61 NS4_S5 = 1432777867282763971u;          // -s4 - s5
+  // Quick (unreduced) arithmetic, ranges in M61s as in math.cl.  Inputs 0..1+.  Negative differences wrap until addq makes them positive.
+  X2q(&u[1], &u[10]);   // u[1] = 0..2+, u[10] = -1-..1+
+  X2q(&u[9], &u[2]);    // u[9] = 0..2+, u[2] = -1-..1+:  9 is a square mod 11, 2 is not
+  X2q(&u[3], &u[8]);
+  X2q(&u[4], &u[7]);
+  X2q(&u[5], &u[6]);
+  SWAP(u[2], u[9]);     // now u[1] to u[5] are the sums, u[10] to u[6] the differences
+  GF61 t;
 
-  // Quick (unreduced) arithmetic, ranges in M61s as in math.cl.  Inputs 0..1+.
-  X2qp(&u[1], &u[10]);   // u[1] = 0..2+, u[10] = 1-..3+
-  X2qp(&u[2], &u[9]);    // u[2] = 0..2+, u[9] = 1-..3+
-  X2qp(&u[3], &u[8]);    // u[3] = 0..2+, u[8] = 1-..3+
-  X2qp(&u[4], &u[7]);    // u[4] = 0..2+, u[7] = 1-..3+
-  X2qp(&u[5], &u[6]);    // u[5] = 0..2+, u[6] = 1-..3+
+  // The cos half.  The n in each modM61q below, here and in the sin half, put every row in 0.07..7.72 before the mod.  Adding up the ranges of the
+  // terms does not show this:  bound each row as a linear form in the five sums or differences, plus 0..1 for each product and for c1 or s1.
+  GF61 sum = modM61(u[1] + u[2] + u[3]) + u[4] + u[5];                           // 0..5+
+  GF61 c1 = modM61(u[0] + weakMulC(sum, 230584300921369395u));
+  GF61 c2 = c1, c3 = c1, c4 = c1, c5 = c1;
+  u[0] = modM61(u[0] + sum);                                                     // 0..6+ before the mod
+  t = weakMulC(addq(u[1] - u[2], 3), 1001801913552992576u); c1 += t; c2 -= t;
+  t = weakMulC(addq(u[3] - u[1], 3), 25201956298447532u); c1 += t; c3 -= t;
+  t = weakMulC(addq(u[1] - u[4], 3), 107360228294436796u); c1 += t; c4 -= t;
+  t = weakMulC(addq(u[5] - u[1], 3), 154190790428750939u); c1 += t; c5 -= t;
+  t = weakMulC(addq(u[3] - u[2], 3), 154190790428750939u); c2 += t; c3 -= t;
+  t = weakMulC(addq(u[4] - u[2], 3), 25201956298447532u); c2 += t; c4 -= t;
+  t = weakMulC(addq(u[5] - u[2], 3), 929769395120230901u); c2 += t; c5 -= t;
+  t = weakMulC(addq(u[4] - u[3], 3), 929769395120230901u); c3 += t; c4 -= t;
+  t = weakMulC(addq(u[3] - u[5], 4), 107360228294436796u); c3 += t; c5 -= t;
+  t = weakMulC(addq(u[4] - u[5], 4), 1001801913552992576u); c4 += t; c5 -= t;
+  c1 = modM61q(c1, 0); c2 = modM61q(c2, 2); c3 = modM61q(c3, 2); c4 = modM61q(c4, 4); c5 = modM61q(c5, 9);
 
-  GF61 sum = modM61q(u[1] + u[2] + u[3], 0);  // 0..6+ before the mod
-  sum = modM61q(sum + u[4] + u[5], 0);        // 0..5+ before the mod
-  GF61q cbase = madq(sum, C4, u[0]);          // u0 + c4 * sum
-  u[0] = modM61q(u[0] + sum, 0);              // 0..2+ before the mod
-  GF61 dsum = modM61q(u[10] + u[9] + u[8], -2);  // the sum of the differences:  3 (1-..3+) - 2 = 1-..7+ before the mod
-  dsum = modM61q(dsum + u[7] + u[6], 0);         // 1-..7+ before the mod
-  GF61q sbase = mulq(dsum, S5, false);           // s5 * dsum, unscaled as the sin rows (see Q61X8)
+  // The sin half
+  sum = addq(modM61q(u[10] + u[9] + u[8], 4) + u[7] + u[6], 3);                  // 1-..6+
+  GF61 s1 = modM61(weakMulC(sum, 1455476791693658557u));
+  GF61 s2 = s1, s3 = s1, s4 = s1, s5 = s1;
+  t = weakMulC(addq(u[10] - u[9], 4), 539095598501332934u); s1 += t; s2 -= t;
+  t = weakMulC(addq(u[8] - u[10], 5), 620273110490304826u); s1 += t; s3 -= t;
+  t = weakMulC(addq(u[7] - u[10], 4), 830844579905168091u); s1 += t; s4 -= t;
+  t = weakMulC(addq(u[10] - u[6], 3), 562890012147861274u); s1 += t; s5 -= t;
+  t = weakMulC(addq(u[9] - u[8], 5), 562890012147861274u); s2 += t; s3 -= t;
+  t = weakMulC(addq(u[7] - u[9], 5), 620273110490304826u); s2 += t; s4 -= t;
+  t = weakMulC(addq(u[9] - u[6], 5), 349132079746278709u); s2 += t; s5 -= t;
+  t = weakMulC(addq(u[8] - u[7], 3), 349132079746278709u); s3 += t; s4 -= t;
+  t = weakMulC(addq(u[6] - u[8], 4), 830844579905168091u); s3 += t; s5 -= t;
+  t = weakMulC(addq(u[7] - u[6], 3), 539095598501332934u); s4 += t; s5 -= t;
+  s1 = modM61q(s1, -3); s2 = modM61q(s2, 0); s3 = modM61q(s3, 4); s4 = modM61q(s4, 7); s5 = modM61q(s5, 9);
 
-  // One row at a time, each k's cos and sin products together; the outputs are kept until the last row.  The sin rows start from
-  // sbase = s5 * dsum:  each row's s5 term cancels (a row whose s5 term is negative computes its negated sines and swaps its outputs),
-  // saving one multiply per row.  Each product of a quick value (sums below 2 M61, differences below 3 M61, dsum below 1+) and a constant
-  // gives the n passed to weakModM61q, which keeps pc + qs and pc - qs + K M61 below 2^64 for modM61q.  The sin rows use the 128-bit
-  // reduction (n >= 8), so they are never scaled (see Q61X8).
-  GF61q tmp211a = cbase;
-  GF61q tmp211b = sbase;
-  tmp211a = madq(u[1], C1_C4, tmp211a);
-  tmp211b = madq(u[10], S1_S5, tmp211b, false);
-  tmp211a = madq(u[2], C2_C4, tmp211a);
-  tmp211b = madq(u[9], S2_S5, tmp211b, false);
-  tmp211a = madq(u[3], C3_C4, tmp211a);
-  tmp211b = madq(u[8], S3_S5, tmp211b, false);
-  tmp211b = madq(u[7], S4_S5, tmp211b, false);
-  tmp211a = madq(u[5], C5_C4, tmp211a);
-  GF61 pc1 = weakModM61q(tmp211a, 3), qs1 = weakModM61q(tmp211b, 8);   // below 4 M61 and 3 M61
-  GF61 y1 = modM61q(pc1 + qs1, 0), y10 = modM61q(pc1 - qs1, 3);   // below 7 M61 before the mods
-
-  GF61q tmp310a = cbase;
-  GF61q tmp310b = sbase;
-  tmp310a = madq(u[1], C2_C4, tmp310a);
-  tmp310b = madq(u[10], NS2_S5, tmp310b, false);
-  tmp310b = madq(u[9], NS4_S5, tmp310b, false);
-  tmp310a = madq(u[3], C5_C4, tmp310a);
-  tmp310a = madq(u[4], C3_C4, tmp310a);
-  tmp310b = madq(u[7], S3_S5, tmp310b, false);
-  tmp310a = madq(u[5], C1_C4, tmp310a);
-  tmp310b = madq(u[6], S1_S5, tmp310b, false);
-  GF61 pc2 = weakModM61q(tmp310a, 3), qs2 = weakModM61q(tmp310b, 8);   // below 4 M61 and 3 M61
-  GF61 y9 = modM61q(pc2 + qs2, 0), y2 = modM61q(pc2 - qs2, 3);   // below 7 M61 before the mods  (sines negated)
-
-  GF61q tmp49a = cbase;
-  GF61q tmp49b = sbase;
-  tmp49a = madq(u[1], C3_C4, tmp49a);
-  tmp49b = madq(u[10], NS3_S5, tmp49b, false);
-  tmp49a = madq(u[2], C5_C4, tmp49a);
-  tmp49a = madq(u[3], C2_C4, tmp49a);
-  tmp49b = madq(u[8], S2_S5, tmp49b, false);
-  tmp49a = madq(u[4], C1_C4, tmp49a);
-  tmp49b = madq(u[7], NS1_S5, tmp49b, false);
-  tmp49b = madq(u[6], NS4_S5, tmp49b, false);
-  GF61 pc3 = weakModM61q(tmp49a, 3), qs3 = weakModM61q(tmp49b, 8);   // below 4 M61 and 3 M61
-  GF61 y8 = modM61q(pc3 + qs3, 0), y3 = modM61q(pc3 - qs3, 3);   // below 7 M61 before the mods  (sines negated)
-
-  GF61q tmp58a = cbase;
-  GF61q tmp58b = sbase;
-  tmp58b = madq(u[10], S4_S5, tmp58b, false);
-  tmp58a = madq(u[2], C3_C4, tmp58a);
-  tmp58b = madq(u[9], NS3_S5, tmp58b, false);
-  tmp58a = madq(u[3], C1_C4, tmp58a);
-  tmp58b = madq(u[8], S1_S5, tmp58b, false);
-  tmp58a = madq(u[4], C5_C4, tmp58a);
-  tmp58a = madq(u[5], C2_C4, tmp58a);
-  tmp58b = madq(u[6], NS2_S5, tmp58b, false);
-  GF61 pc4 = weakModM61q(tmp58a, 3), qs4 = weakModM61q(tmp58b, 8);   // below 4 M61 and 3 M61
-  GF61 y4 = modM61q(pc4 + qs4, 0), y7 = modM61q(pc4 - qs4, 3);   // below 7 M61 before the mods
-
-  GF61q tmp67a = cbase;
-  GF61q tmp67b = sbase;
-  tmp67a = madq(u[1], C5_C4, tmp67a);
-  tmp67a = madq(u[2], C1_C4, tmp67a);
-  tmp67b = madq(u[9], NS1_S5, tmp67b, false);
-  tmp67b = madq(u[8], S4_S5, tmp67b, false);
-  tmp67a = madq(u[4], C2_C4, tmp67a);
-  tmp67b = madq(u[7], NS2_S5, tmp67b, false);
-  tmp67a = madq(u[5], C3_C4, tmp67a);
-  tmp67b = madq(u[6], S3_S5, tmp67b, false);
-  GF61 pc5 = weakModM61q(tmp67a, 3), qs5 = weakModM61q(tmp67b, 8);   // below 4 M61 and 3 M61
-  GF61 y5 = modM61q(pc5 + qs5, 0), y6 = modM61q(pc5 - qs5, 3);   // below 7 M61 before the mods
-
-  u[1] = y1; u[10] = y10;
-  u[2] = y2; u[9] = y9;
-  u[3] = y3; u[8] = y8;
-  u[4] = y4; u[7] = y7;
-  u[5] = y5; u[6] = y6;
+  u[1] = modM61(c1 + s1); u[10] = modM61q(c1 - s1, 2);
+  u[9] = modM61(c2 + s2); u[2] = modM61q(c2 - s2, 2);
+  u[3] = modM61(c3 + s3); u[8] = modM61q(c3 - s3, 2);
+  u[4] = modM61(c4 + s4); u[7] = modM61q(c4 - s4, 2);
+  u[5] = modM61(c5 + s5); u[6] = modM61q(c5 - s5, 2);
 }
 
 #endif
