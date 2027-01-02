@@ -1657,6 +1657,12 @@ void cudaSetL2PersistLimit(int) {}
 void cudaResetL2ForTune() {}
 #endif
 
+// A failed compile or a lack of memory is not sticky and leaves the context working
+bool cudaContextLost() {
+  ensureContextCurrent();
+  return cuCtxSynchronize() != CUDA_SUCCESS;
+}
+
 
 // OpenCL-like extensions invented to provide a clean interface to some nVidia CUDA features
 

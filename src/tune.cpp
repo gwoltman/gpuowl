@@ -87,7 +87,16 @@ double timingSecs = 0;
 // After a failed candidate, before any candidate has run:  build the FFT with no tune overrides (only the user's own -use settings).
 // If that fails too, run the smallest FFT of the same type:  a shape too big for the GPU (out of resources or memory) fails on its own,
 // and the tune goes on to the next shape as it does after a warmup.  If the smallest FFT fails too, stop the tune with an explanation.
+// In the CUDA build a kernel that faults makes the CUDA context unusable:  everything after it would fail, and good tune.txt entries would be
+// removed for it.  So that stops the tune whether or not a candidate has run.
 void checkGpuCanRun(u64 exponent, GpuCommon shared, FFTConfig fft, bool candidateWasDefault) {
+#ifdef CUDA_BACKEND
+  if (cudaContextLost()) {
+    log("%s: a kernel crashed on the GPU (see the first error above), and CUDA can't be used again until PRPLL is restarted.  Stopping the tune; "
+        "tune.txt keeps what was written to it so far.\n", fft.spec().c_str());
+    throw "CUDA context lost";
+  }
+#endif
   if (anyCandidateRan) { return; }
   if (!candidateWasDefault) {
     try {
