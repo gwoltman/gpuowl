@@ -190,66 +190,38 @@ void OVERLOAD fft7(GF31 *u) { fft7by(u, 0, 1, 7); }
 #error PFA_W61 does not match the root hardwired here (pfaRootOfUnity in TrigBufCache.cpp)
 #endif
 
-// Radix-7 DFT, y_j = sum_k u_k w^(jk) with w = 37^((p-1)/7) (pfaRootOfUnity), for the radix-PFA of a PFA middle.  The method of
-// the FP version above: pair inputs k and 7-k (X2 makes the sums and differences), then output pair j, 7-j is
-// (u0 + sum_k c_jk sum_k) +- sum_k s_jk dif_k, with c_m = (w^m + w^-m)/2 and s_m = (w^m - w^-m)/2 in Z/pZ.  base = u0 + c1 * (the sum of
-// the sums) zeroes one term per cos row, and sbase = s1 * (the sum of the differences) one term per sin row.  Each row is a 128-bit dot
-// product reduced once.
+// Radix-7 DFT, y_j = sum_k u_k w^(jk) with w = 37^((p-1)/7) (pfaRootOfUnity), for the radix-PFA of a PFA middle.  Winograd's method:  pair
+// inputs k and 7-k, then the cos half (from the sums x, y, z) and the sin half (from the differences d, e, f) are each a 3x3 circulant, done with
+// one product of the sum and one product of each difference.  That is 8 constant multiplies per component, where a dot product per row needs 14.
+
+// a times the constant k, as 0..M61 above a * k / M61 (weakModM61x8).  Any a below 2^64.
+GF61 OVERLOAD mul7(GF61 a, const Z61 k) { return U2(weakModM61x8(mul64(a.x, X8(k))), weakModM61x8(mul64(a.y, X8(k)))); }
+
 void OVERLOAD fft7by(GF61 *u, u32 base, u32 step, u32 M) {
-  const Z61 C1 = 784002893271222362u;
-  const Z61 C2_C1 = 989671222192671703u;            // c2 - c1
-  const Z61 C3_C1 = 117084611814202137u;            // c3 - c1
-  const Z61 S1 = 381307857222696375u;
-  const Z61 S2_S1 = 1251050654277315072u;           // s2 - s1
-  const Z61 S3_S1 = 450576194449256153u;            // s3 - s1
-  const Z61 NS2_S1 = 292176640490986129u;           // -s2 - s1
-  const Z61 NS3_S1 = 1092651100319045048u;          // -s3 - s1
+  // Quick (unreduced) arithmetic, ranges in M61s as in math.cl.  Inputs 0..1+.  X2q's differences are -1-..1+:  a negative value wraps until
+  // addq makes it positive.
+  X2q(&A(1), &A(6));
+  X2q(&A(2), &A(5));
+  X2q(&A(4), &A(3));
+  GF61 x = A(1), y = A(2), z = A(4), d = A(6), e = A(5), f = A(3);
 
-  // Quick (unreduced) arithmetic, ranges in M61s as in math.cl.  Inputs 0..1+.
-  X2qp(&A(1), &A(6));    // A(1) = 0..2+, A(6) = 1-..3+
-  X2qp(&A(2), &A(5));    // A(2) = 0..2+, A(5) = 1-..3+
-  X2qp(&A(3), &A(4));    // A(3) = 0..2+, A(4) = 1-..3+
+  GF61 sum = x + y + z;                                                          // 0..6+
+  GF61 cp = modM61(A(0) + mul7(sum, 384307168202282325u));                       // u0 - sum / 6
+  GF61 sp = modM61(mul7(neg(d + e + f, 4), 374686897387646219u));
+  A(0) = modM61(A(0) + sum);                                                     // 0..7+ before the mod
 
-  GF61 sum = modM61q(A(1) + A(2) + A(3), 0);     // 0..6+ before the mod
-  GF61q cbase = madq(sum, C1, A(0));             // u0 + c1 * sum
-  A(0) = modM61q(A(0) + sum, 0);                 // 0..2+ before the mod
-  GF61 dsum = modM61q(A(6) + A(5) + A(4), -2);  // the sum of the differences:  3 (1-..3+) - 2 = 1-..7+ before the mod
-  GF61q sbase = mulq(dsum, S1);                 // s1 * dsum
+  GF61 c0 = mul7(addq(x - y, 3), 916476061952082211u), s0 = mul7(addq(d - e, 4), 298797600326036285u);
+  GF61 c1 = mul7(addq(z - y, 4), 399695725068940037u), s1 = mul7(addq(f - e, 3), 755994754610342594u);
+  GF61 c2 = mul7(addq(x - z, 3), 516780336883142174u), s2 = mul7(addq(f - d, 5), 457197154284306309u);
 
-  // One row at a time, each k's cos and sin products together; the outputs are kept until the last row.  The sin rows start from
-  // sbase = s1 * dsum:  each row's s1 term cancels (a row whose s1 term is negative computes its negated sines and swaps its outputs),
-  // saving one multiply per row.  Each product of a quick value (sums below 2 M61, differences below 3 M61, dsum below 1+) and a constant
-  // gives the n passed to weakModM61q, which keeps pc + qs and pc - qs + K M61 below 2^64 for modM61q.
-  GF61q tmp27a = cbase;
-  GF61q tmp27b = sbase;
-  tmp27a = madq(A(2), C2_C1, tmp27a);
-  tmp27b = madq(A(5), S2_S1, tmp27b);
-  tmp27a = madq(A(3), C3_C1, tmp27a);
-  tmp27b = madq(A(4), S3_S1, tmp27b);
-  GF61 pc1 = weakModM61q(tmp27a, 2), qs1 = weakModM61q(tmp27b, 3);   // below 3 M61 and 4 M61
-  GF61 y1 = modM61q(pc1 + qs1, 0), y6 = modM61q(pc1 - qs1, 4);   // below 7 M61 before the mods
-
-  GF61q tmp36a = cbase;
-  GF61q tmp36b = sbase;
-  tmp36a = madq(A(1), C2_C1, tmp36a);
-  tmp36b = madq(A(6), NS2_S1, tmp36b);
-  tmp36a = madq(A(2), C3_C1, tmp36a);
-  tmp36b = madq(A(5), S3_S1, tmp36b);
-  GF61 pc2 = weakModM61q(tmp36a, 2), qs2 = weakModM61q(tmp36b, 2);   // below 3 M61 and 3 M61
-  GF61 y5 = modM61q(pc2 + qs2, 0), y2 = modM61q(pc2 - qs2, 3);   // below 6 M61 before the mods  (sines negated)
-
-  GF61q tmp45a = cbase;
-  GF61q tmp45b = sbase;
-  tmp45a = madq(A(1), C3_C1, tmp45a);
-  tmp45b = madq(A(6), NS3_S1, tmp45b);
-  tmp45a = madq(A(3), C2_C1, tmp45a);
-  tmp45b = madq(A(4), NS2_S1, tmp45b);
-  GF61 pc3 = weakModM61q(tmp45a, 2), qs3 = weakModM61q(tmp45b, 2);   // below 3 M61 and 3 M61
-  GF61 y4 = modM61q(pc3 + qs3, 0), y3 = modM61q(pc3 - qs3, 3);   // below 6 M61 before the mods  (sines negated)
-
-  A(1) = y1; A(6) = y6;
-  A(2) = y2; A(5) = y5;
-  A(3) = y3; A(4) = y4;
+  // The n below put every output in 0.017..7.997 before the mod.  Adding up the ranges of the terms does not show this:  bound each output as a
+  // linear form in the six inputs (a pair's sum and difference are not independent), plus 0..1 for each product and for cp and sp.
+  GF61 p = cp + sp, n = cp - sp;
+  GF61 u0 = c0 + s0, u1 = c1 + s1, u2 = c2 + s2;
+  GF61 v0 = c0 - s0, v1 = c1 - s1, v2 = c2 - s2;
+  A(1) = modM61q(p + u0 - u2, 3); A(6) = modM61q(n + v0 - v2, 3);
+  A(2) = modM61q(p + u1 - u0, 3); A(5) = modM61q(n + v1 - v0, 5);
+  A(4) = modM61q(p + u2 - u1, 3); A(3) = modM61q(n + v2 - v1, 4);
 }
 
 void OVERLOAD fft7(GF61 *u) { fft7by(u, 0, 1, 7); }
